@@ -1,0 +1,244 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ChannelCast Administration</title>
+<link rel="stylesheet" href="/admin/admin.css">
+<script type="module" src="/admin/admin.mjs"></script>
+</head>
+<body>
+<aside class="app-sidebar" id="app-sidebar">
+  <div class="sidebar-brand"><span class="brand">ChannelCast</span></div>
+  <nav id="channel-tabs" aria-label="Administration" hidden>
+    <button id="dashboard-tab" data-icon="dashboard" type="button" aria-controls="dashboard-panel">Dashboard</button>
+    <button id="view-tab" data-icon="channels" type="button" aria-controls="view-panel">Channels</button>
+    <button id="schedule-tab" data-icon="guide" type="button" aria-controls="schedule-panel">TV guide</button>
+    <button id="media-tab" data-icon="library" type="button" aria-controls="media-panel">Media library</button>
+    <button id="viewers-tab" data-icon="users" type="button" aria-controls="viewers-panel">Users</button>
+    <button id="activity-tab" data-icon="activity" type="button" aria-controls="activity-panel">Activity</button>
+    <button id="servers-tab" data-icon="servers" type="button" aria-controls="servers-panel">Media servers</button>
+    <button id="settings-tab" data-icon="settings" type="button" aria-controls="settings-panel">Settings</button>
+  </nav>
+  <div class="sidebar-footer"><span id="sidebar-server">Connecting</span><span id="sidebar-version" class="muted"></span></div>
+</aside>
+<main>
+<header class="app-header">
+  <button id="sidebar-toggle" type="button" aria-label="Toggle navigation" aria-controls="app-sidebar" aria-expanded="true" data-icon="menu"><span class="sr-only">Navigation</span></button>
+  <h1 id="page-title">Dashboard</h1>
+  <button id="create-tab" class="primary" type="button" aria-controls="create-panel" hidden>Create channel</button>
+</header>
+<p id="status" role="status">Connecting to ChannelCast…</p>
+<section id="library-setup" aria-labelledby="library-setup-heading" hidden>
+  <h2 id="library-setup-heading">Choose your libraries</h2>
+  <p>ChannelCast uses genres and TV station metadata from the libraries you choose to build channels and start their schedules.</p>
+  <form id="library-setup-form">
+    <fieldset id="setup-choices">
+      <legend>Film and TV libraries</legend>
+      <div id="setup-libraries" class="items"></div>
+    </fieldset>
+    <p id="setup-count" class="muted" aria-live="polite"></p>
+  <button id="confirm-library-setup" class="primary" type="submit" disabled>Build channels and schedule</button>
+    <button id="close-library-setup" type="button">Back to channels</button>
+  </form>
+</section>
+<div class="workspace" id="workspace" hidden>
+<section id="dashboard-panel" aria-label="Server dashboard" hidden>
+  <div id="dashboard-metrics" class="metric-grid"></div>
+  <div class="dashboard-layout">
+    <article class="surface"><h2>Playback</h2><dl id="dashboard-playback" class="key-values"></dl><button id="dashboard-activity" type="button">View activity</button></article>
+    <article class="surface"><h2>Server health</h2><div id="dashboard-servers"></div><p id="dashboard-update" class="muted"></p><button id="dashboard-update-check" type="button">Check for updates</button></article>
+    <article class="surface"><h2>Recent viewing</h2><div id="dashboard-recent"></div></article>
+    <article class="surface"><h2>Media availability</h2><p id="dashboard-errors" class="muted"></p></article>
+    <article class="surface"><h2>Quick actions</h2><div class="button-row"><button id="dashboard-create" class="primary" type="button">Create channel</button><button id="dashboard-guide" type="button">Open TV guide</button><button id="open-library-setup" type="button">Library setup</button></div></article>
+  </div>
+</section>
+<section id="view-panel" aria-labelledby="channels-heading">
+  <div class="channel-layout">
+    <aside class="channel-directory" aria-label="Channel directory">
+      <div class="directory-heading"><h2 id="channels-heading">All channels</h2><span id="channel-count" class="muted"></span></div>
+      <label class="sr-only" for="channel-search">Find a channel</label>
+      <input id="channel-search" type="search" placeholder="Find a channel" autocomplete="off">
+      <select id="channels" hidden></select>
+      <div class="button-row channel-filters">
+        <label>Sort by<select id="channel-sort"><option value="name">Name</option><option value="number">Channel number</option><option value="programmes">Programme count</option></select></label>
+        <label>Status<select id="channel-filter"><option value="">All statuses</option><option value="on">Enabled</option><option value="off">Disabled</option></select></label>
+        <label>Category<select id="channel-category"><option value="">All categories</option></select></label>
+      </div>
+      <div class="button-row channel-bulk">
+        <label class="check"><input id="channel-select-page" type="checkbox"> Select this page</label>
+        <label class="sr-only" for="channel-operation">Action</label>
+        <select id="channel-operation"><option value="enable">Enable</option><option value="disable">Disable</option><option value="duplicate">Duplicate</option><option value="refresh">Refresh linked content</option><option value="allow">Restore user access</option><option value="deny">Remove user access</option><option value="delete">Delete</option></select>
+        <label class="sr-only" for="channel-operation-user">User</label>
+        <select id="channel-operation-user" hidden></select>
+        <button id="channel-apply" type="button" disabled>Apply</button>
+      </div>
+      <div class="directory-columns" aria-hidden="true"><span>Channel</span><span>Programmes</span><span>Status</span></div>
+      <div id="channel-toggles" aria-label="Channel list"></div>
+      <div class="page-controls"><button id="channel-prev" type="button">Previous</button><span id="channel-page" aria-live="polite"></span><button id="channel-next" type="button">Next</button></div>
+    </aside>
+    <div id="channel-empty" class="empty-state" hidden>
+      <h2>No channels yet</h2>
+      <p>Build channels from your Plex or Jellyfin libraries, or choose titles for your own channel.</p>
+      <button id="empty-library-setup" class="primary" type="button">Choose libraries</button>
+      <button id="empty-create" type="button">Create a channel</button>
+    </div>
+    <div id="channel-detail" class="channel-detail" hidden>
+      <div class="detail-heading"><button id="channel-back" type="button">Back to channels</button><h2 id="detail-channel-name" tabindex="-1"></h2><a id="open-channel-schedule" href="#schedule-panel">View schedule</a></div>
+      <nav class="subnav" aria-label="Selected channel settings">
+        <button id="overview-detail-tab" type="button" aria-pressed="false" aria-controls="channel-overview">Overview</button>
+        <button id="lineup-detail-tab" type="button" aria-pressed="true" aria-controls="channel-rules">Content</button>
+        <button id="scheduling-detail-tab" type="button" aria-pressed="false" aria-controls="channel-rules">Scheduling</button>
+        <button id="art-detail-tab" type="button" aria-pressed="false" aria-controls="channel-art">Artwork</button>
+        <button id="access-detail-tab" type="button" aria-pressed="false" aria-controls="channel-access-panel">User access</button>
+        <button id="stats-detail-tab" type="button" aria-pressed="false" aria-controls="channel-stats">Statistics</button>
+      </nav>
+  <dl id="channel-overview" class="key-values" hidden></dl>
+  <dl id="channel-stats" class="key-values" hidden></dl>
+  <form id="channel-rules">
+    <div id="channel-content-fields">
+    <div class="section-heading"><h3>Programmes</h3><span class="muted" id="lineup-count"></span></div>
+    <button id="refresh-lineup-source" type="button" hidden>Refresh from source</button>
+    <ol id="lineup-editor" aria-label="Scheduled programmes"></ol>
+    <button id="add-lineup-items" type="button">Choose more titles</button>
+    </div>
+    <div id="channel-scheduling-fields" hidden>
+    <fieldset class="rule-fields"><legend>Schedule rules</legend>
+    <label>New start time<input name="startsAt" type="datetime-local" aria-describedby="lineup-start"></label>
+    <label>Playback schedule<select name="repeat"><option value="repeat">Repeat lineup</option><option value="once">Play once</option></select></label>
+    <label>Programme order<select name="order"><option value="manual">Use lineup order</option><option value="sequence">Sequential by show</option><option value="shuffle">Shuffle within shows</option></select></label>
+    <label>Episodes from one show in a row<input name="episodesPerRun" type="number" required min="1" max="20" value="1"></label>
+    </fieldset>
+    <p id="lineup-start" class="muted" aria-live="polite"></p>
+    </div>
+    <button class="primary">Save lineup and schedule</button>
+  </form>
+  <form id="channel-art" hidden>
+    <h3>Channel thumbnail</h3>
+    <img id="thumbnail-preview" alt="Channel thumbnail" hidden>
+    <label>Upload thumbnail<input id="thumbnail-file" type="file" accept="image/png,image/jpeg,image/webp"></label>
+    <button>Save thumbnail</button>
+    <button id="remove-thumbnail" type="button">Remove thumbnail</button>
+  </form>
+  <div id="channel-access-panel" hidden>
+  <form id="access">
+    <h3>User access</h3>
+    <label>Username<input name="name" required maxlength="48" autocomplete="off"></label>
+    <label class="check"><input name="removed" type="checkbox"> Remove access to this channel</label>
+    <button>Save access</button>
+  </form>
+  <button id="manage-viewers" type="button">Manage users</button>
+  </div>
+  </div>
+  </div>
+</section>
+<section id="media-panel" aria-label="Media library" hidden>
+  <div class="section-heading"><h2>Connected libraries</h2><button id="media-setup" type="button">Library setup</button></div>
+  <div id="media-libraries" class="metric-grid"></div>
+  <div id="media-browser" hidden><h3 id="media-title"></h3></div>
+</section>
+<section id="servers-panel" aria-label="Media servers" hidden>
+  <div class="section-heading"><h2>Connected servers</h2><button id="refresh-media-servers" type="button">Refresh status</button></div>
+  <div id="server-details"></div>
+  <p class="muted">Server connections are configured in the Windows launcher or the deployment environment. Credentials stay on the backend.</p>
+</section>
+<section id="settings-panel" aria-label="Settings" hidden>
+  <h2>Runtime configuration</h2>
+  <dl id="runtime-settings" class="key-values"></dl>
+  <p class="muted">Edit deployment settings in the Windows launcher environment or the Docker and Unraid container configuration, then restart JellyCast.</p>
+</section>
+<section id="create-panel" aria-labelledby="lineup-heading" hidden>
+  <h2 id="lineup-heading">Create a channel</h2>
+  <ol id="wizard-steps" class="wizard-steps" aria-label="Creation steps"><li>Details</li><li>Content</li><li>Scheduling</li><li>Review</li></ol>
+  <nav id="create-methods" class="subnav" aria-label="Channel creation method">
+    <button id="manual-method" type="button" aria-pressed="true">Choose titles</button>
+    <button id="genre-method" type="button" aria-pressed="false">By genre</button>
+    <button id="playlist-method" type="button" aria-pressed="false">Plex playlist</button>
+  </nav>
+  <div class="create-fields">
+    <label id="channel-name-field"><span id="channel-name-caption">Channel name</span><input name="name" form="channel" required maxlength="100"></label>
+    <label id="library-field">Media library<select id="libraries"></select></label>
+    <label id="new-channel-logo-field">Channel logo (optional)<input id="new-channel-logo" type="file" accept="image/png,image/jpeg,image/webp"></label>
+  </div>
+  <form id="channel">
+    <div id="programme-picker">
+      <label>Search by title<input id="title-search" type="search" maxlength="150" autocomplete="off"></label>
+      <div class="button-row"><label class="check"><input id="catalogue-grid" type="checkbox"> Grid view</label><button id="select-matches" type="button">Select all matching titles</button></div>
+      <fieldset><legend>Choose programmes</legend><div class="items" id="items" tabindex="0" aria-label="Programme list"></div></fieldset>
+    </div>
+    <p><span id="selected-count" aria-live="polite">0 selected</span> <button type="button" id="clear-selection">Clear selection</button></p>
+    <button id="confirm-manual-channel" class="primary">Create channel</button>
+    <button id="apply-lineup-items" type="button" hidden>Add selected to lineup</button>
+  </form>
+  <form id="playlist-channel" hidden>
+    <h3>Create from a Plex playlist</h3>
+    <label>Plex playlist<select id="plex-playlists"></select></label>
+    <button id="import-playlist">Create playlist channel</button>
+  </form>
+  <form id="genre-channel" hidden>
+    <h3>Build a channel by genre</h3>
+    <label>Genre<select id="library-genres" name="genre" required></select></label>
+    <button id="build-genre" disabled>Create genre channel</button>
+    <button id="build-all-genres" type="button">Build all genres in selected library</button>
+  </form>
+  <div id="wizard-scheduling" class="rule-fields" hidden>
+    <label>Start time<input id="wizard-start" type="datetime-local"></label>
+    <label>Playback schedule<select id="wizard-repeat"><option value="repeat">Repeat lineup</option><option value="once">Play once</option></select></label>
+    <label>Programme order<select id="wizard-order"><option value="shuffle">Shuffle within shows</option><option value="sequence">Sequential by show</option><option value="manual">Use lineup order</option></select></label>
+    <label>Episodes from one show in a row<input id="wizard-run" type="number" min="1" max="20" value="1" required></label>
+  </div>
+  <div id="wizard-review" hidden><h3>Schedule preview</h3><div id="wizard-preview"></div></div>
+  <div id="wizard-controls" class="button-row"><button id="wizard-back" type="button">Back</button><button id="wizard-next" type="button" class="primary">Continue</button></div>
+</section>
+<section id="schedule-panel" aria-labelledby="schedule-heading" hidden>
+  <h2 id="schedule-heading" class="sr-only">Schedule</h2>
+  <div class="schedule-controls">
+    <label>Day<input id="schedule-day" type="date"></label>
+    <button type="button" id="schedule-now">Now</button>
+    <button type="button" id="schedule-prev">Earlier</button>
+    <button type="button" id="schedule-next">Later</button>
+    <label>Zoom<select id="schedule-zoom"><option value="5">Compact</option><option value="7.4" selected>Standard</option><option value="11">Expanded</option></select></label>
+    <label>Find channel<input id="schedule-filter" type="search" placeholder="Channel name"></label>
+    <label>Category<select id="schedule-category"><option value="">All categories</option></select></label>
+    <button id="schedule-fullscreen" type="button">Full screen</button>
+  </div>
+  <div id="schedule-week" aria-label="Week days"></div>
+  <p id="schedule-status" role="status"></p>
+  <p id="guide-selection" class="muted" aria-live="polite" hidden></p>
+  <div id="schedule-scroll" class="schedule-scroll" tabindex="0" aria-label="Full-day channel schedule">
+    <div id="schedule-grid"></div>
+  </div>
+</section>
+<section id="activity-panel" aria-labelledby="activity-heading" hidden>
+  <h2 id="activity-heading">Now playing</h2>
+  <div id="playing-list"></div>
+  <h3>Recent viewing</h3>
+  <ul id="activity-history" class="data-list"></ul>
+  <h3>Media connection errors</h3>
+  <ul id="activity-errors" class="data-list"></ul>
+</section>
+<section id="viewers-panel" aria-labelledby="viewer-directory-heading" hidden>
+  <h2 id="viewer-directory-heading">User accounts</h2>
+  <p class="muted">Users can watch all enabled channels unless you remove access. Watch time is estimated from playback activity recorded since this update.</p>
+  <div id="viewer-list" aria-live="polite"></div>
+  <form id="viewer">
+    <h3>Add a user</h3>
+    <label>Username<input name="name" required minlength="3" maxlength="48" pattern="[a-z0-9][a-z0-9_.\-]{2,47}" autocomplete="off" aria-describedby="viewer-name-hint"></label>
+    <p id="viewer-name-hint" class="muted">Use 3–48 lowercase letters, digits, dots, underscores or hyphens. Start with a letter or digit.</p>
+    <label>Password<input name="password" type="password" required minlength="12" maxlength="256" autocomplete="new-password" aria-describedby="viewer-password-hint"></label>
+    <p id="viewer-password-hint" class="muted">Use 12–256 characters. Enter these credentials on the TV.</p>
+    <button class="primary">Add user</button>
+  </form>
+  <form id="viewer-grant">
+    <h3>Channel access</h3>
+    <label>User<select id="viewer-grant-name" name="name" required></select></label>
+    <label>Channel<select id="viewer-grant-channel" name="channel" required></select></label>
+    <label class="check"><input id="viewer-grant-removed" name="removed" type="checkbox"> Remove access to this channel</label>
+    <button id="viewer-save-access" disabled>Save access</button>
+  </form>
+</section>
+</div>
+</main>
+</body>
+</html>
+

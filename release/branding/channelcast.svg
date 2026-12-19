@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 460 110" role="img" aria-label="ChannelCast. Your media. Your channels.">
+<rect width="460" height="110" rx="12" fill="#080F1C"/>
+<path fill="#C5A46D" d="M78,26 A32,32 0,1 0,78,74 L69,64 A19,19 0,1 1,69,36 Z" transform="translate(8 5)"/>
+<path fill="#F4F6F9" d="M45,39 L62,50 L45,61 Z" transform="translate(8 5)"/>
+<text x="100" y="60" font-family="Inter,Roboto,sans-serif" font-size="47" font-weight="700" fill="#F4F6F9">Channel<tspan fill="#C5A46D">Cast</tspan></text>
+<text x="102" y="83" font-family="Inter,Roboto,sans-serif" font-size="16" fill="#A4ADBB">Your media. Your channels.</text></svg>

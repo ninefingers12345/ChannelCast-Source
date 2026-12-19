@@ -1,0 +1,6 @@
+<resources>
+    <style name="ChannelCastSplash" parent="JellyCastTv">
+        <item name="android:windowSplashScreenBackground">@color/channelcast_navy</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/startup_mark</item>
+    </style>
+</resources>

@@ -1,0 +1,5 @@
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@color/channelcast_navy"/>
+    <foreground android:drawable="@drawable/startup_mark"/>
+    <monochrome android:drawable="@drawable/channelcast_mono"/>
+</adaptive-icon>

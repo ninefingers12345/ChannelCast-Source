@@ -1,0 +1,93 @@
+plugins {
+    id 'com.android.application'
+}
+def apiOrigin = providers.gradleProperty('jellycastApiOrigin').orElse('http://127.0.0.1:38471').get()
+if (!(apiOrigin == 'http://127.0.0.1:38471' || apiOrigin ==~ /https:\/\/[A-Za-z0-9.-]+(:[0-9]{1,5})?/)) {
+    throw new GradleException('Use an HTTPS viewer origin or the development loopback endpoint.')
+}
+def trendingOrigin = providers.gradleProperty('jellycastTrendingOrigin').orElse('').get()
+if (trendingOrigin && !(trendingOrigin ==~ /https:\/\/[A-Za-z0-9.-]+(:[0-9]{1,5})?/)) {
+    throw new GradleException('Use an HTTPS origin for the JellyCast trending service.')
+}
+if (trendingOrigin && !file('src/main/assets/tmdb-credit.png').isFile()) {
+    throw new GradleException('Provide the approved TMDB attribution logo before enabling the feed.')
+}
+def trendingFixture = providers.gradleProperty('jellycastTrendingFixture').orElse('').get()
+if (trendingFixture && !(trendingFixture ==~ /http:\/\/127\.0\.0\.1:3847[0-9]/)) {
+    throw new GradleException('Use a loopback fixture on port 38470–38479.')
+}
+def distribution = providers.gradleProperty('jellycastDistributionRepo').orElse('').get()
+def channel = providers.gradleProperty('jellycastChannel').orElse('sideload').get()
+def releaseName = providers.gradleProperty('jellycastVersionName').orElse('0.9').get()
+def releaseCode = providers.gradleProperty('jellycastVersionCode').orElse('1').get().toInteger()
+if (!(channel in ['sideload', 'play']) || (distribution && !(distribution ==~ /[A-Za-z0-9-]+\/[A-Za-z0-9_.-]+/))) {
+    throw new GradleException('Invalid release channel or distribution repository.')
+}
+if (releaseCode < 1 || releaseCode > 2100000000 || !(releaseName ==~ /\d+\.\d+(\.\d+)?(-[A-Za-z0-9.-]+)?/)) {
+    throw new GradleException('Invalid Android release version.')
+}
+def environment = providers.gradleProperty('channelcastEnvironment').orElse('stable').get()
+def environmentLabels = [stable: 'ChannelCast', beta: 'ChannelCast Beta', alpha: 'ChannelCast Alpha', dev: 'ChannelCast Dev']
+if (!environmentLabels.containsKey(environment)) throw new GradleException('Choose stable, beta, alpha or dev.')
+if (environment != 'stable' && (distribution || channel != 'sideload')) {
+    throw new GradleException('Experimental builds use private sideload distribution.')
+}
+def prefix = environment == 'stable' ? 'CHANNELCAST' : 'CHANNELCAST_' + environment.toUpperCase(Locale.ROOT)
+def signing = ['KEYSTORE', 'STORE_PASSWORD', 'KEY_ALIAS', 'KEY_PASSWORD'].collect { prefix + '_' + it }
+    .collect { providers.environmentVariable(it).orNull }
+if (signing.any { it } && !signing.every { it }) throw new GradleException('Incomplete Android signing configuration.')
+android {
+    namespace 'local.jellycast.tv'
+    compileSdk 36
+
+    defaultConfig {
+        applicationId(environment == 'stable' ? 'local.channelcast.tv' : 'local.channelcast.tv.' + environment)
+        manifestPlaceholders = [channelcastLabel: environmentLabels[environment]]
+        minSdk 25
+        targetSdk 35
+        versionCode releaseCode
+        versionName releaseName
+        buildConfigField 'String', 'API_ORIGIN', '""'
+        buildConfigField 'String', 'UPDATE_REPOSITORY', '""'
+        buildConfigField 'String', 'TRENDING_ORIGIN', '"' + trendingOrigin + '"'
+    }
+
+    signingConfigs {
+        if (signing.every { it }) {
+            production {
+                storeFile file(signing[0])
+                storePassword signing[1]
+                keyAlias signing[2]
+                keyPassword signing[3]
+            }
+        }
+    }
+    buildTypes {
+        debug {
+            buildConfigField 'String', 'API_ORIGIN', '"' + apiOrigin + '"'
+            if (trendingFixture) buildConfigField 'String', 'TRENDING_ORIGIN', '"' + trendingFixture + '"'
+        }
+        release {
+            if (signingConfigs.findByName('production')) signingConfig signingConfigs.production
+            if (channel == 'sideload' && distribution) {
+                buildConfigField 'String', 'UPDATE_REPOSITORY', '"' + distribution + '"'
+                sourceSets.release.manifest.srcFile 'src/sideload/AndroidManifest.xml'
+                sourceSets.release.res.srcDir 'src/sideload/res'
+            }
+        }
+    }
+    sourceSets.main.java.srcDir('../shared-mpv/src/main/java')
+    buildFeatures { buildConfig true }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+dependencies {
+    implementation 'io.github.makd:mpv-android:2026.12.17'
+    implementation 'androidx.core:core:1.15.0'
+    implementation 'androidx.media3:media3-exoplayer:1.6.1'
+    implementation 'androidx.media3:media3-exoplayer-hls:1.6.1'
+    implementation 'androidx.media3:media3-datasource-okhttp:1.6.1'
+    implementation 'androidx.media3:media3-ui:1.6.1'
+}

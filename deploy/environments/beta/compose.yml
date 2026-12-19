@@ -1,0 +1,32 @@
+name: channelcast-beta
+services:
+  backend:
+    container_name: channelcast-beta
+    image: ${CHANNELCAST_IMAGE:?Set an approved image digest for beta}
+    platform: linux/amd64
+    network_mode: host
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 15s
+    environment:
+      JELLYCAST_BIND_ADDRESS: ${CHANNELCAST_BIND:-127.0.0.1}
+      JELLYCAST_API_PORT: "38473"
+      JELLYCAST_DATA_DIRECTORY: /data
+      JELLYCAST_PROVIDER: ${CHANNELCAST_PROVIDER:-plex}
+      JELLYCAST_PROVIDER_ORIGIN: ${CHANNELCAST_PROVIDER_ORIGIN:?Set the media server origin}
+      JELLYCAST_PROVIDER_TOKEN_FILE: /run/secrets/media_token
+      JELLYCAST_ADMIN_KEY_FILE: /run/secrets/admin_key
+      JELLYCAST_LAN_VIEWER: ${CHANNELCAST_LAN_VIEWER:-0}
+    volumes:
+      - data:/data
+    secrets:
+      - media_token
+      - admin_key
+volumes:
+  data:
+    name: channelcast-beta-data
+secrets:
+  media_token:
+    file: /mnt/user/appdata/channelcast-environments/beta/secrets/media_token
+  admin_key:
+    file: /mnt/user/appdata/channelcast-environments/beta/secrets/admin_key

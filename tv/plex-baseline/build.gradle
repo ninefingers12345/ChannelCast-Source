@@ -1,0 +1,35 @@
+plugins { id 'com.android.application' }
+
+def sharedAuth = tasks.register('syncPlexCode', Sync) {
+    from('../app/src/main/java/local/jellycast/tv') {
+        include 'DirectProvider.java', 'DirectSchedule.java', 'ServerAddress.java', 'PlaybackRecovery.java'
+    }
+    into(layout.buildDirectory.dir('generated/plexAuth/local/jellycast/tv'))
+}
+
+android {
+    namespace 'local.jellycast.tv'
+    compileSdk 36
+    defaultConfig {
+        applicationId 'local.channelcast.plexbaseline'
+        minSdk 25
+        targetSdk 35
+        versionCode 9
+        versionName '0.93.6'
+        buildConfigField 'String', 'TRENDING_ORIGIN', '""'
+    }
+    sourceSets.main.java.srcDir('../shared-mpv/src/main/java')
+    buildFeatures { buildConfig true }
+    sourceSets.main.java.srcDir(layout.buildDirectory.dir('generated/plexAuth'))
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+tasks.named('preBuild').configure { dependsOn(sharedAuth) }
+dependencies {
+    implementation 'io.github.makd:mpv-android:2026.12.17'
+    implementation 'androidx.media3:media3-exoplayer:1.6.1'
+    implementation 'androidx.media3:media3-datasource-okhttp:1.6.1'
+    implementation 'androidx.media3:media3-ui:1.6.1'
+}

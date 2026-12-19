@@ -1,0 +1,1082 @@
+package local.jellycast.tv;
+
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.InetAddress;
+import java.net.HttpURLConnection;
+import java.net.URI;
+import java.net.URLDecoder;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.UUID;
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+final class DirectProvider {
+    private static final int PAGE_SIZE = 200;
+    private static final int MAX_ITEMS = 100000;
+    private static final String PLEX_ACCOUNT = "https://plex.tv";
+    private static final String PLEX_RESOURCES = "https://clients.plex.tv";
+
+    static final class Rejected extends IllegalStateException {
+        final int status;
+        Rejected(int status) {
+            super(status == 401 ? "The media server rejected the sign-in." :
+                status == 403 ? "This account does not have access to that media." :
+                status == 404 ? "The media server could not find the requested item." :
+                "The media server request failed (HTTP " + status + ").");
+            this.status = status;
+        }
+    }
+
+    static final class Snapshot {
+        final List<DirectSchedule.Item> items;
+        final List<DirectSchedule.Group> groups;
+        final JSONObject libraryCounts;
+        Snapshot(List<DirectSchedule.Item> items, List<DirectSchedule.Group> groups, JSONObject libraryCounts) {
+            this.items = items; this.groups = groups; this.libraryCounts = libraryCounts;
+        }
+    }
+
+    final String kind, origin, name, user, device, token;
+    final boolean preview;
+    String plexRoute = "Unknown connection type";
+    private final android.util.LruCache<String, String> seriesSummaries = new android.util.LruCache<>(128);
+    private final android.util.LruCache<String, String> seriesBackdrops = new android.util.LruCache<>(64);
+    DirectProvider(String kind, String origin, String name, String user, String device, String token, boolean preview) {
+        this.kind = kind; this.origin = ServerAddress.parse(origin, preview); this.name = name; this.user = user;
+        this.device = device; this.token = token; this.preview = preview;
+    }
+    boolean plex() { return kind.equals("plex"); }
+
+    static JSONObject json(Object... fields) {
+        JSONObject result = new JSONObject();
+        try {
+            for (int i = 0; i < fields.length; i += 2) result.put((String)fields[i], fields[i + 1]);
+        } catch (org.json.JSONException error) { throw new IllegalArgumentException("Invalid media request.", error); }
+        return result;
+    }
+
+    static JSONArray array(JSONObject value, String key) {
+        JSONArray rows = value == null ? null : value.optJSONArray(key);
+        return rows == null ? new JSONArray() : rows;
+    }
+
+    static String encode(String value) {
+        try { return URLEncoder.encode(value, "UTF-8"); }
+        catch (java.io.UnsupportedEncodingException impossible) { throw new AssertionError(impossible); }
+    }
+
+    static Map<String,String> headers(String kind, String device, String token) {
+        Map<String,String> headers = new LinkedHashMap<>();
+        if (kind.equals("plex")) {
+            headers.put("X-Plex-Product", "ChannelCast");
+            headers.put("X-Plex-Platform", "Android");
+            headers.put("X-Plex-Client-Identifier", device);
+            if (!token.isEmpty()) headers.put("X-Plex-Token", token);
+        } else {
+            headers.put("Authorization", "MediaBrowser Client=\"ChannelCast\", Device=\"Android TV\", DeviceId=\"" +
+                device + "\", Version=\"" + BuildConfig.VERSION_NAME + "\"" +
+                (token.isEmpty() ? "" : ", Token=\"" + token + "\""));
+        }
+        return headers;
+    }
+
+    private static Object request(String origin, String path, String method, JSONObject body,
+                                  Map<String,String> headers, boolean preview) throws Exception {
+        return request(origin, path, method, body, headers, preview, 20000);
+    }
+
+    private static Object request(String origin, String path, String method, JSONObject body,
+                                  Map<String,String> headers, boolean preview, int readTimeout) throws Exception {
+        long started = android.os.SystemClock.elapsedRealtime();
+        if (!path.startsWith("/") || path.startsWith("//")) throw new java.io.IOException("Invalid media server path.");
+        HttpURLConnection connection = ServerAddress.open(origin, path, preview);
+        try {
+            connection.setConnectTimeout(6000);
+            connection.setReadTimeout(readTimeout);
+            connection.setRequestMethod(method);
+            connection.setRequestProperty("Accept", "application/json");
+            for (Map.Entry<String,String> header : headers.entrySet()) connection.setRequestProperty(header.getKey(), header.getValue());
+            if (body != null) {
+                connection.setDoOutput(true);
+                connection.setRequestProperty("Content-Type", "application/json");
+                try (java.io.OutputStream out = connection.getOutputStream()) {
+                    out.write(body.toString().getBytes(StandardCharsets.UTF_8));
+                }
+            }
+            int status = connection.getResponseCode();
+            if (status < 200 || status >= 300) throw new Rejected(status);
+            try (InputStream stream = connection.getInputStream(); ByteArrayOutputStream response = new ByteArrayOutputStream()) {
+                byte[] buffer = new byte[8192];
+                for (int n; (n = stream.read(buffer)) != -1;) {
+                    if (response.size() + n > 16 * 1024 * 1024) throw new java.io.IOException("Media metadata response is too large.");
+                    response.write(buffer, 0, n);
+                }
+                String value = new String(response.toByteArray(), StandardCharsets.UTF_8).trim();
+                if (headers.containsKey("X-Plex-Product") && value.startsWith("<")) return plexXml(value, path);
+                return value.startsWith("[") ? new JSONArray(value) : value.isEmpty() ? new JSONObject() : new JSONObject(value);
+            }
+        } finally {
+            connection.disconnect();
+            String stage = path.startsWith("/api/v2/pins") ? "authentication" :
+                path.startsWith("/api/v2/resources") ? "server_discovery" :
+                path.equals("/library/sections") || path.startsWith("/UserViews") ? "library_discovery" : "provider_request";
+            timing(stage, started);
+        }
+    }
+
+    private static Object plexXml(String value, String path) throws Exception {
+        org.xmlpull.v1.XmlPullParser xml = android.util.Xml.newPullParser();
+        xml.setFeature(org.xmlpull.v1.XmlPullParser.FEATURE_PROCESS_DOCDECL, false);
+        xml.setInput(new java.io.StringReader(value));
+        java.util.ArrayDeque<JSONObject> parents = new java.util.ArrayDeque<>();
+        JSONObject document = new JSONObject();
+        parents.push(document);
+        for (int event = xml.nextToken(); event != org.xmlpull.v1.XmlPullParser.END_DOCUMENT; event = xml.nextToken()) {
+            if (event == org.xmlpull.v1.XmlPullParser.DOCDECL)
+                throw new java.io.IOException("Unexpected declaration in Plex response.");
+            if (event == org.xmlpull.v1.XmlPullParser.END_TAG) { parents.pop(); continue; }
+            if (event != org.xmlpull.v1.XmlPullParser.START_TAG) continue;
+            if (parents.size() > 32) throw new java.io.IOException("Plex response is nested too deeply.");
+            String tag = xml.getName();
+            JSONObject parent = parents.peek();
+            JSONObject child = new JSONObject();
+            for (int index = 0; index < xml.getAttributeCount(); index++) {
+                String key = xml.getAttributeName(index);
+                String attribute = xml.getAttributeValue(index);
+                if (key.equals("local") || key.equals("relay") || key.equals("httpsRequired"))
+                    child.put(key, attribute.equals("1") || attribute.equalsIgnoreCase("true"));
+                else child.put(key, attribute);
+            }
+            if (parents.size() == 1) {
+                if (!tag.equals("MediaContainer")) throw new java.io.IOException("Unexpected Plex response format.");
+                parent.put(tag, child);
+            } else {
+                String key = tag.equals("Connection") ? "connections" :
+                    tag.equals("Video") || tag.equals("Track") || tag.equals("Playlist") ||
+                    tag.equals("Directory") && !path.equals("/library/sections") ? "Metadata" : tag;
+                JSONArray rows = parent.optJSONArray(key);
+                if (rows == null) { rows = new JSONArray(); parent.put(key, rows); }
+                rows.put(child);
+            }
+            parents.push(child);
+        }
+        return path.startsWith("/api/v2/resources") ? array(document.optJSONObject("MediaContainer"), "Device") : document;
+    }
+
+    JSONObject get(String path) throws Exception { return send(path, "GET", null); }
+    JSONObject send(String path, String method, JSONObject body) throws Exception {
+        return (JSONObject)request(origin, path, method, body, headers(kind, device, token), preview);
+    }
+
+    static JSONObject plexPin(String device, String fixture) throws Exception {
+        return (JSONObject)request(plexOrigin(PLEX_ACCOUNT, fixture), "/api/v2/pins?strong=false", "POST", null,
+            headers("plex", device, ""), BuildConfig.DEBUG);
+    }
+
+    static String plexClaim(String device, long pin, String fixture) throws Exception {
+        JSONObject result = (JSONObject)request(plexOrigin(PLEX_ACCOUNT, fixture), "/api/v2/pins/" + pin, "GET", null,
+            headers("plex", device, ""), BuildConfig.DEBUG);
+        return field(result, "authToken");
+    }
+
+    static void verifyPlexAccount(String device, String account, String fixture) throws Exception {
+        Object result = request(plexOrigin(PLEX_ACCOUNT, fixture), "/api/v2/user", "GET", null,
+            headers("plex", device, account), BuildConfig.DEBUG);
+        if (!(result instanceof JSONObject) || field((JSONObject)result, "id").isEmpty())
+            throw new IllegalStateException("Plex did not return a valid account profile.");
+    }
+
+    static JSONArray plexServers(String device, String account, String fixture) throws Exception {
+        Object response = request(plexOrigin(PLEX_RESOURCES, fixture), "/api/v2/resources?includeHttps=1&includeRelay=1&includeIPv6=1",
+            "GET", null, headers("plex", device, account), BuildConfig.DEBUG);
+        if (response instanceof JSONArray) return (JSONArray)response;
+        JSONObject root = (JSONObject)response;
+        return array(root.optJSONObject("MediaContainer"), "Device");
+    }
+
+    private static String plexOrigin(String production, String fixture) {
+        return BuildConfig.DEBUG && fixture != null && fixture.matches("http://127\\.0\\.0\\.1:3847[0-9]") ? fixture : production;
+    }
+
+    private static final class EmptyPlexLibraries extends IllegalStateException {
+        EmptyPlexLibraries() { super("Plex linked the account but returned no movie or TV libraries. Check library access for this account."); }
+    }
+
+    static final class Connected {
+        final DirectProvider provider;
+        final JSONArray libraries;
+        Connected(DirectProvider provider, JSONArray libraries) {
+            this.provider = provider;
+            this.libraries = libraries;
+        }
+    }
+
+    static Connected plexConnect(JSONObject server, String device, String fixture, boolean allowLocalHttp) throws Exception {
+        return plexConnect(server, device, fixture, allowLocalHttp, "");
+    }
+
+    static Connected plexConnect(JSONObject server, String device, String fixture, boolean allowLocalHttp,
+            String excludedOrigin) throws Exception {
+        return plexConnect(server, device, fixture, allowLocalHttp, excludedOrigin, false);
+    }
+
+    static Connected plexConnect(JSONObject server, String device, String fixture, boolean allowLocalHttp,
+            String excludedOrigin, boolean waitForPreferredRoute) throws Exception {
+        String access = field(server, "accessToken");
+        if (access.isEmpty()) throw new IllegalStateException("Plex did not grant access to this server.");
+        JSONArray connections = array(server, "connections");
+        List<JSONObject> choices = new ArrayList<>();
+        for (int i = 0; i < connections.length(); i++) {
+            JSONObject connection = connections.optJSONObject(i);
+            if (connection != null) choices.add(connection);
+        }
+        Map<String,Integer> endpoints = new LinkedHashMap<>();
+        java.util.concurrent.ExecutorService workers = java.util.concurrent.Executors.newFixedThreadPool(4);
+        java.util.concurrent.CompletionService<Connected> probes =
+            new java.util.concurrent.ExecutorCompletionService<>(workers);
+        int submitted = 0;
+        java.util.Map<java.util.concurrent.Future<Connected>,Integer> priorities = new java.util.HashMap<>();
+        int[] waiting = new int[4];
+        long started = android.os.SystemClock.elapsedRealtime();
+        try {
+            int unsupported = 0;
+            for (JSONObject connection : choices) {
+                String uri = field(connection, "uri");
+                if (uri.isEmpty() && connection.optBoolean("local") && field(connection, "protocol").equals("http")) {
+                    String address = field(connection, "address");
+                    int port = connection.optInt("port");
+                    if (ServerAddress.privateAddress(address) && port > 0) uri = "http://" + address + ":" + port;
+                }
+                boolean preview = fixture != null && plexOrigin(PLEX_ACCOUNT, fixture).equals(uri);
+                String origin;
+                try { origin = ServerAddress.parse(uri, preview); }
+                catch (IllegalArgumentException invalid) { unsupported++; continue; }
+                if (!origin.startsWith("https://") && (server.optBoolean("httpsRequired") ||
+                    !preview && (!allowLocalHttp || !connection.optBoolean("local") || connection.optBoolean("relay")))) continue;
+                addPlexEndpoint(endpoints, origin, connectionPriority(connection));
+            }
+            // A server can advertise a plex.direct hostname even when the TV cannot resolve it.
+            // Check the advertised LAN address separately, verifying server identity before using the token.
+            if (allowLocalHttp && !server.optBoolean("httpsRequired")) for (JSONObject connection : choices) {
+                if (!connection.optBoolean("local") || connection.optBoolean("relay")) continue;
+                String origin = localPlexOrigin(connection);
+                if (origin == null) continue;
+                addPlexEndpoint(endpoints, origin, 1);
+            }
+            endpoints.remove(excludedOrigin);
+            List<Map.Entry<String,Integer>> routes = new ArrayList<>(endpoints.entrySet());
+            // Start one candidate from each route class before trying additional addresses in that class.
+            List<Map.Entry<String,Integer>> attempts = new ArrayList<>();
+            for (int rank = 0; rank < waiting.length; rank++) {
+                for (Map.Entry<String,Integer> entry : routes) if (entry.getValue() == rank) {
+                    attempts.add(entry);
+                    break;
+                }
+            }
+            for (Map.Entry<String,Integer> entry : routes) if (!attempts.contains(entry)) attempts.add(entry);
+            for (Map.Entry<String,Integer> entry : attempts) {
+                if (submitted >= 16) break;
+                int priority = entry.getValue();
+                priorities.put(probes.submit(() -> {
+                    if (priority > 0) Thread.sleep(priority * 350L);
+                    return plexProbe(server, device, entry.getKey(), fixture, priority);
+                }), priority);
+                waiting[priority]++;
+                submitted++;
+            }
+            plexDiagnostic("plex_candidates=" + submitted + " unsupported=" + unsupported);
+            Rejected denied = null;
+            Connected preferred = null;
+            int bestPriority = waiting.length;
+            long preferUntil = Long.MAX_VALUE;
+            boolean emptyLibraries = false;
+            boolean tls = false, dns = false;
+            java.util.Set<String> failures = new java.util.LinkedHashSet<>();
+            for (int i = 0; i < submitted; i++) {
+                long remaining = Math.min(started + 15000, preferUntil) - android.os.SystemClock.elapsedRealtime();
+                if (remaining <= 0) break;
+                java.util.concurrent.Future<Connected> result = probes.poll(remaining, java.util.concurrent.TimeUnit.MILLISECONDS);
+                if (result == null) break;
+                int priority = priorities.get(result);
+                waiting[priority]--;
+                try {
+                    Connected connected = result.get();
+                    if (priority < bestPriority) {
+                        if (preferred == null && !waitForPreferredRoute) preferUntil = android.os.SystemClock.elapsedRealtime() + 500;
+                        preferred = connected;
+                        bestPriority = priority;
+                    }
+                }
+                catch (java.util.concurrent.ExecutionException failure) {
+                    Throwable cause = failure.getCause();
+                    failures.add(plexFailure(cause));
+                    plexDiagnostic("plex_probe_failure=" + cause.getClass().getSimpleName() +
+                        (cause instanceof Rejected ? " http=" + ((Rejected)cause).status : ""));
+                    emptyLibraries |= cause instanceof EmptyPlexLibraries;
+                    tls |= cause instanceof javax.net.ssl.SSLException;
+                    dns |= cause instanceof java.net.UnknownHostException;
+                    if (cause instanceof Rejected && (((Rejected)cause).status == 401 || ((Rejected)cause).status == 403))
+                        denied = (Rejected)cause;
+                }
+                boolean betterOutstanding = false;
+                for (int rank = 0; rank < bestPriority; rank++) betterOutstanding |= waiting[rank] > 0;
+                if (preferred != null && !betterOutstanding) return preferred;
+            }
+            if (preferred != null) return preferred;
+            if (emptyLibraries) throw new EmptyPlexLibraries();
+            if (denied != null) throw new IllegalStateException(denied.status == 401
+                ? "This Plex server rejected its access token. Reconnect to Plex for fresh credentials."
+                : "This Plex server denied library access. Check that its libraries are shared with this account.");
+            if (submitted == 0) throw new IllegalStateException("Plex supplied no supported server addresses. Try entering the address manually.");
+            if (tls) throw new IllegalStateException("A Plex HTTPS connection failed certificate verification. Check the TV date or try another server address.");
+            if (dns) throw new IllegalStateException("The TV could not resolve a Plex server address. Try entering the server address manually.");
+            if (!failures.isEmpty()) throw new IllegalStateException("Plex connection failed (" +
+                android.text.TextUtils.join(", ", failures).replace('_', ' ') + "). See connection diagnostics.");
+        } finally {
+            workers.shutdownNow();
+            timing("plex_connection", started);
+        }
+        throw new IllegalStateException("The TV could not reach the Plex server. Check that it is online, or enter its address manually.");
+    }
+
+    private static void addPlexEndpoint(Map<String,Integer> endpoints, String origin, int priority) {
+        Integer existing = endpoints.get(origin);
+        if (existing == null || priority < existing) endpoints.put(origin, priority);
+    }
+
+    private static String localPlexOrigin(JSONObject endpoint) {
+        String address = field(endpoint, "address").toLowerCase(Locale.ROOT);
+        int port = endpoint.optInt("port");
+        try {
+            URI advertised = new URI(field(endpoint, "uri"));
+            String host = advertised.getHost();
+            if (port == 0) port = advertised.getPort();
+            if (host != null && address.isEmpty()) address = host.toLowerCase(Locale.ROOT);
+            if (host != null && !ServerAddress.privateAddress(address)) {
+                java.util.regex.Matcher alias = java.util.regex.Pattern.compile(
+                    "^([0-9]{1,3}(?:-[0-9]{1,3}){3})[.][a-z0-9-]+[.]plex[.]direct$",
+                    java.util.regex.Pattern.CASE_INSENSITIVE).matcher(host);
+                if (alias.matches()) address = alias.group(1).replace('-', '.');
+            }
+        } catch (java.net.URISyntaxException ignored) { }
+        if (address.contains(":") && !address.startsWith("[")) address = "[" + address + "]";
+        return ServerAddress.privateAddress(address) && port > 0 && port <= 65535
+            ? "http://" + address + ":" + port : null;
+    }
+
+    private static String plexFailure(Throwable failure) {
+        if (failure instanceof Rejected) return "http_" + ((Rejected)failure).status;
+        if (failure instanceof java.net.UnknownHostException) return "dns_failure";
+        if (failure instanceof java.net.SocketTimeoutException) return "timeout";
+        if (failure instanceof java.net.ConnectException) return "tcp_connection_failed";
+        if (failure instanceof javax.net.ssl.SSLException) return "tls_failure";
+        if (failure instanceof PlexIdentityMismatch) return "wrong_server_identity";
+        if (failure instanceof EmptyPlexLibraries) return "no_libraries";
+        return "invalid_response";
+    }
+
+    private static final class PlexIdentityMismatch extends IllegalStateException {
+        PlexIdentityMismatch() { super("That address did not identify itself as the selected Plex server."); }
+    }
+
+    private static Connected plexProbe(JSONObject server, String device, String origin, String fixture, int rank) throws Exception {
+        long started = android.os.SystemClock.elapsedRealtime();
+        String result = "ok";
+        try {
+            return plexConnectAt(server, device, origin, fixture);
+        } catch (Exception failure) {
+            result = plexFailure(failure);
+            throw failure;
+        } finally {
+            URI uri = URI.create(origin);
+            String host = uri.getHost();
+            if (host.endsWith(".plex.direct")) host = "*.plex.direct";
+            else host = "host-" + Integer.toHexString(host.hashCode());
+            plexDiagnostic("plex_endpoint=" + uri.getScheme() + "://" + host + ":" + uri.getPort() +
+                " rank=" + rank + " result=" + result + " ms=" + (android.os.SystemClock.elapsedRealtime() - started));
+        }
+    }
+
+    static Connected plexConnectAt(JSONObject server, String device, String input, String fixture) throws Exception {
+        boolean preview = fixture != null && plexOrigin(PLEX_ACCOUNT, fixture).equals(input.trim());
+        String origin = ServerAddress.parse(input, preview);
+        if (server.optBoolean("httpsRequired") && !origin.startsWith("https://"))
+            throw new IllegalStateException("This Plex server requires its HTTPS address.");
+        String expected = field(server, "clientIdentifier");
+        if (expected.isEmpty()) throw new IllegalStateException("Plex did not identify this server. Link your account again.");
+        String actual;
+        try {
+            actual = plexIdentity(origin, "/identity", device, "", preview);
+        } catch (Rejected status) {
+            if (!origin.startsWith("https://") || (status.status != 401 && status.status != 403 && status.status != 404)) throw status;
+            actual = plexIdentity(origin, "/", device, field(server, "accessToken"), preview);
+        }
+        if (!expected.equals(actual)) throw new PlexIdentityMismatch();
+        plexDiagnostic("plex_stage=server_identity result=ok");
+        if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+        return plexLibraries(server, device, origin, preview);
+    }
+
+    private static String plexIdentity(String origin, String path, String device, String token, boolean preview) throws Exception {
+        Object response = request(origin, path, "GET", null, headers("plex", device, token), preview, 3500);
+        if (!(response instanceof JSONObject)) throw new PlexIdentityMismatch();
+        return field(((JSONObject)response).optJSONObject("MediaContainer"), "machineIdentifier");
+    }
+
+    private static Connected plexLibraries(JSONObject server, String device, String origin, boolean preview) throws Exception {
+        String access = field(server, "accessToken");
+        if (access.isEmpty()) throw new IllegalStateException("Plex did not grant access to this server.");
+        DirectProvider provider = new DirectProvider("plex", origin, field(server, "name"),
+            field(server, "clientIdentifier"), device, access, preview);
+        provider.plexRoute = plexRouteForOrigin(server, origin, preview);
+        JSONArray libraries = provider.libraries(8000);
+        if (libraries.length() == 0)
+            throw new EmptyPlexLibraries();
+        plexDiagnostic("plex_stage=library_access result=ok");
+        return new Connected(provider, libraries);
+    }
+
+    private static final java.util.ArrayDeque<String> PLEX_DIAGNOSTICS = new java.util.ArrayDeque<>();
+
+    static synchronized void plexDiagnostic(String event) {
+        if (PLEX_DIAGNOSTICS.size() == 20) PLEX_DIAGNOSTICS.removeFirst();
+        PLEX_DIAGNOSTICS.addLast(event);
+        android.util.Log.i("JellyCastSetup", event);
+    }
+
+    static synchronized String plexDiagnostics() {
+        return android.text.TextUtils.join("\n", PLEX_DIAGNOSTICS);
+    }
+
+    static void timing(String stage, long started) {
+        android.util.Log.i("JellyCastSetup", stage + "_ms=" + (android.os.SystemClock.elapsedRealtime() - started));
+    }
+
+    static String plexRouteClass(JSONObject row) {
+        if (row == null) return "Unknown connection type";
+        if (row.optBoolean("relay")) return "Plex Relay";
+        if (!row.has("local")) return "Unknown connection type";
+        return row.optBoolean("local") ? "Plex local direct" : "Plex remote direct";
+    }
+
+    static String plexRouteForOrigin(JSONObject server, String origin, boolean preview) {
+        JSONArray rows = array(server, "connections");
+        for (int i = 0; i < rows.length(); i++) {
+            JSONObject row = rows.optJSONObject(i);
+            if (row == null) continue;
+            try {
+                if (origin.equals(ServerAddress.parse(field(row, "uri"), preview))) return plexRouteClass(row);
+            } catch (IllegalArgumentException invalid) { /* An invalid advertisement cannot be selected. */ }
+            if (row.optBoolean("local") && !row.optBoolean("relay") && origin.equals(localPlexOrigin(row)))
+                return "Plex local direct";
+        }
+        return "Plex custom connection";
+    }
+
+    void restorePlexRoute(String route) {
+        if ("Plex local direct".equals(route) || "Plex remote direct".equals(route) ||
+                "Plex Relay".equals(route) || "Plex custom connection".equals(route)) plexRoute = route;
+    }
+
+    private static int connectionPriority(JSONObject row) {
+        if (row.optBoolean("relay")) return 3;
+        if (field(row, "uri").toLowerCase(Locale.ROOT).startsWith("https:")) return row.optBoolean("local") ? 0 : 2;
+        return 1;
+    }
+
+    static JSONArray discoverJellyfin() throws Exception {
+        JSONArray results = new JSONArray();
+        byte[] message = "Who is JellyfinServer?".getBytes(StandardCharsets.UTF_8);
+        try (DatagramSocket socket = new DatagramSocket()) {
+            socket.setBroadcast(true);
+            socket.send(new DatagramPacket(message, message.length, InetAddress.getByName("255.255.255.255"), 7359));
+            long end = System.nanoTime() + 1500000000L;
+            Map<String,JSONObject> found = new LinkedHashMap<>();
+            while (System.nanoTime() < end) {
+                socket.setSoTimeout((int)Math.max(1, (end - System.nanoTime()) / 1000000));
+                DatagramPacket packet = new DatagramPacket(new byte[4096], 4096);
+                try { socket.receive(packet); }
+                catch (java.net.SocketTimeoutException done) { break; }
+                try {
+                    JSONObject row = new JSONObject(new String(packet.getData(), 0, packet.getLength(), StandardCharsets.UTF_8));
+                    String address = ServerAddress.parse(field(row, "Address"), false);
+                    URI uri = new URI(address);
+                    if (!packet.getAddress().getHostAddress().equals(uri.getHost())) continue;
+                    if (!found.containsKey(address)) found.put(address, json("address", address, "name", row.optString("Name", "Jellyfin")));
+                } catch (IllegalArgumentException | org.json.JSONException ignored) { }
+            }
+            for (JSONObject row : found.values()) results.put(row);
+        }
+        return results;
+    }
+
+    DirectProvider jellyfinLogin(String username, String password) throws Exception {
+        return authenticated(send("/Users/AuthenticateByName", "POST", json("Username", username, "Pw", password)));
+    }
+    JSONObject quickConnect() throws Exception {
+        try { return send("/QuickConnect/Initiate", "POST", new JSONObject()); }
+        catch (Rejected error) {
+            if (error.status != 405) throw error;
+            return get("/QuickConnect/Initiate");
+        }
+    }
+    boolean quickReady(String secret) throws Exception {
+        return get("/QuickConnect/Connect?secret=" + encode(secret)).optBoolean("Authenticated");
+    }
+    DirectProvider quickLogin(String secret) throws Exception {
+        return authenticated(send("/Users/AuthenticateWithQuickConnect", "POST", json("Secret", secret)));
+    }
+    private DirectProvider authenticated(JSONObject data) throws Exception {
+        String access = field(data, "AccessToken");
+        JSONObject viewer = data.optJSONObject("User");
+        String id = field(viewer, "Id");
+        if (access.isEmpty() || !id.matches("[a-fA-F0-9-]{32,36}")) throw new IllegalStateException("Jellyfin sign-in returned an incomplete account.");
+        String serverName = field(get("/System/Info/Public"), "ServerName");
+        return new DirectProvider(kind, origin, serverName.isEmpty() ? "Jellyfin" : serverName, id, device, access, preview);
+    }
+
+    JSONArray libraries() throws Exception {
+        return libraries(20000);
+    }
+
+    private JSONArray libraries(int readTimeout) throws Exception {
+        JSONArray source = plex() ? array(((JSONObject)request(origin, "/library/sections", "GET", null,
+            headers(kind, device, token), preview, readTimeout)).optJSONObject("MediaContainer"), "Directory") :
+            array(get("/UserViews?userId=" + encode(user)), "Items");
+        JSONArray result = new JSONArray();
+        for (int i = 0; i < source.length(); i++) {
+            JSONObject row = source.getJSONObject(i);
+            String type = field(row, plex() ? "type" : "CollectionType");
+            boolean television = type.equals(plex() ? "show" : "tvshows");
+            if (!television && !type.equals(plex() ? "movie" : "movies")) continue;
+            String id = field(row, plex() ? "key" : "Id");
+            if (!validId(id)) continue;
+            result.put(json("id", id, "name", field(row, plex() ? "title" : "Name"), "tv", television));
+        }
+        return result;
+    }
+
+    private boolean validId(String id) { return id.matches(plex() ? "[0-9]{1,20}" : "[a-fA-F0-9-]{32,36}"); }
+
+    private interface Row { void accept(JSONObject row) throws Exception; }
+    private void pages(String path, boolean plex, Row accept) throws Exception {
+        pages(path, plex, accept, null, "");
+    }
+
+    private void pages(String path, boolean plex, Row accept, Progress progress, String stage) throws Exception {
+        for (int offset = 0; offset < MAX_ITEMS; offset += PAGE_SIZE) {
+            String separator = path.contains("?") ? "&" : "?";
+            String paging = plex ? "X-Plex-Container-Start=" + offset + "&X-Plex-Container-Size=" + PAGE_SIZE :
+                "startIndex=" + offset + "&limit=" + PAGE_SIZE;
+            JSONObject data = get(path + separator + paging);
+            JSONObject container = plex ? data.optJSONObject("MediaContainer") : data;
+            JSONArray rows = array(container, plex ? "Metadata" : "Items");
+            for (int i = 0; i < rows.length(); i++) accept.accept(rows.getJSONObject(i));
+            int total = container == null ? -1 : container.optInt(plex ? "totalSize" : "TotalRecordCount", -1);
+            if (progress != null) {
+                int done = offset + rows.length();
+                progress.update(total > 0 ? stage : stage + " · " + done + " retrieved", done, Math.max(0,total));
+            }
+            if (rows.length() < PAGE_SIZE || (total >= 0 && offset + rows.length() >= total)) return;
+        }
+        throw new IllegalStateException("The selected library exceeds the catalogue limit.");
+    }
+
+    private String jellyfinItems(String id, String type) {
+        return "/Items?userId=" + encode(user) + "&parentId=" + encode(id) + "&recursive=true&includeItemTypes=" + type +
+            "&fields=Genres,Studios,ProductionLocations,DateCreated,Overview,MediaStreams,Tags" + (type.equals("Movie") && !BuildConfig.TRENDING_ORIGIN.isEmpty()
+                ? ",ProviderIds" : "") + "&sortBy=SortName,Id&enableUserData=false";
+    }
+
+    interface Progress {
+        void update(String stage, int completed, int total);
+        default void phase(int index, String message) { update(message, 0, 0); }
+    }
+
+    Snapshot scan(JSONArray libraries, boolean playlists, boolean collections, Progress progress) throws Exception {
+        Map<String,DirectSchedule.Item> items = new LinkedHashMap<>();
+        JSONObject libraryCounts = new JSONObject();
+        List<String> sections = new ArrayList<>();
+        for (int n = 0; n < libraries.length(); n++) {
+            JSONObject library = libraries.getJSONObject(n);
+            String id = library.getString("id");
+            if (!validId(id)) throw new IllegalArgumentException("Invalid media library.");
+            sections.add(id);
+            boolean tv = library.optBoolean("tv");
+            String name = library.optString("name");
+            String location = "Library " + (n + 1) + " of " + libraries.length() + " · " + name;
+            progress.update(location, 0, 0);
+            Map<String,JSONObject> series = new LinkedHashMap<>();
+            String section = "/library/sections/" + id + "/all?type=";
+            if (tv) pages(plex() ? section + "2" : jellyfinItems(id, "Series"), plex(),
+                row -> series.put(field(row, plex() ? "ratingKey" : "Id"), row), progress, "Series · " + location);
+            if (tv) progress.update("Reading episodes · " + location, 0, 0);
+            int[] count = {0};
+            pages(plex() ? section + (tv ? "4" : BuildConfig.TRENDING_ORIGIN.isEmpty() ? "1" : "1&includeGuids=1") : jellyfinItems(id, tv ? "Episode" : "Movie"), plex(), row -> {
+                DirectSchedule.Item item = item(row, series);
+                if (item != null && item.playable()) {
+                    count[0]++;
+                    if (!items.containsKey(item.id)) items.put(item.id, item);
+                }
+            }, progress, (tv ? "Episodes · " : "Films · ") + location);
+            libraryCounts.put(id, count[0]);
+        }
+        if (!playlists && !collections) return new Snapshot(new ArrayList<>(items.values()), new ArrayList<>(), libraryCounts);
+        progress.update("Finding playlists and collections", 0, 0);
+        List<DirectSchedule.Group> groups = new ArrayList<>();
+        Map<String,List<DirectSchedule.Item>> shows = new java.util.HashMap<>();
+        for (DirectSchedule.Item item : items.values()) if (item.tv()) {
+            List<DirectSchedule.Item> episodes = shows.get(item.series);
+            if (episodes == null) {
+                episodes = new ArrayList<>();
+                shows.put(item.series, episodes);
+            }
+            episodes.add(item);
+        }
+        if (plex()) {
+            if (playlists) try {
+                pages("/playlists?playlistType=video", true, row -> {
+                    String id = field(row, "ratingKey");
+                    if (validId(id) && "video".equals(field(row, "playlistType")))
+                        addGroup(groups, items, shows, id, field(row, "title"), "Playlist", "/playlists/" + id + "/items");
+                });
+            } catch (Rejected error) { if (error.status != 404 && error.status != 403) throw error; }
+            if (collections) for (String section : sections) {
+                try {
+                    pages("/library/sections/" + section + "/collections", true, row -> {
+                        String id = field(row, "ratingKey");
+                        if (validId(id)) addGroup(groups, items, shows, id, field(row, "title"), "Collection",
+                            "/library/metadata/" + id + "/children");
+                    });
+                } catch (Rejected error) { if (error.status != 404 && error.status != 403) throw error; }
+            }
+        } else {
+            try {
+                pages("/Items?userId=" + encode(user) + "&recursive=true&includeItemTypes=" +
+                    (playlists && collections ? "Playlist,BoxSet" : playlists ? "Playlist" : "BoxSet"), false, row -> {
+                    String id = field(row, "Id");
+                    if (!validId(id)) return;
+                    boolean playlist = "Playlist".equals(field(row, "Type"));
+                    if (playlist ? !playlists : !collections) return;
+                    addGroup(groups, items, shows, id, field(row, "Name"), playlist ? "Playlist" : "Collection",
+                        playlist ? "/Playlists/" + id + "/Items?userId=" + encode(user) :
+                            jellyfinItems(id, "Movie,Episode"));
+                });
+            } catch (Rejected error) { if (error.status != 404 && error.status != 403) throw error; }
+        }
+        return new Snapshot(new ArrayList<>(items.values()), groups, libraryCounts);
+    }
+
+    android.graphics.Bitmap stationPoster(String id) throws Exception {
+        return stationPoster(id, 240, 360);
+    }
+
+    private final android.util.LruCache<String, PosterParents> miniPosterParents = new android.util.LruCache<>(48);
+    private final android.util.LruCache<String, Boolean> missingSeriesPosters = new android.util.LruCache<>(32);
+
+    static final class PosterParents {
+        final String series, season;
+        PosterParents(String series, String season) { this.series = series; this.season = season; }
+    }
+
+    PosterParents posterParents(String id) throws Exception {
+        if (!validId(id)) return new PosterParents("", "");
+        PosterParents cached = miniPosterParents.get(id);
+        if (cached != null) return cached;
+        JSONObject data = plex() ? array(get("/library/metadata/" + id).optJSONObject("MediaContainer"), "Metadata").optJSONObject(0)
+            : get("/Items/" + id + "?userId=" + encode(user));
+        PosterParents found = new PosterParents(field(data, plex() ? "grandparentRatingKey" : "SeriesId"),
+            field(data, plex() ? "parentRatingKey" : "SeasonId"));
+        miniPosterParents.put(id, found);
+        return found;
+    }
+
+    android.graphics.Bitmap seriesPoster(String id) throws Exception {
+        if (!validId(id) || missingSeriesPosters.get(id) != null) return null;
+        android.graphics.Bitmap result = stationPoster(id, 100, 150);
+        if (result == null && !Thread.currentThread().isInterrupted()) missingSeriesPosters.put(id, true);
+        return result;
+    }
+
+    android.graphics.Bitmap stationPoster(String id, int width, int height) throws Exception {
+        if (!validId(id)) return null;
+        String path = plex() ? "/photo/:/transcode?width=" + width + "&height=" + height + "&minSize=1&url=" +
+            encode("/library/metadata/" + id + "/thumb") : "/Items/" + id + "/Images/Primary?maxWidth=" + width + "&maxHeight=" + height;
+        return providerImage(path, false);
+    }
+
+    android.graphics.Bitmap guideBackdrop(String path) throws Exception {
+        return providerImage(path, true);
+    }
+
+    private android.graphics.Bitmap providerImage(String path, boolean backdrop) throws Exception {
+        if (Thread.currentThread().isInterrupted()) return null;
+        HttpURLConnection connection = ServerAddress.open(origin, path, preview);
+        connection.setConnectTimeout(3500);
+        connection.setReadTimeout(3500);
+        for (Map.Entry<String, String> header : headers(kind, device, token).entrySet())
+            connection.setRequestProperty(header.getKey(), header.getValue());
+        try {
+            if (connection.getResponseCode() != 200) return null;
+            try (InputStream input = connection.getInputStream(); ByteArrayOutputStream bytes = new ByteArrayOutputStream()) {
+                byte[] buffer = new byte[4096];
+                for (int count; (count = input.read(buffer)) != -1;) {
+                    if (Thread.currentThread().isInterrupted() || bytes.size() + count > 512 * 1024) return null;
+                    bytes.write(buffer, 0, count);
+                }
+                byte[] image = bytes.toByteArray();
+                android.graphics.BitmapFactory.Options options = new android.graphics.BitmapFactory.Options();
+                options.inJustDecodeBounds = true;
+                android.graphics.BitmapFactory.decodeByteArray(image, 0, image.length, options);
+                if (options.outWidth <= 0 || options.outHeight <= 0 ||
+                    options.outWidth > (backdrop ? 960 : 720) || options.outHeight > (backdrop ? 540 : 1080)) return null;
+                if (backdrop) options.inPreferredConfig = android.graphics.Bitmap.Config.RGB_565;
+                options.inJustDecodeBounds = false;
+                return android.graphics.BitmapFactory.decodeByteArray(image, 0, image.length, options);
+            }
+        } finally {
+            connection.disconnect();
+        }
+    }
+
+    JSONArray videoPlaylists() throws Exception {
+        JSONArray result = new JSONArray();
+        String directory = plex() ? "/playlists?playlistType=video" :
+            "/Items?userId=" + encode(user) + "&recursive=true&includeItemTypes=Playlist";
+        pages(directory, plex(), row -> {
+            String id = field(row, plex() ? "ratingKey" : "Id");
+            String title = field(row, plex() ? "title" : "Name");
+            if (result.length() < 500 && validId(id) && !title.isEmpty() &&
+                (!plex() || "video".equals(field(row, "playlistType")))) result.put(json("id", id, "name", title));
+        });
+        return result;
+    }
+
+    java.util.Set<String> videoPlaylistItems(String id) throws Exception {
+        if (!validId(id)) throw new IllegalArgumentException("Invalid playlist identifier.");
+        java.util.Set<String> result = new java.util.LinkedHashSet<>();
+        String path = plex() ? "/playlists/" + id + "/items" : "/Playlists/" + id + "/Items?userId=" + encode(user);
+        pages(path, plex(), row -> {
+            String item = field(row, plex() ? "ratingKey" : "Id");
+            if (validId(item) && result.size() < 10000) result.add(item);
+        });
+        return result;
+    }
+
+    private void addGroup(List<DirectSchedule.Group> groups, Map<String,DirectSchedule.Item> items,
+                          Map<String,List<DirectSchedule.Item>> shows, String id, String name,
+                          String type, String path) throws Exception {
+        if (name.isEmpty() || groups.size() >= 500) return;
+        List<DirectSchedule.Item> members = new ArrayList<>();
+        try {
+            pages(path, plex(), row -> {
+                String memberId = field(row, plex() ? "ratingKey" : "Id");
+                DirectSchedule.Item item = items.get(memberId);
+                if (item != null) members.add(item);
+                else {
+                    String typeName = field(row, plex() ? "type" : "Type");
+                    boolean season = typeName.equalsIgnoreCase("season");
+                    String showId = season ? field(row, plex() ? "parentRatingKey" : "SeriesId") : memberId;
+                    List<DirectSchedule.Item> episodes = shows.get(showId);
+                    if (episodes != null && (season || typeName.equalsIgnoreCase(plex() ? "show" : "series"))) {
+                        int number = row.optInt(plex() ? "index" : "IndexNumber", -1);
+                        for (DirectSchedule.Item episode : episodes)
+                            if (!season || episode.season == number) members.add(episode);
+                    }
+                }
+            });
+        } catch (Rejected error) {
+            if (error.status == 404 || error.status == 403) return;
+            throw error;
+        }
+        if (!members.isEmpty()) groups.add(new DirectSchedule.Group(type + ":" + id, name, type, members));
+    }
+
+    private DirectSchedule.Item item(JSONObject row, Map<String,JSONObject> series) {
+        boolean tv = field(row, plex() ? "type" : "Type").equals(plex() ? "episode" : "Episode");
+        String seriesId = tv ? field(row, plex() ? "grandparentRatingKey" : "SeriesId") : "";
+        String id = field(row, plex() ? "ratingKey" : "Id");
+        if (!validId(id) || (tv && !validId(seriesId))) return null;
+        JSONObject parent = series.containsKey(seriesId) ? series.get(seriesId) : row;
+        String seriesName = field(row, plex() ? "grandparentTitle" : "SeriesName");
+        String title = field(row, plex() ? "title" : "Name");
+        long duration = plex() ? row.optLong("duration") : row.optLong("RunTimeTicks") / 10000;
+        String genres = tags(row, plex() ? "Genre" : "Genres") + tags(parent, plex() ? "Genre" : "Genres");
+        if (!tv)
+            for (String tag : tags(row, plex() ? "Label" : "Tags").split("\\|"))
+                if (DirectSchedule.seasonalTag(tag) >= 0) genres += "|" + tag + "|";
+        String studio = plex() ? field(parent, "network") : field(array(parent, "Studios").optJSONObject(0), "Name");
+        if (plex() && studio.isEmpty()) studio = field(parent, "studio");
+        studio = studio.trim();
+        String rating = field(parent, plex() ? "contentRating" : "OfficialRating");
+        int year = parent.optInt(plex() ? "year" : "ProductionYear");
+        long added = plex() ? row.optLong("addedAt") * 1000 : date(field(row, "DateCreated"));
+        DirectSchedule.Item item = new DirectSchedule.Item(id, title, seriesId, seriesName, genres, studio,
+            tags(parent, plex() ? "Country" : "ProductionLocations"), rating, duration, added, year,
+            row.optInt(plex() ? "parentIndex" : "ParentIndexNumber"), row.optInt(plex() ? "index" : "IndexNumber"));
+        String key = plex() ? "summary" : "Overview";
+        String summary = field(row, key);
+        item.summary = (summary.isEmpty() ? field(parent, key) : summary).trim();
+        if (item.summary.length() > 1000) item.summary = item.summary.substring(0, 1000);
+        if (!tv) {
+            item.resolution = movieResolution(row);
+            String tmdb = field(row.optJSONObject("ProviderIds"), "Tmdb");
+            if (plex()) {
+                JSONArray guids = array(row, "Guid");
+                for (int i = 0; i < guids.length(); i++) {
+                    String guid = field(guids.optJSONObject(i), "id");
+                    if (guid.startsWith("tmdb://")) { tmdb = guid.substring(7); break; }
+                }
+            }
+            if (tmdb.matches("[1-9][0-9]{0,15}")) item.tmdbId = tmdb;
+        }
+        return item;
+    }
+
+    private String movieResolution(JSONObject row) {
+        if (plex()) {
+            JSONObject media = array(row, "Media").optJSONObject(0);
+            if (media == null) return "";
+            String label = field(media, "videoResolution").toLowerCase(Locale.ROOT);
+            if (label.equals("4k")) return "4K";
+            if (label.equals("sd")) return "SD";
+            String dimensions = resolution(media.optInt("width"), media.optInt("height"));
+            return dimensions.isEmpty() && label.matches("[0-9]{3,4}p?") ?
+                label.replaceFirst("p?$", "p") : dimensions;
+        }
+        JSONArray streams = array(row, "MediaStreams");
+        for (int i = 0; i < streams.length(); i++) {
+            JSONObject stream = streams.optJSONObject(i);
+            if ("Video".equals(field(stream, "Type")))
+                return resolution(stream.optInt("Width"), stream.optInt("Height"));
+        }
+        return "";
+    }
+
+    static String resolution(int width, int height) {
+        if (width >= 7500 || height >= 4320) return "8K";
+        if (width >= 3800 || height >= 2160) return "4K";
+        if (width >= 1900 || height >= 1080) return "1080p";
+        if (width >= 1250 || height >= 720) return "720p";
+        return height >= 350 ? "SD" : height > 0 ? height + "p" : "";
+    }
+
+    private static long date(String value) {
+        try { return new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.ROOT).parse(value).getTime(); }
+        catch (Exception ignored) { return 0; }
+    }
+
+    private static String tags(JSONObject row, String key) {
+        JSONArray values = array(row, key);
+        StringBuilder result = new StringBuilder("|");
+        for (int i = 0; i < values.length(); i++) {
+            JSONObject object = values.optJSONObject(i);
+            String value = object == null ? values.optString(i, "") : field(object, "tag");
+            result.append(value.trim().toLowerCase(Locale.ROOT).replace("|", "")).append('|');
+        }
+        return result.toString();
+    }
+
+    static String field(JSONObject row, String key) {
+        return row == null || row.isNull(key) ? "" : row.optString(key, "");
+    }
+
+    JSONObject config() {
+        return json("kind",kind,"origin",origin,"name",name,"user",user,"device",device,"plexRoute",plexRoute);
+    }
+
+    JSONObject details(DirectSchedule.Item item) throws Exception {
+        JSONObject data;
+        if (plex()) {
+            data = array(get("/library/metadata/" + item.id).optJSONObject("MediaContainer"), "Metadata").optJSONObject(0);
+        } else data = get("/Items/" + item.id + "?userId=" + encode(user));
+        String summaryKey = plex() ? "summary" : "Overview";
+        String summary = field(data, summaryKey);
+        if (summary.isEmpty()) summary = item.summary;
+        if (summary.isEmpty() && item.tv()) {
+            summary = seriesSummaries.get(item.series);
+            if (summary == null) {
+                summary = "";
+                try {
+                    JSONObject parent = plex() ? array(get("/library/metadata/" + item.series).optJSONObject("MediaContainer"),
+                        "Metadata").optJSONObject(0) : get("/Items/" + item.series + "?userId=" + encode(user));
+                    summary = field(parent, summaryKey);
+                    seriesSummaries.put(item.series, summary);
+                } catch (Exception ignored) { }
+            }
+        }
+        String art = plex() ? plexBackdrop(field(data, "art")) :
+            jellyfinBackdrop(item.id, array(data, "BackdropImageTags").optString(0));
+        String parentArt = !item.tv() ? "" : plex() ? plexBackdrop(field(data, "grandparentArt")) :
+            jellyfinBackdrop(field(data, "ParentBackdropItemId"), array(data, "ParentBackdropImageTags").optString(0));
+        return json("title",item.title,"series",item.seriesTitle,"season",item.season,"episode",item.episode,
+            "rating",item.rating,"year",item.year,"summary",summary,"durationMs",item.duration,
+            "mediaType",item.tv() ? "episode" : "movie",
+            "backdrop",art,"parentBackdrop",parentArt,"backdropSeries",item.tv() ? item.series : "",
+            "resolution",item.tv() ? "" : movieResolution(data == null ? new JSONObject() : data));
+    }
+
+    String seriesBackdrop(String id) throws Exception {
+        if (!validId(id) || Thread.currentThread().isInterrupted()) return "";
+        String stored = seriesBackdrops.get(id);
+        if (stored != null) return stored;
+        JSONObject series = plex() ? array(get("/library/metadata/" + id).optJSONObject("MediaContainer"), "Metadata").optJSONObject(0)
+            : get("/Items/" + id + "?userId=" + encode(user));
+        String path = plex() ? plexBackdrop(field(series, "art")) :
+            jellyfinBackdrop(id, array(series, "BackdropImageTags").optString(0));
+        seriesBackdrops.put(id, path);
+        return path;
+    }
+
+    private static String plexBackdrop(String art) {
+        if (!art.matches("/library/metadata/[0-9]+/art(?:/[0-9]+)?")) return "";
+        return "/photo/:/transcode?width=960&height=540&minSize=0&upscale=0&format=jpg&url=" + encode(art);
+    }
+
+    private String jellyfinBackdrop(String id, String tag) {
+        if (!validId(id) || tag.isEmpty() || tag.length() > 128) return "";
+        return "/Items/" + id + "/Images/Backdrop/0?maxWidth=960&maxHeight=540&quality=82&format=Jpg&tag=" + encode(tag);
+    }
+
+    static final class Playback {
+        final String path, session, item, source;
+        final boolean conversion;
+        Playback(String path, String session, String item, String source, boolean conversion) {
+            this.path = path; this.session = session; this.item = item; this.source = source; this.conversion = conversion;
+        }
+    }
+
+    Playback play(String id, boolean conversion) throws Exception {
+        if (!validId(id)) throw new IllegalArgumentException("Invalid programme identifier.");
+        return play(id, conversion, 0);
+    }
+
+    Playback play(String id, boolean conversion, int profile) throws Exception {
+        if (!validId(id)) throw new IllegalArgumentException("Invalid programme identifier.");
+        int maxKbps = profile == 2 ? 10000 : profile == 1 ? 5000 : 2000;
+        int height = profile > 0 ? 1080 : 720;
+        return plex() ? plexPlay(id, conversion, height, maxKbps) : jellyfinPlay(id, conversion, height, maxKbps);
+    }
+
+    boolean probeOriginalMedia(String path) throws Exception {
+        return probeOriginalMedia(path, "none");
+    }
+
+    boolean probeOriginalMedia(String path, String requestedRange) throws Exception {
+        long offset = PlaybackRecovery.probeOffset(requestedRange);
+        HttpURLConnection connection = openProbe(path);
+        try {
+            connection.setRequestProperty("Range", "bytes=" + offset + "-" + offset);
+            int status = connection.getResponseCode();
+            if (status != 206 && (status != 200 || offset != 0)) return false;
+            if (status == 206 && !PlaybackRecovery.matchesProbeRange(connection.getHeaderField("Content-Range"), offset)) return false;
+            try (java.io.InputStream input = connection.getInputStream()) {
+                return input.read() >= 0;
+            }
+        } finally {
+            connection.disconnect();
+        }
+    }
+
+    int probePlexIdentity() throws Exception {
+        HttpURLConnection connection = openProbe("/identity");
+        try { return connection.getResponseCode(); }
+        finally { connection.disconnect(); }
+    }
+
+    private HttpURLConnection openProbe(String path) throws Exception {
+        HttpURLConnection connection = ServerAddress.open(origin, path, preview);
+        connection.setConnectTimeout(3500);
+        connection.setReadTimeout(3500);
+        connection.setRequestMethod("GET");
+        connection.setRequestProperty("Connection", "close");
+        for (Map.Entry<String, String> header : headers(kind, device, token).entrySet())
+            connection.setRequestProperty(header.getKey(), header.getValue());
+        return connection;
+    }
+
+    private Playback plexPlay(String id, boolean conversion, int height, int maxKbps) throws Exception {
+        String metadata = "/library/metadata/" + id;
+        JSONObject item = array(get(metadata).optJSONObject("MediaContainer"), "Metadata").optJSONObject(0);
+        JSONObject media = array(item, "Media").optJSONObject(0);
+        String part = field(array(media, "Part").optJSONObject(0), "key");
+        if (!part.matches("/library/parts/[0-9]+(?:/[0-9]+)?/[^?&#]+"))
+            throw new Rejected(415);
+        if (!conversion) return new Playback(part, "", id, "", false);
+        String session = UUID.randomUUID().toString();
+        String params = "?path=" + encode(metadata) + "&mediaIndex=0&partIndex=0&protocol=hls&directPlay=0&directStream=0" +
+            "&videoResolution=" + (height == 1080 ? "1920x1080" : "1280x720") +
+            "&maxVideoBitrate=" + maxKbps + "&session=" + session;
+        get("/video/:/transcode/universal/decision" + params);
+        return new Playback("/video/:/transcode/universal/start.m3u8" + params, session, id, "", true);
+    }
+
+    private Playback jellyfinPlay(String id, boolean conversion, int height, int maxKbps) throws Exception {
+        JSONObject body = json("AutoOpenLiveStream",false,"EnableDirectPlay",!conversion,"EnableDirectStream",!conversion,
+            "EnableTranscoding",conversion,"AllowVideoStreamCopy",!conversion,"AllowAudioStreamCopy",!conversion);
+        if (conversion) {
+            body.put("MaxStreamingBitrate", maxKbps * 1000);
+            body.put("DeviceProfile", json("Name","ChannelCast TV","MaxStreamingBitrate",maxKbps * 1000,
+                "TranscodingProfiles",new JSONArray().put(json("Container","ts","Type","Video","Protocol","hls",
+                    "Context","Streaming","VideoCodec","h264","AudioCodec","aac","MaxAudioChannels","2")),
+                "CodecProfiles",new JSONArray().put(json("Type","Video","Codec","h264",
+                    "Conditions",new JSONArray().put(json("Condition","LessThanEqual","Property","Height",
+                        "Value",Integer.toString(height),"IsRequired",true))))));
+        }
+        JSONObject data = send("/Items/" + id + "/PlaybackInfo?userId=" + encode(user), "POST", body);
+        JSONArray sources = array(data, "MediaSources");
+        String session = field(data, "PlaySessionId");
+        for (int i = 0; i < sources.length(); i++) {
+            JSONObject source = sources.getJSONObject(i);
+            String sourceId = field(source, "Id");
+            if (!validId(sourceId) || source.optBoolean("RequiresOpening") || source.optBoolean("IsInfiniteStream")) continue;
+            if (!conversion && source.optBoolean("SupportsDirectPlay") && "File".equals(field(source, "Protocol")))
+                return new Playback("/Videos/" + id + "/stream?static=true&mediaSourceId=" + encode(sourceId) +
+                    "&playSessionId=" + encode(session), session, id, sourceId, false);
+            String target = field(source, "TranscodingUrl");
+            if (conversion && source.optBoolean("SupportsTranscoding") && !session.isEmpty())
+                return new Playback(cleanHlsPath(id, target), session, id, sourceId, true);
+        }
+        throw new Rejected(415);
+    }
+
+    private String cleanHlsPath(String id, String path) throws Exception {
+        URI target = ServerAddress.requireSameOrigin(origin, new URI(origin).resolve(path).toString(), preview);
+        String root = "/videos/" + id.toLowerCase(Locale.ROOT) + "/";
+        String targetPath = target.getPath().toLowerCase(Locale.ROOT);
+        if (!targetPath.equals(root + "master.m3u8") && !targetPath.equals(root + "main.m3u8"))
+            throw new java.io.IOException("Jellyfin returned an unexpected playback address.");
+        List<String> query = new ArrayList<>();
+        if (target.getRawQuery() != null)
+            for (String field : target.getRawQuery().split("&")) {
+                String key = URLDecoder.decode(field.split("=",2)[0], "UTF-8");
+                if (!key.equalsIgnoreCase("api_key")) query.add(field);
+            }
+        return target.getRawPath() + (query.isEmpty() ? "" : "?" + android.text.TextUtils.join("&", query));
+    }
+
+    void report(Playback play, long position, String event) throws Exception {
+        if (plex()) {
+            if (event.equals("stop") && play.conversion) {
+                get("/video/:/transcode/universal/stop?session=" + encode(play.session));
+            }
+            return;
+        }
+        if (play.session.isEmpty()) return;
+        String endpoint = event.equals("start") ? "" : event.equals("stop") ? "/Stopped" : "/Progress";
+        send("/Sessions/Playing" + endpoint, "POST", json("ItemId",play.item,"MediaSourceId",play.source,
+            "PlaySessionId",play.session,"PositionTicks",Math.max(0,position) * 10000,
+            "PlayMethod",play.conversion ? "Transcode" : "DirectPlay"));
+    }
+}

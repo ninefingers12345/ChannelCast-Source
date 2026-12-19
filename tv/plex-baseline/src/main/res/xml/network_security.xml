@@ -1,0 +1,6 @@
+<network-security-config>
+    <!-- Android cannot express IP ranges here. ServerAddress gates API and media before
+         opening connections. Redirects are disabled and the updater uses HTTPS only. -->
+    <base-config cleartextTrafficPermitted="true"/>
+</network-security-config>
+

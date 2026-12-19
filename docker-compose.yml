@@ -1,0 +1,37 @@
+services:
+  jellycast:
+    build: .
+    platform: linux/amd64
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 15s
+    environment:
+      JELLYCAST_API_PORT: ${JELLYCAST_API_PORT:-38471}
+      JELLYCAST_PROVIDER: ${JELLYCAST_PROVIDER:-plex}
+      JELLYCAST_PUBLIC_ORIGIN: ${JELLYCAST_PUBLIC_ORIGIN:-}
+      JELLYCAST_MAX_STREAMS: ${JELLYCAST_MAX_STREAMS:-16}
+      JELLYCAST_BANDWIDTH_BPS: ${JELLYCAST_BANDWIDTH_BPS:-0}
+      JELLYCAST_SESSION_IDLE_MS: ${JELLYCAST_SESSION_IDLE_MS:-90000}
+      JELLYCAST_PROVIDER_ORIGIN: ${JELLYCAST_PROVIDER_ORIGIN:?Set the upstream media server origin}
+      JELLYCAST_PROVIDER_TOKEN_FILE: /run/secrets/media_token
+      JELLYCAST_ADMIN_KEY_FILE: /run/secrets/admin_key
+    ports:
+      - "127.0.0.1:${JELLYCAST_API_PORT:-38471}:${JELLYCAST_API_PORT:-38471}"
+    volumes:
+      - jellycast_data:/data
+    secrets:
+      - media_token
+      - admin_key
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:'+process.env.JELLYCAST_API_PORT+'/health').then(r=>{if(!r.ok)process.exitCode=1}).catch(()=>process.exitCode=1)"]
+      timeout: 5s
+      interval: 20s
+      retries: 3
+secrets:
+  media_token:
+    file: ${JELLYCAST_PROVIDER_TOKEN_PATH:?Set a local file containing the media server token}
+  admin_key:
+    file: ${JELLYCAST_ADMIN_KEY_PATH:?Set a local file containing the JellyCast administrator key}
+volumes:
+  jellycast_data:
+

@@ -1,0 +1,99 @@
+package local.jellycast.tv;
+
+import android.graphics.Canvas;
+import android.graphics.ColorFilter;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.PixelFormat;
+import android.graphics.drawable.Drawable;
+
+final class PlayerActionIcon extends Drawable {
+    private final int icon;
+    private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+    PlayerActionIcon(int icon, int size) {
+        this.icon = icon;
+        setBounds(0, 0, size, size);
+        paint.setColor(TvTheme.PRIMARY);
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(1.8f);
+        paint.setStrokeCap(Paint.Cap.ROUND);
+        paint.setStrokeJoin(Paint.Join.ROUND);
+    }
+
+    @Override public void draw(Canvas canvas) {
+        canvas.save();
+        canvas.translate(getBounds().left, getBounds().top);
+        canvas.scale(getBounds().width() / 24f, getBounds().height() / 24f);
+        switch (icon) {
+            case 0:
+                canvas.drawArc(5, 5, 21, 21, 222, 310, false, paint);
+                line(canvas, 4, 5, 4, 11, 10, 11);
+                break;
+            case 1:
+                canvas.drawRoundRect(3, 5, 21, 18, 2, 2, paint);
+                line(canvas, 8, 21, 16, 21);
+                line(canvas, 7, 13, 10, 10, 13, 13, 17, 9);
+                break;
+            case 2:
+                canvas.drawCircle(12, 12, 2, paint);
+                canvas.drawArc(5, 5, 19, 19, -52, 104, false, paint);
+                canvas.drawArc(5, 5, 19, 19, 128, 104, false, paint);
+                canvas.drawArc(2, 2, 22, 22, -54, 108, false, paint);
+                canvas.drawArc(2, 2, 22, 22, 126, 108, false, paint);
+                break;
+            case 3:
+                line(canvas, 3, 9, 7, 9, 12, 5, 12, 19, 7, 15, 3, 15, 3, 9);
+                canvas.drawArc(8, 5, 22, 19, -50, 100, false, paint);
+                break;
+            case 4:
+                canvas.drawCircle(12, 12, 9, paint);
+                line(canvas, 12, 7, 12, 12, 16, 14);
+                break;
+            case 6:
+                canvas.drawRoundRect(2, 5, 22, 19, 3, 3, paint);
+                line(canvas, 10, 8, 16, 12, 10, 16, 10, 8);
+                break;
+            case 7:
+                canvas.drawRoundRect(3, 5, 21, 21, 2, 2, paint);
+                line(canvas, 3, 10, 21, 10);
+                line(canvas, 7, 3, 7, 7);
+                line(canvas, 17, 3, 17, 7);
+                line(canvas, 7, 15, 16, 15);
+                break;
+            case 8:
+                canvas.drawCircle(12, 12, 9, paint);
+                line(canvas, 12, 7, 12, 17);
+                line(canvas, 7, 12, 17, 12);
+                break;
+            case 9:
+                canvas.drawCircle(12, 12, 7, paint);
+                canvas.drawCircle(12, 12, 2, paint);
+                for (int spoke = 0; spoke < 8; spoke++) {
+                    canvas.save();
+                    canvas.rotate(spoke * 45, 12, 12);
+                    line(canvas, 12, 3, 12, 5);
+                    canvas.restore();
+                }
+                break;
+            case 10:
+                line(canvas, 5, 5, 16, 12, 5, 19, 5, 5);
+                line(canvas, 19, 5, 19, 19);
+                break;
+            default:
+                for (int x = 5; x <= 19; x += 7) canvas.drawCircle(x, 12, 1, paint);
+        }
+        canvas.restore();
+    }
+
+    private void line(Canvas canvas, float... points) {
+        Path path = new Path();
+        path.moveTo(points[0], points[1]);
+        for (int i = 2; i < points.length; i += 2) path.lineTo(points[i], points[i + 1]);
+        canvas.drawPath(path, paint);
+    }
+
+    @Override public void setAlpha(int alpha) { paint.setAlpha(alpha); invalidateSelf(); }
+    @Override public void setColorFilter(ColorFilter filter) { paint.setColorFilter(filter); invalidateSelf(); }
+    @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
+}

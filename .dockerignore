@@ -1,0 +1,9 @@
+**
+!Dockerfile
+!backend/
+!backend/**
+!admin-web/
+!admin-web/**
+!release/
+!release/version.json
+

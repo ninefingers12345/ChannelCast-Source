@@ -1,0 +1,161 @@
+package local.jellycast.tv;
+
+import android.app.Dialog;
+import android.content.Context;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.StateListDrawable;
+import android.view.Gravity;
+import android.view.Window;
+import android.view.WindowManager;
+import android.widget.Button;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+
+final class ChannelManagementPage extends Dialog {
+    interface Details { String get(); }
+    private final LinearLayout menu;
+    private final TextView title, description, context;
+    private Button first, focused;
+    private Details facts;
+
+    ChannelManagementPage(Context owner) {
+        super(owner);
+        requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout root = column();
+        root.setPadding(dp(32), dp(16), dp(32), dp(16));
+        root.setBackgroundColor(TvTheme.BACKGROUND);
+        LinearLayout brand = new LinearLayout(owner);
+        brand.setGravity(Gravity.CENTER_VERTICAL);
+        ImageView mark = new ImageView(owner);
+        mark.setImageResource(R.drawable.startup_mark);
+        brand.addView(mark, dp(25), dp(18));
+        TextView name = text("ChannelCast", 17, TvTheme.PRIMARY);
+        name.setPadding(dp(9), 0, 0, 0);
+        brand.addView(name);
+        root.addView(brand, -1, dp(28));
+        root.addView(text("Channel management", TvTheme.HEADING, TvTheme.PRIMARY), -1, dp(48));
+        LinearLayout columns = new LinearLayout(owner);
+        root.addView(columns, new LinearLayout.LayoutParams(-1, 0, 1));
+        ScrollView scroller = new ScrollView(owner);
+        scroller.setFocusable(false);
+        scroller.setVerticalScrollBarEnabled(false);
+        scroller.setDescendantFocusability(LinearLayout.FOCUS_AFTER_DESCENDANTS);
+        columns.addView(scroller, new LinearLayout.LayoutParams(0, -1, 6));
+        menu = column();
+        menu.setPadding(0, 0, dp(14), dp(4));
+        scroller.addView(menu);
+        LinearLayout info = column();
+        info.setPadding(dp(20), dp(18), dp(20), dp(18));
+        info.setBackground(panel(TvTheme.SURFACE, TvTheme.DIVIDER));
+        columns.addView(info, new LinearLayout.LayoutParams(0, -1, 5));
+        title = text("", 23, TvTheme.PRIMARY);
+        description = text("", 16, TvTheme.PRIMARY);
+        description.setPadding(0, dp(10), 0, dp(18));
+        context = text("", 15, TvTheme.SECONDARY);
+        context.setLineSpacing(dp(5), 1);
+        info.addView(title);
+        info.addView(description);
+        info.addView(context);
+        setContentView(root);
+    }
+
+    void group(String label) {
+        TextView heading = text(label, 13, TvTheme.NOW_PLAYING);
+        heading.setGravity(Gravity.CENTER_VERTICAL);
+        menu.addView(heading, -1, dp(27));
+    }
+
+    void option(String icon, String label, String explanation, Details details, Runnable action) {
+        Button button = new Button(getContext());
+        button.setAllCaps(false);
+        button.setFocusableInTouchMode(true);
+        button.setText(icon + "   " + label);
+        button.setContentDescription(label);
+        button.setTextColor(TvTheme.PRIMARY);
+        button.setTextSize(16);
+        button.setTypeface(TvTheme.MEDIUM);
+        button.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+        button.setPadding(dp(12), 0, dp(12), 0);
+        button.setStateListAnimator(null);
+        StateListDrawable states = new StateListDrawable();
+        states.addState(new int[]{android.R.attr.state_focused}, panel(TvTheme.CURRENT, TvTheme.REMOTE_FOCUS));
+        states.addState(new int[0], panel(TvTheme.SURFACE, TvTheme.DIVIDER));
+        button.setBackground(states);
+        LinearLayout.LayoutParams row = new LinearLayout.LayoutParams(-1, dp(42));
+        row.bottomMargin = dp(4);
+        menu.addView(button, row);
+        Runnable present = () -> {
+            focused = button;
+            facts = details;
+            title.setText(label);
+            description.setText(explanation);
+            context.setText(details.get());
+        };
+        if (first == null) {
+            first = button;
+            present.run();
+        }
+        button.setOnFocusChangeListener((view, hasFocus) -> {
+            if (hasFocus) present.run();
+        });
+        button.setOnClickListener(view -> {
+            button.requestFocus();
+            action.run();
+        });
+    }
+
+    @Override protected void onStart() {
+        super.onStart();
+        Window window = getWindow();
+        if (window != null) {
+            window.setBackgroundDrawableResource(android.R.color.transparent);
+            window.setWindowAnimations(0);
+            window.setLayout(-1, -1);
+            window.clearFlags(WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS |
+                WindowManager.LayoutParams.FLAG_TRANSLUCENT_NAVIGATION);
+            window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS |
+                WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+            window.setDimAmount(1f);
+            window.setStatusBarColor(TvTheme.BACKGROUND);
+            window.setNavigationBarColor(TvTheme.BACKGROUND);
+        }
+        if (first != null) first.requestFocus();
+    }
+
+    @Override public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus && focused != null) {
+            focused.requestFocus();
+            context.setText(facts.get());
+        }
+    }
+
+    private LinearLayout column() {
+        LinearLayout view = new LinearLayout(getContext());
+        view.setOrientation(LinearLayout.VERTICAL);
+        return view;
+    }
+
+    private TextView text(String value, int size, int color) {
+        TextView view = new TextView(getContext());
+        view.setText(value);
+        view.setTextSize(size);
+        view.setTextColor(color);
+        view.setTypeface(size >= 17 ? TvTheme.MEDIUM : TvTheme.REGULAR);
+        return view;
+    }
+
+    private GradientDrawable panel(int colour, int border) {
+        GradientDrawable draw = new GradientDrawable();
+        draw.setColor(colour);
+        draw.setCornerRadius(dp(8));
+        draw.setStroke(dp(border == TvTheme.REMOTE_FOCUS ? 2 : 1), border);
+        return draw;
+    }
+
+    private int dp(int value) {
+        return Math.round(value * getContext().getResources().getDisplayMetrics().density);
+    }
+}

@@ -1,0 +1,45 @@
+package local.jellycast.tv;
+
+public final class PlaybackRecoveryCheck {
+    private static void check(boolean passed, String name) {
+        if (!passed) throw new AssertionError(name);
+    }
+
+    public static void main(String[] args) {
+        check(PlaybackRecovery.waitForBuffer(true, false, 3000, 3000), "brief underrun");
+        check(PlaybackRecovery.waitForBuffer(true, false, 8000, 1000), "buffer still filling");
+        check(!PlaybackRecovery.waitForBuffer(true, false, 6000, 5000), "mid-programme stall");
+        check(!PlaybackRecovery.waitForBuffer(true, false, 15000, 1000), "absolute rebuffer budget");
+        check(PlaybackRecovery.waitForBuffer(false, true, 11000, 11000), "transcode startup");
+        check(!PlaybackRecovery.waitForBuffer(false, true, 26000, 1000), "absolute startup budget");
+        check(!PlaybackRecovery.tryCompatibility(false, true, 1), "renew the original after a transport failure");
+        check(PlaybackRecovery.tryCompatibility(false, true, 2), "escalate after two transport renewals");
+        check(PlaybackRecovery.tryCompatibility(true, true, 0), "unsupported decoder needs immediate fallback");
+        check("missing".equals(PlaybackRecovery.httpCategory(404)), "missing media is separate from network");
+        check("range".equals(PlaybackRecovery.httpCategory(416)), "out-of-range request can restart at zero");
+        check("rate_limit".equals(PlaybackRecovery.httpCategory(429)), "rate limit honours backoff");
+        for (int code : new int[]{408, 500, 502, 503, 504}) {
+            check("server".equals(PlaybackRecovery.httpCategory(code)), "temporary HTTP " + code);
+        }
+        check("request".equals(PlaybackRecovery.httpCategory(400)), "invalid request must stop");
+        check(!PlaybackRecovery.isTransport("range"), "range correction is not a network retry");
+        check(PlaybackRecovery.isTransport("buffering"), "buffer exhaustion is not codec evidence");
+        check("none".equals(PlaybackRecovery.safeRange(null)), "initial request with no Range header");
+        check("bytes=524137-".equals(PlaybackRecovery.safeRange("bytes=524137-")), "single byte range");
+        check("redacted".equals(PlaybackRecovery.safeRange("bytes=0-9,15-19")), "multiple ranges are not logged");
+        check("redacted".equals(PlaybackRecovery.safeRange("bytes=unexpected")), "unexpected header is not logged");
+        check(PlaybackRecovery.probeOffset("bytes=4294967300-") == 4294967300L, "preserve large failed offset");
+        check(PlaybackRecovery.probeOffset("bytes=9999999999999999999-") == 0, "offset overflow");
+        check(PlaybackRecovery.probeOffset("bytes=0-9,15-19") == 0, "only valid single range is probed");
+        check(PlaybackRecovery.matchesProbeRange("bytes 4294967300-4294967300/5368709120", 4294967300L),
+            "verify returned range at original offset");
+        check(!PlaybackRecovery.matchesProbeRange("bytes 0-0/5368709120", 4294967300L), "reject unrelated range");
+        check(PlaybackRecovery.isUnavailable(503), "503 permits targeted connection recovery");
+        check(!PlaybackRecovery.isUnavailable(416), "invalid ranges do not initiate endpoint probing");
+        check("nginx:service_unavailable".equals(PlaybackRecovery.responseSignature(
+            "503 Service Unavailable token=private", "nginx", null)), "only known signatures are retained");
+        check("unknown".equals(PlaybackRecovery.responseSignature(
+            "https://private-host/secret", "arbitrary", "sensitive")), "omit arbitrary response text");
+        System.out.println("Playback recovery thresholds passed.");
+    }
+}
