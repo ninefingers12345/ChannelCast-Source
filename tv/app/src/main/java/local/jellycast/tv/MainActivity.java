@@ -2870,10 +2870,24 @@ public final class MainActivity extends Activity {
         });
     }
 
+    private void styleTransportFocus(View control) {
+        StateListDrawable outline = new StateListDrawable();
+        outline.addState(new int[]{android.R.attr.state_focused}, rounded(0x335CB5FF, TvTheme.accent()));
+        outline.addState(new int[0], rounded(android.graphics.Color.TRANSPARENT, 0));
+        control.setForeground(outline);
+    }
+
     private void transportAction(Button action, String label, int icon) {
+        android.graphics.drawable.LayerDrawable glyph = new android.graphics.drawable.LayerDrawable(
+            new android.graphics.drawable.Drawable[]{new PlayerActionIcon(icon, dp(24))});
+        glyph.setLayerSize(0, dp(24), dp(24));
+        glyph.setLayerGravity(0, Gravity.CENTER);
+        action.setBackground(glyph);
+        styleTransportFocus(action);
+        action.setGravity(Gravity.CENTER);
+        action.setPadding(0, 0, 0, 0);
         action.setContentDescription(label);
         action.setText("");
-        action.setCompoundDrawables(new PlayerActionIcon(icon, dp(24)), null, null, null);
     }
 
     private void createPlayer() {
@@ -2902,12 +2916,7 @@ public final class MainActivity extends Activity {
         for (int id : new int[]{androidx.media3.ui.R.id.exo_play_pause, androidx.media3.ui.R.id.exo_rew,
                 androidx.media3.ui.R.id.exo_ffwd, androidx.media3.ui.R.id.exo_subtitle}) {
             View control = view.findViewById(id);
-            if (control != null) {
-                StateListDrawable outline = new StateListDrawable();
-                outline.addState(new int[]{android.R.attr.state_focused}, rounded(0x335CB5FF, TvTheme.accent()));
-                outline.addState(new int[0], rounded(android.graphics.Color.TRANSPARENT, 0));
-                control.setForeground(outline);
-            }
+            if (control != null) styleTransportFocus(control);
         }
         view.setControllerAutoShow(false);
         view.setKeepContentOnPlayerReset(true);
@@ -2916,7 +2925,7 @@ public final class MainActivity extends Activity {
         if (controls != null && controls.getLayoutParams() instanceof FrameLayout.LayoutParams) {
             FrameLayout.LayoutParams placement = (FrameLayout.LayoutParams)controls.getLayoutParams();
             placement.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
-            placement.bottomMargin = dp(67);
+            placement.bottomMargin = dp(76);
             controls.setLayoutParams(placement);
         }
         View timeline = view.findViewById(androidx.media3.ui.R.id.exo_progress);
@@ -2924,8 +2933,8 @@ public final class MainActivity extends Activity {
             DefaultTimeBar bar = (DefaultTimeBar)timeline;
             bar.setPlayedColor(TvTheme.accent());
             bar.setScrubberColor(TvTheme.primary());
-            bar.setOnFocusChangeListener((control, focused) -> control.setBackground(
-                focused ? rounded(TvTheme.surface(), TvTheme.accent()) : null));
+            bar.setOnFocusChangeListener((control, focused) ->
+                bar.setScrubberColor(focused ? TvTheme.focus() : TvTheme.primary()));
         }
         FrameLayout frame = new FrameLayout(this);
         playbackRoot = new FrameLayout(this);
@@ -3066,7 +3075,7 @@ public final class MainActivity extends Activity {
                 label.setShadowLayer(dp(3), 0, dp(1), shadow);
             if (timeline instanceof DefaultTimeBar bar) {
                 bar.setPlayedColor(TvTheme.accent());
-                bar.setScrubberColor(TvTheme.primary());
+                bar.setScrubberColor(bar.hasFocus() ? TvTheme.focus() : TvTheme.primary());
             }
             for (Button action : playerActions) action.setBackground(focusBackground(TvTheme.surface()));
             previewLabel.setTextColor(TvTheme.primary());
