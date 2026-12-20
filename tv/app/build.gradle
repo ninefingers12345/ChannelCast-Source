@@ -19,6 +19,8 @@ if (trendingFixture && !(trendingFixture ==~ /http:\/\/127\.0\.0\.1:3847[0-9]/))
 def distribution = providers.gradleProperty('jellycastDistributionRepo').orElse('').get()
 def channel = providers.gradleProperty('jellycastChannel').orElse('sideload').get()
 def releaseName = providers.gradleProperty('jellycastVersionName').orElse('0.9').get()
+def plexWindowMiB = providers.gradleProperty('channelcastPlexWindowMiB').orElse('8').get().toInteger()
+if (plexWindowMiB < 8 || plexWindowMiB > 16) throw new GradleException('Plex range window must be 8–16 MiB')
 def releaseCode = providers.gradleProperty('jellycastVersionCode').orElse('1').get().toInteger()
 if (!(channel in ['sideload', 'play']) || (distribution && !(distribution ==~ /[A-Za-z0-9-]+\/[A-Za-z0-9_.-]+/))) {
     throw new GradleException('Invalid release channel or distribution repository.')
@@ -45,6 +47,7 @@ android {
         manifestPlaceholders = [channelcastLabel: environmentLabels[environment]]
         minSdk 25
         targetSdk 35
+        buildConfigField 'int', 'PLEX_WINDOW_MIB', plexWindowMiB.toString()
         versionCode releaseCode
         versionName releaseName
         buildConfigField 'String', 'API_ORIGIN', '""'

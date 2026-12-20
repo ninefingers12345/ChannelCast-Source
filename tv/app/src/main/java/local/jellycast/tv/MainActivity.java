@@ -66,6 +66,7 @@ public final class MainActivity extends Activity {
     private String streamPath;
     private DirectProvider playbackEndpoint;
     private okhttp3.OkHttpClient playbackTransport;
+    private okhttp3.OkHttpClient plexRanges;
     private volatile long unavailableHttpRevision = -1;
     private volatile MediaRequestTrace lastMediaHeaders;
     private long renderedPlaybackMs;
@@ -3165,6 +3166,36 @@ public final class MainActivity extends Activity {
         playerView.setPlayer(player);
     }
 
+    private okhttp3.OkHttpClient createPlexRangeClient(DirectProvider provider, long revision) {
+        okhttp3.OkHttpClient.Builder builder = new okhttp3.OkHttpClient.Builder()
+            .protocols(java.util.Collections.singletonList(okhttp3.Protocol.HTTP_1_1))
+            .followRedirects(false).followSslRedirects(false)
+            .retryOnConnectionFailure(false)
+            .callTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
+            .eventListener(new okhttp3.EventListener() {
+                @Override public void connectionAcquired(okhttp3.Call call, okhttp3.Connection connection) {
+                    diagnosticEvent("Plex range connection=" + Integer.toHexString(System.identityHashCode(connection)) +
+                        " revision=" + revision + " range=" + PlaybackRecovery.safeRange(call.request().header("Range")));
+                }
+            })
+            .addInterceptor(chain -> {
+                okhttp3.Request original = chain.request();
+                ServerAddress.requireSameOrigin(provider.origin, original.url().toString(), BuildConfig.DEBUG);
+                okhttp3.Request.Builder authenticated = original.newBuilder();
+                DirectProvider.headers(provider.kind, provider.device, provider.token).forEach(authenticated::header);
+                return chain.proceed(authenticated.build());
+            });
+        if (provider.origin.startsWith("http:")) builder.proxy(Proxy.NO_PROXY);
+        return builder.build();
+    }
+
+    private void stopPlexRanges() {
+        if (plexRanges == null) return;
+        plexRanges.dispatcher().cancelAll();
+        plexRanges.connectionPool().evictAll();
+        plexRanges = null;
+    }
+
     private void showMpvPlayback(DirectProvider provider, DirectProvider.Playback media, long position,
                                  JSONObject programme) {
         android.app.Dialog dialog = new android.app.Dialog(this, android.R.style.Theme_Material_NoActionBar_Fullscreen);
@@ -3191,6 +3222,7 @@ public final class MainActivity extends Activity {
 
     private void startPlayback(String path, long offset, JSONObject programme, boolean live, boolean conversion,
                                long revision, long startedAt, String reason, DirectProvider endpoint) {
+        stopPlexRanges();
         boolean endpointChanged = playbackEndpoint != endpoint;
         playbackEndpoint = endpoint;
         if (endpointChanged) diagnosticEvent("Media endpoint changed revision=" + revision + " alternate=" + (endpoint != null));
@@ -3235,6 +3267,9 @@ public final class MainActivity extends Activity {
             } else switchProgramme(programme, conversion, live, 0, "restart", android.os.SystemClock.elapsedRealtime());
         };
         if (playbackListener != null) player.removeListener(playbackListener);
+        DirectProvider rangeProvider = endpoint != null ? endpoint : direct == null ? null : direct.provider;
+        boolean usePlexRanges = !conversion && rangeProvider != null && rangeProvider.plex() &&
+            path.matches("/library/parts/[0-9]+(?:/[0-9]+)?/[^?&#]+") && !localPreview;
         playbackListener = new Player.Listener() {
             private boolean firstFrame;
             private long bufferingSince = -1;
@@ -3270,7 +3305,7 @@ public final class MainActivity extends Activity {
                 if (revision != tuneRevision || switching) return;
                 setScreenAwake(player.getPlayWhenReady());
                 if (bufferingWatch != null) progress.removeCallbacks(bufferingWatch);
-                if (playbackState == Player.STATE_BUFFERING && player.getPlayWhenReady()) {
+                if (!usePlexRanges && playbackState == Player.STATE_BUFFERING && player.getPlayWhenReady()) {
                     bufferingWatch = new Runnable() {
                         private long buffered = player.getBufferedPosition();
                     private final long started = android.os.SystemClock.elapsedRealtime();
@@ -3408,6 +3443,11 @@ public final class MainActivity extends Activity {
                     recoverPlayback(programme, false, live, retryAt, "unsupported", revision);
                     return;
                 }
+                if (usePlexRanges) {
+                    stopWithPlaybackNotice("Original Plex playback stopped. Try this programme again.",
+                        () -> requestPlayback(programme, false, live, retryAt));
+                    return;
+                }
                 recoverPlayback(programme, conversion, live, retryAt, playbackErrorCategory(error), revision, retryAfterMillis(error));
             }
         };
@@ -3417,8 +3457,20 @@ public final class MainActivity extends Activity {
             .tag(MediaRequestTrace.class, new MediaRequestTrace(revision,
                 System.identityHashCode(sourceTransport.connectionPool()))).build());
         MediaItem media = MediaItem.fromUri((endpoint == null ? base : endpoint.origin) + path);
-        player.setMediaSource(new DefaultMediaSourceFactory(new OkHttpDataSource.Factory(sourceCalls))
-            .createMediaSource(media), offset);
+        androidx.media3.datasource.DataSource.Factory mediaSource = new OkHttpDataSource.Factory(sourceCalls);
+        if (usePlexRanges) {
+            okhttp3.OkHttpClient rangeClient = createPlexRangeClient(rangeProvider, revision);
+            plexRanges = rangeClient;
+            String route = rangeProvider.plexRoute + " endpoint=" + Integer.toHexString(rangeProvider.origin.hashCode());
+            diagnosticEvent("Playback engine=Media3 transport=prefetched ranges window_MiB=" +
+                BuildConfig.PLEX_WINDOW_MIB + " route=" + route + " revision=" + revision);
+            mediaSource = () -> new PrefetchedPlexSource(rangeClient, BuildConfig.PLEX_WINDOW_MIB,
+                event -> diagnosticEvent(event + " route=" + route + " revision=" + revision));
+        }
+        DefaultMediaSourceFactory sourceFactory = new DefaultMediaSourceFactory(mediaSource);
+        if (usePlexRanges) sourceFactory.setLoadErrorHandlingPolicy(
+            new androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy(0));
+        player.setMediaSource(sourceFactory.createMediaSource(media), offset);
         player.prepare();
         player.play();
         if (channelChanged && !guideVisible) openMiniGuide();
@@ -3434,6 +3486,7 @@ public final class MainActivity extends Activity {
         Runnable updateMode = new Runnable() {
             private long priorPosition = offset;
             private long lastSample;
+            private long lastRangeSample;
 
             @Override public void run() {
                 if (player != playing || revision != tuneRevision) return;
@@ -3449,6 +3502,14 @@ public final class MainActivity extends Activity {
                     }
                 }
                 priorPosition = position;
+                long clock = android.os.SystemClock.elapsedRealtime();
+                if (usePlexRanges && clock - lastRangeSample >= 30000) {
+                    lastRangeSample = clock;
+                    Runtime runtime = Runtime.getRuntime();
+                    diagnosticEvent("Plex range playback revision=" + revision + " elapsed_ms=" + (clock - startedAt) +
+                        " position_ms=" + position + " forward_ms=" + Math.max(0, playing.getBufferedPosition() - position) +
+                        " heap_bytes=" + (runtime.totalMemory() - runtime.freeMemory()));
+                }
                 if (BuildConfig.DEBUG) {
                     long now = android.os.SystemClock.elapsedRealtime();
                     if (now - lastSample >= 5000) {
@@ -4726,6 +4787,7 @@ public final class MainActivity extends Activity {
     }
 
     private void endPlayback() {
+        stopPlexRanges();
         if (mpvPlayer != null) mpvPlayer.stop();
         if (mpvDialog != null) {
             android.app.Dialog dialog = mpvDialog;

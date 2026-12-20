@@ -139,10 +139,10 @@ try {
         if ($Baseline) { return }
     }
     $playlists = Find "//node[@text='Discover playlists now']"
-    if ($playlists.checked -eq 'false') Tap $playlists
+    if ($playlists.checked -eq 'false') { Tap $playlists }
     if ($Plex) {
         $collections = Find "//node[@text='Discover collections now']"
-        if ($collections.checked -eq 'false') Tap $collections
+        if ($collections.checked -eq 'false') { Tap $collections }
     }
     Screenshot "JellyCast-direct-$provider-libraries.png"
     Tap $build
