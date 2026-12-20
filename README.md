@@ -42,4 +42,4 @@ The stable Fire TV build is v0.93.8. Use the beta branch for experimental change
 gradle -p tv :app:assembleDebug -PchannelcastEnvironment=beta -PjellycastVersionName=0.93.9-beta.1 -PjellycastVersionCode=17
 ```
 
-Install beta builds separately from the stable Downloader code. If sharing a beta on GitHub Releases, mark it as a prerelease and use its version-specific download URL. Keep the latest stable APK and update metadata available through the existing Downloader URL.
+For every beta update, publish the signed beta APK as ChannelCast-TV-Beta.apk in the latest release of this source repository. Attach the checksum and corresponding source. GitHub must treat that release as latest here so the [permanent beta Downloader URL](https://github.com/ninefingers12345/ChannelCast-Source/releases/latest/download/ChannelCast-TV-Beta.apk) consistently serves the newest beta. Verify the downloaded APK has the beta package ID and expected version. Keep the stable release and updater metadata in the separate ChannelCast distribution repository.
