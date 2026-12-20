@@ -78,11 +78,7 @@ final class DirectSetup {
     void restore() { open(preferences.getString("active", "")); }
 
     private void open(String id) {
-        activity.screen("ChannelCast", this::welcome);
-        activity.heading("Restoring your saved connection and channels…", TvTheme.DESCRIPTION, TvTheme.secondary());
-        activity.button("Switch Connection", this::welcome);
-        activity.button("Retry", () -> open(id));
-        activity.startup("Restoring your channels…", 1200, reporter -> {
+        activity.startupConnection("Restoring your channels…", 1200, reporter -> {
             JSONObject config = config(id);
             String origin = config.getString("origin");
             String token = credentials(id).read(origin);
@@ -106,10 +102,7 @@ final class DirectSetup {
     }
 
     private void recoverSavedGuide(DirectGuide guide) {
-        activity.screen("Recover programme guide", this::welcome);
-        activity.heading("Rebuild the schedules using your saved " + (guide.provider.plex() ? "Plex" : "Jellyfin") +
-            " libraries and channel definitions.", TvTheme.DESCRIPTION, TvTheme.secondary());
-        Runnable retry = () -> activity.startup("Recovering your programme guide…", reporter -> {
+        activity.startupConnection("Recovering your programme guide…", 200, reporter -> {
             try {
                 JSONArray selected = libraries(guide);
                 if (selected.length() == 0)
@@ -122,10 +115,6 @@ final class DirectSetup {
             }
         }, ready -> activate((DirectGuide)ready), "Scanning media libraries", "Creating channels and schedules",
             "Preparing your programme guide");
-        activity.button("Retry recovery", retry).requestFocus();
-        activity.button("Choose media libraries", () -> chooseLibraries(guide.provider));
-        activity.button("Switch Connection", this::welcome);
-        retry.run();
     }
 
     void plex() {
@@ -405,14 +394,10 @@ final class DirectSetup {
     }
 
     private void chooseLibraries(DirectProvider provider) {
-        activity.screen("Choose media libraries", this::welcome);
-        Runnable retrieve = () -> activity.startup("Retrieving media libraries…", reporter -> {
+        activity.startupConnection("Retrieving media libraries…", 200, reporter -> {
             reporter.update(provider.name, 0, 0);
             return provider.libraries();
         }, value -> showLibraries(provider, (JSONArray)value));
-        activity.button("Retry library discovery", retrieve).requestFocus();
-        activity.button("Switch connection", this::welcome);
-        retrieve.run();
     }
 
     private void showLibraries(DirectProvider provider, JSONArray libraries) {

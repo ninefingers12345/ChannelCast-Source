@@ -461,8 +461,22 @@ public final class MainActivity extends Activity {
     }
 
     void startup(String title, int revealAfterMs, StartupWork action, Show display, String... stages) {
+        beginStartup(title, revealAfterMs, action, display, null, stages);
+    }
+
+    void startupConnection(String title, int revealAfterMs, StartupWork action, Show display, String... stages) {
+        beginStartup(title, revealAfterMs, action, display, error -> {
+            restoreLiveOnStartup = false;
+            showWhatsOn();
+            android.widget.Toast.makeText(this, connectionMessage(error) +
+                " Use Settings → Account and Connection to reconnect.", android.widget.Toast.LENGTH_LONG).show();
+        }, stages);
+    }
+
+    private void beginStartup(String title, int revealAfterMs, StartupWork action, Show display,
+                              java.util.function.Consumer<Exception> failure, String... stages) {
         if (startup != null) return;
-        StartupTask task = new StartupTask(title, stages);
+        StartupTask task = new StartupTask(title, stages, failure);
         startup = task;
         // The grace period only controls presentation. Work and navigation start immediately.
         progress.postDelayed(task.reveal, revealAfterMs);
@@ -479,7 +493,7 @@ public final class MainActivity extends Activity {
         if (task.overlay != null) {
             if (task.overlay.getParent() instanceof ViewGroup)
                 ((ViewGroup)task.overlay.getParent()).removeView(task.overlay);
-            task.underlay.setImportantForAccessibility(task.originalAccessibility);
+            if (task.underlay != null) task.underlay.setImportantForAccessibility(task.originalAccessibility);
             if (task.previousFocus != null) task.previousFocus.requestFocus();
         }
     }
@@ -489,6 +503,7 @@ public final class MainActivity extends Activity {
         final long started = android.os.SystemClock.elapsedRealtime();
         final String title;
         final String[] stages;
+        final java.util.function.Consumer<Exception> failure;
         StartupView overlay;
         View underlay, previousFocus;
         int originalAccessibility;
@@ -496,7 +511,11 @@ public final class MainActivity extends Activity {
         String detail = "";
         boolean posted, closed;
 
-        StartupTask(String title, String[] stages) { this.title = title; this.stages = stages; }
+        StartupTask(String title, String[] stages, java.util.function.Consumer<Exception> failure) {
+            this.title = title;
+            this.stages = stages;
+            this.failure = failure;
+        }
 
         final Runnable reveal = this::show;
 
@@ -504,9 +523,10 @@ public final class MainActivity extends Activity {
             if (startup != this || generation != viewGeneration || isFinishing()) return;
             FrameLayout root = findViewById(android.R.id.content);
             underlay = root.getChildAt(0);
-            if (underlay == null) return;
-            originalAccessibility = underlay.getImportantForAccessibility();
-            underlay.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+            if (underlay != null) {
+                originalAccessibility = underlay.getImportantForAccessibility();
+                underlay.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+            }
             previousFocus = getCurrentFocus();
             overlay = new StartupView(MainActivity.this, title, stages);
             root.addView(overlay, new FrameLayout.LayoutParams(-1, -1));
@@ -568,6 +588,9 @@ public final class MainActivity extends Activity {
                             endPlayback();
                             rememberedSession.clear();
                             signIn();
+                        } else if (task != null && task.failure != null) {
+                            task.failure.accept(error);
+                            return;
                         }
                         message(connectionMessage(error));
                     }
@@ -662,22 +685,6 @@ public final class MainActivity extends Activity {
 
     void directUpdated(DirectGuide updated) {
         if (direct == updated && foreground) refreshVisibleGuide();
-    }
-
-    private void connectionSettings() {
-        String[] options = direct == null ? new String[]{"Channel management", "Switch connection", "Sign out"} :
-            new String[]{"Channel management", "Manage generated channels", "Stop playback", "Switch connection", "Sign out"};
-        new android.app.AlertDialog.Builder(this).setTitle("ChannelCast settings").setItems(options, (dialog, choice) -> {
-            switch (options[choice]) {
-                case "Channel management": channelManagement(); break;
-                case "Manage generated channels": directSetup.manage(direct); break;
-                case "Stop playback": endPlayback(); showChannels(); break;
-                case "Switch connection": switchConnection(); break;
-                default:
-                    new android.app.AlertDialog.Builder(this).setTitle("Sign out of ChannelCast?")
-                        .setNegativeButton("Cancel", null).setPositiveButton("Sign out", (popup, button) -> signOut()).show();
-            }
-        }).show();
     }
 
     private void settingsMenu(String title, String[] labels, java.util.List<Runnable> actions, Runnable previous) {
@@ -1386,13 +1393,10 @@ public final class MainActivity extends Activity {
             return;
         }
         token = saved;
-        screen("Connecting to ChannelCast", this::finish);
-        button("Retry connection", this::restoreSession).requestFocus();
-        button("Sign out", this::signOut);
         expireGuideWindows();
         long now = scheduleNow();
         long from = gridStart == 0 ? now - now % SLOT : gridStart;
-        startup("Connecting to ChannelCast Server…", reporter -> loadGuideWindow(from, saved), data -> {
+        startupConnection("Connecting to ChannelCast Server…", 1200, reporter -> loadGuideWindow(from, saved), data -> {
             guideWindows.put(from, (JSONArray)data);
             showGrid(from);
         });
@@ -2529,21 +2533,10 @@ public final class MainActivity extends Activity {
     }
 
     private void stopWithPlaybackNotice(String message) {
-        stopWithPlaybackNotice(message, null);
-    }
-
-    private void stopWithPlaybackNotice(String message, Runnable retry) {
-        diagnosticEvent("Player exited to retry screen");
+        diagnosticEvent("Playback stopped; returning to the programme browser");
         endPlayback();
-        screen("Playback unavailable", this::showWhatsOn);
-        status.setVisibility(View.VISIBLE);
-        status.setText(message);
-        if (retry != null) button("Retry playback", retry).requestFocus();
-        button("Programme guide", this::showChannels);
-    }
-
-    private void showRecoveryFailure(String message, JSONObject item, boolean conversion, boolean live, long position) {
-        stopWithPlaybackNotice(message, () -> requestPlayback(item, conversion, live, position));
+        showWhatsOn();
+        android.widget.Toast.makeText(this, message, android.widget.Toast.LENGTH_LONG).show();
     }
 
     private void setScreenAwake(boolean awake) {
@@ -2727,7 +2720,7 @@ public final class MainActivity extends Activity {
             return;
         }
         if (category.equals("sign_in")) {
-            showRecoveryFailure(direct == null ? "Sign in again to continue playback." : "Reconnect your media account in Settings.", item, conversion, live, position);
+            stopWithPlaybackNotice(direct == null ? "Sign in again to continue playback." : "Reconnect your media account in Settings.");
             return;
         }
         String id = item.optString("id");
@@ -2740,7 +2733,7 @@ public final class MainActivity extends Activity {
         }
         if (now - recoveryStarted >= 45000 || recoveryAttempts >= 6) {
             diagnosticEvent("Recovery exhausted attempts=" + recoveryAttempts + " elapsed_ms=" + (now - recoveryStarted));
-            showRecoveryFailure("Playback could not be restored.", item, conversion, live, position);
+            stopWithPlaybackNotice("Playback could not be restored.");
             return;
         }
         boolean unsupported = category.equals("unsupported");
@@ -2751,9 +2744,9 @@ public final class MainActivity extends Activity {
         boolean invalidRange = category.equals("range");
         if (category.equals("request") || (expiredSession || invalidRange) && recoveryAttempts >= 1 ||
             missing && recoveryAttempts >= 1 && (!live || consecutiveSkips >= 2)) {
-            showRecoveryFailure(invalidRange ? "The stream rejected the requested position." :
+            stopWithPlaybackNotice(invalidRange ? "The stream rejected the requested position." :
                 expiredSession ? "The server rejected the refreshed playback session." :
-                "The server rejected the playback request.", item, conversion, live, position);
+                "The server rejected the playback request.");
             return;
         }
         long resumeAt = invalidRange ? 0 : position;
@@ -2773,7 +2766,7 @@ public final class MainActivity extends Activity {
                 advanceAfterFailure(item, ++tuneRevision);
                 return;
             }
-            showRecoveryFailure("The stream is temporarily unavailable.", item, conversion, live, position);
+            stopWithPlaybackNotice("The stream is temporarily unavailable.");
             return;
         }
         boolean compatibilityFailure = category.equals("media") || unsupported;
@@ -2782,7 +2775,7 @@ public final class MainActivity extends Activity {
         boolean lowerQuality = conversion && compatibilityFailure && compatibilityProfile > 0;
         if (lowerQuality) compatibilityProfile--;
         if (conversion && compatibilityFailure && !lowerQuality && consecutiveSkips >= 2) {
-            showRecoveryFailure("Several programmes could not be played.", item, conversion, live, position);
+            stopWithPlaybackNotice("Several programmes could not be played.");
             return;
         }
         boolean skip = live && consecutiveSkips < 2 &&
@@ -2791,7 +2784,7 @@ public final class MainActivity extends Activity {
         long delay = category.equals("rate_limit") ? Math.max(2000, retryAfter == 0 ? 10000 : retryAfter) :
             skip || fallback || lowerQuality ? 0 : Math.max(retryAfter, slow ? 2000 : 500);
         if (delay >= 45000 - (now - recoveryStarted)) {
-            showRecoveryFailure("The server asked the player to wait before retrying.", item, conversion, live, position);
+            stopWithPlaybackNotice("The server asked the player to wait before retrying.");
             return;
         }
         boolean revalidate = !alternatePlexTried && !conversion && transport && recoveryAttempts >= 1 &&
@@ -3701,8 +3694,7 @@ public final class MainActivity extends Activity {
                     return;
                 }
                 if (usePlexRanges) {
-                    stopWithPlaybackNotice("Original Plex playback stopped. Try this programme again.",
-                        () -> requestPlayback(programme, false, live, retryAt));
+                    stopWithPlaybackNotice("Original Plex playback stopped. Select the programme again to retry.");
                     return;
                 }
                 recoverPlayback(programme, conversion, live, retryAt, playbackErrorCategory(error), revision, retryAfterMillis(error));
@@ -5019,8 +5011,7 @@ public final class MainActivity extends Activity {
                 runOnUiThread(() -> {
                     if (revision != tuneRevision || !foreground) return;
                     if (next != null) tuneProgrammeStream(next, false, scheduledLive, position, revision, startedAt, reason);
-                    else stopWithPlaybackNotice("The next programme could not be loaded.",
-                        () -> openStudioStation(channel, channelName, true));
+                    else stopWithPlaybackNotice("The next programme could not be loaded.");
                 });
             });
         };
@@ -5134,6 +5125,13 @@ public final class MainActivity extends Activity {
     }
 
     @Override public void onBackPressed() {
+        if (startup != null && startup.failure != null) {
+            closeStartup();
+            viewGeneration++;
+            FrameLayout root = findViewById(android.R.id.content);
+            if (root.getChildCount() == 0) showWhatsOn();
+            return;
+        }
         closeStartup();
         if (player != null) {
             finishSeek(false);
