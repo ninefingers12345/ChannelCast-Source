@@ -47,12 +47,12 @@ final class WhatsOnPage extends Dialog {
         scroll.setFillViewport(true);
         body = new LinearLayout(activity);
         body.setOrientation(LinearLayout.VERTICAL);
-        body.setBackgroundColor(TvTheme.BACKGROUND);
+        body.setBackgroundColor(TvTheme.background());
         body.setPadding(0, 0, 0, dp(24));
         scroll.addView(body);
         LinearLayout page = new LinearLayout(activity);
         page.setOrientation(LinearLayout.VERTICAL);
-        page.setBackgroundColor(TvTheme.BACKGROUND);
+        page.setBackgroundColor(TvTheme.background());
         addFeature(page);
         page.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
         setContentView(page);
@@ -107,7 +107,7 @@ final class WhatsOnPage extends Dialog {
     }
 
     private void addActions(java.util.Map<String, Runnable> actions) {
-        TextView heading = text("Application", 18, TvTheme.PRIMARY);
+        TextView heading = text("Application", 18, TvTheme.primary());
         heading.setPadding(dp(INSET), dp(12), 0, dp(8));
         body.addView(heading);
         android.widget.HorizontalScrollView scroll = new android.widget.HorizontalScrollView(getContext());
@@ -121,10 +121,10 @@ final class WhatsOnPage extends Dialog {
             Button tile = new Button(getContext());
             tile.setAllCaps(false);
             tile.setText(entry.getKey());
-            tile.setTextColor(TvTheme.PRIMARY);
+            tile.setTextColor(TvTheme.primary());
             StateListDrawable focus = new StateListDrawable();
-            focus.addState(new int[]{android.R.attr.state_focused}, panel(TvTheme.SURFACE, TvTheme.REMOTE_FOCUS));
-            focus.addState(new int[0], panel(TvTheme.SURFACE, TvTheme.SURFACE));
+            focus.addState(new int[]{android.R.attr.state_focused}, panel(TvTheme.surface(), TvTheme.focus()));
+            focus.addState(new int[0], panel(TvTheme.surface(), TvTheme.surface()));
             tile.setBackground(focus);
             LinearLayout.LayoutParams bounds = new LinearLayout.LayoutParams(dp(216), dp(122));
             bounds.setMarginEnd(dp(12));
@@ -152,11 +152,11 @@ final class WhatsOnPage extends Dialog {
         page.addView(feature, -1, dp(182));
         backdrop = image();
         feature.addView(backdrop, new FrameLayout.LayoutParams(-1, -1));
-        shade(feature, GradientDrawable.Orientation.LEFT_RIGHT, TvTheme.BACKGROUND, 0xc9080f1c, 0x31080f1c);
-        shade(feature, GradientDrawable.Orientation.TOP_BOTTOM, 0x10080f1c, 0x16080f1c, TvTheme.BACKGROUND);
+        shade(feature, GradientDrawable.Orientation.LEFT_RIGHT, TvTheme.background(), TvTheme.tint(TvTheme.background(), 0xc9), TvTheme.tint(TvTheme.background(), 0x31));
+        shade(feature, GradientDrawable.Orientation.TOP_BOTTOM, TvTheme.tint(TvTheme.background(), 0x10), TvTheme.tint(TvTheme.background(), 0x16), TvTheme.background());
 
         TextClock clock = new TextClock(getContext());
-        clock.setTextColor(TvTheme.PRIMARY);
+        clock.setTextColor(TvTheme.primary());
         clock.setTextSize(16);
         FrameLayout.LayoutParams clockBounds = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END);
         clockBounds.setMargins(0, dp(16), dp(INSET), 0);
@@ -167,17 +167,17 @@ final class WhatsOnPage extends Dialog {
         FrameLayout.LayoutParams detailBounds = new FrameLayout.LayoutParams(dp(455), -2, Gravity.BOTTOM | Gravity.START);
         detailBounds.setMargins(dp(INSET), 0, dp(INSET), dp(10));
         feature.addView(details, detailBounds);
-        status = caption("", 12, TvTheme.ACCENT, 1, details);
-        title = caption("", 31, TvTheme.PRIMARY, 1, details);
+        status = caption("", 12, TvTheme.accent(), 1, details);
+        title = caption("", 31, TvTheme.primary(), 1, details);
         title.setTypeface(TvTheme.MEDIUM);
-        timing = caption("", 14, TvTheme.SECONDARY, 1, details);
-        summary = caption("", 13, TvTheme.SECONDARY, 2, details);
+        timing = caption("", 14, TvTheme.secondary(), 1, details);
+        summary = caption("", 13, TvTheme.secondary(), 2, details);
     }
 
     private void addRow(String label, List<Programme> items, boolean live, long now,
             Artwork artwork, ProgrammeAction action) {
         if (items.isEmpty()) return;
-        TextView section = text(label, 18, TvTheme.PRIMARY);
+        TextView section = text(label, 18, TvTheme.primary());
         section.setTypeface(TvTheme.MEDIUM);
         section.setPadding(dp(INSET), dp(12), 0, dp(8));
         body.addView(section);
@@ -235,16 +235,16 @@ final class WhatsOnPage extends Dialog {
             setClickable(true);
             setContentDescription(name + ", " + channel + ", " + (live ? "on now" : time(starts)) +
                 (item.channel.optBoolean("favourite") ? ", favourite" : ""));
-            setBackground(panel(TvTheme.SURFACE, TvTheme.SURFACE));
+            setBackground(panel(TvTheme.surface(), TvTheme.surface()));
             setClipToOutline(true);
 
             art = image();
             addView(art, new FrameLayout.LayoutParams(-1, -1));
-            shade(this, GradientDrawable.Orientation.TOP_BOTTOM, 0x00080f1c, 0x22080f1c, 0xff080f1c);
+            shade(this, GradientDrawable.Orientation.TOP_BOTTOM, TvTheme.transparent(), TvTheme.tint(TvTheme.background(), 0x22), TvTheme.background());
             if (!live) {
-                TextView badge = text(time(starts), 12, TvTheme.PRIMARY);
+                TextView badge = text(time(starts), 12, TvTheme.primary());
                 badge.setPadding(dp(7), dp(3), dp(7), dp(3));
-                badge.setBackground(panel(0xcc101c2e, 0xcc101c2e));
+                badge.setBackground(panel(TvTheme.tint(TvTheme.surface(), 0xcc), TvTheme.tint(TvTheme.surface(), 0xcc)));
                 FrameLayout.LayoutParams badgeBounds = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.START);
                 badgeBounds.setMargins(dp(9), dp(7), 0, 0);
                 addView(badge, badgeBounds);
@@ -252,14 +252,14 @@ final class WhatsOnPage extends Dialog {
 
             LinearLayout captions = new LinearLayout(getContext());
             captions.setOrientation(LinearLayout.VERTICAL);
-            caption(name, 15, TvTheme.PRIMARY, 1, captions).setTypeface(TvTheme.MEDIUM);
+            caption(name, 15, TvTheme.primary(), 1, captions).setTypeface(TvTheme.MEDIUM);
             caption((item.channel.optBoolean("favourite") ? "★  " : "") + channel,
-                12, TvTheme.SECONDARY, 1, captions);
+                12, TvTheme.secondary(), 1, captions);
             if (live) {
                 ProgressBar elapsed = new ProgressBar(getContext(), null, android.R.attr.progressBarStyleHorizontal);
                 elapsed.setMax(1000);
                 elapsed.setProgress((int) (1000 * (now - starts) / (ends - starts)));
-                elapsed.setProgressTintList(android.content.res.ColorStateList.valueOf(TvTheme.NOW_PLAYING));
+                elapsed.setProgressTintList(android.content.res.ColorStateList.valueOf(TvTheme.focus()));
                 LinearLayout.LayoutParams bar = new LinearLayout.LayoutParams(-1, dp(4));
                 bar.topMargin = dp(4);
                 captions.addView(elapsed, bar);
@@ -269,7 +269,7 @@ final class WhatsOnPage extends Dialog {
             addView(captions, captionBounds);
 
             StateListDrawable focus = new StateListDrawable();
-            focus.addState(new int[]{android.R.attr.state_focused}, panel(0, TvTheme.REMOTE_FOCUS));
+            focus.addState(new int[]{android.R.attr.state_focused}, panel(0, TvTheme.focus()));
             focus.addState(new int[0], panel(0, 0));
             setForeground(focus);
             setOnClickListener(view -> action.accept(item));

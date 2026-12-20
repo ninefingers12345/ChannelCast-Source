@@ -17,7 +17,7 @@ final class TvSelection {
         Dialog dialog = new Dialog(context);
         dialog.setTitle(title);
         LinearLayout content = new LinearLayout(context);
-        content.setBackgroundColor(TvTheme.BACKGROUND);
+        content.setBackgroundColor(TvTheme.background());
         int padding = Math.round(20 * context.getResources().getDisplayMetrics().density);
         content.setPadding(padding, padding, padding, padding);
         ListView list = new ListView(context);
@@ -29,7 +29,7 @@ final class TvSelection {
         actions.setOrientation(LinearLayout.VERTICAL);
         content.addView(actions, new LinearLayout.LayoutParams(0, -1, 1));
         TextView count = new TextView(context);
-        count.setTextColor(TvTheme.SECONDARY);
+        count.setTextColor(TvTheme.secondary());
         count.setPadding(padding, padding, padding, padding);
         actions.addView(count);
         Button confirm = new Button(context);

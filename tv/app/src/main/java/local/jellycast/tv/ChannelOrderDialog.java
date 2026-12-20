@@ -20,11 +20,11 @@ final class ChannelOrderDialog {
         dialog.setTitle("Reorder channels");
         LinearLayout root = new LinearLayout(context);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(TvTheme.BACKGROUND);
+        root.setBackgroundColor(TvTheme.background());
         int padding = Math.round(16 * context.getResources().getDisplayMetrics().density);
         root.setPadding(padding, padding, padding, padding);
         TextView instructions = new TextView(context);
-        instructions.setTextColor(TvTheme.NOW_PLAYING);
+        instructions.setTextColor(TvTheme.focus());
         instructions.setTextSize(16);
         instructions.setPadding(0, 0, 0, padding);
         instructions.setText("OK to pick up a channel");
@@ -40,8 +40,8 @@ final class ChannelOrderDialog {
                 TextView label = recycled == null ? (TextView)android.view.LayoutInflater.from(context)
                     .inflate(android.R.layout.simple_list_item_1, parent, false) : (TextView)recycled;
                 label.setText((active[0] == position ? "▶  " : "") + (position + 1) + "  " + getItem(position).optString("name"));
-                label.setTextColor(active[0] == position ? TvTheme.NOW_PLAYING : TvTheme.PRIMARY);
-                label.setBackgroundColor(active[0] == position ? TvTheme.CURRENT : TvTheme.TRANSPARENT);
+                label.setTextColor(active[0] == position ? TvTheme.focus() : TvTheme.primary());
+                label.setBackgroundColor(active[0] == position ? TvTheme.tile() : TvTheme.transparent());
                 return label;
             }
         };

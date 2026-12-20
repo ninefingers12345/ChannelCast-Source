@@ -14,7 +14,7 @@ final class PlayerActionIcon extends Drawable {
     PlayerActionIcon(int icon, int size) {
         this.icon = icon;
         setBounds(0, 0, size, size);
-        paint.setColor(TvTheme.PRIMARY);
+        paint.setColor(TvTheme.primary());
         paint.setStyle(Paint.Style.STROKE);
         paint.setStrokeWidth(1.8f);
         paint.setStrokeCap(Paint.Cap.ROUND);

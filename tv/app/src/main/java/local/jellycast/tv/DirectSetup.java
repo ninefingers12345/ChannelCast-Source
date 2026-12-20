@@ -48,7 +48,7 @@ final class DirectSetup {
 
     void welcome() {
         activity.screen("Connect to ChannelCast", activity::finish);
-        activity.heading("Choose where ChannelCast gets your channels.", TvTheme.DESCRIPTION, TvTheme.SECONDARY);
+        activity.heading("Choose where ChannelCast gets your channels.", TvTheme.DESCRIPTION, TvTheme.secondary());
         activity.button("Connect to Plex", this::plex).requestFocus();
         activity.button("Connect to Jellyfin", this::jellyfin);
         activity.button("Connect to ChannelCast Server", activity::connectManaged);
@@ -79,7 +79,7 @@ final class DirectSetup {
 
     private void open(String id) {
         activity.screen("ChannelCast", this::welcome);
-        activity.heading("Restoring your saved connection and channels…", TvTheme.DESCRIPTION, TvTheme.SECONDARY);
+        activity.heading("Restoring your saved connection and channels…", TvTheme.DESCRIPTION, TvTheme.secondary());
         activity.button("Switch Connection", this::welcome);
         activity.button("Retry", () -> open(id));
         activity.startup("Restoring your channels…", 1200, reporter -> {
@@ -108,7 +108,7 @@ final class DirectSetup {
     private void recoverSavedGuide(DirectGuide guide) {
         activity.screen("Recover programme guide", this::welcome);
         activity.heading("Rebuild the schedules using your saved " + (guide.provider.plex() ? "Plex" : "Jellyfin") +
-            " libraries and channel definitions.", TvTheme.DESCRIPTION, TvTheme.SECONDARY);
+            " libraries and channel definitions.", TvTheme.DESCRIPTION, TvTheme.secondary());
         Runnable retry = () -> activity.startup("Recovering your programme guide…", reporter -> {
             try {
                 JSONArray selected = libraries(guide);
@@ -131,7 +131,7 @@ final class DirectSetup {
     void plex() {
         linkingAccount = null;
         activity.screen("Connect to Plex", this::welcome);
-        activity.heading("Use a phone or computer to link this TV to your Plex account.", TvTheme.DESCRIPTION, TvTheme.SECONDARY);
+        activity.heading("Use a phone or computer to link this TV to your Plex account.", TvTheme.DESCRIPTION, TvTheme.secondary());
         activity.button("Get a new code", this::plex).requestFocus();
         activity.load(() -> plexStage("pin_generation", () -> DirectProvider.plexPin(device,plexFixture)), result -> {
             JSONObject pin = (JSONObject)result;
@@ -141,8 +141,8 @@ final class DirectSetup {
                 activity.message("Plex did not return an activation code.");
                 return;
             }
-            activity.heading("Go to plex.tv/link", TvTheme.TITLE, TvTheme.PRIMARY);
-            activity.heading(code, TvTheme.HEADING, TvTheme.ACCENT);
+            activity.heading("Go to plex.tv/link", TvTheme.TITLE, TvTheme.primary());
+            activity.heading(code, TvTheme.HEADING, TvTheme.accent());
             long expires = android.os.SystemClock.elapsedRealtime() + Math.max(1, Math.min(1800, pin.optLong("expiresIn", 150))) * 1000;
             pollPlex(id, activity.screenGeneration(), expires);
         });
@@ -189,7 +189,7 @@ final class DirectSetup {
 
     private void choosePlex(JSONArray resources) {
         activity.screen("Choose a Plex server", this::welcome);
-        activity.heading("Plex account linked. Select the server that has your libraries.", TvTheme.DESCRIPTION, TvTheme.SECONDARY);
+        activity.heading("Plex account linked. Select the server that has your libraries.", TvTheme.DESCRIPTION, TvTheme.secondary());
         int count = 0;
         for (int i = 0; i < resources.length(); i++) {
             JSONObject server = resources.optJSONObject(i);
@@ -240,7 +240,7 @@ final class DirectSetup {
         activity.button("Enter server address manually", () -> {
             activity.screen("Plex server address", () -> connectPlex(server, resources));
             activity.heading("Enter the address for the Plex server you selected, including its port.",
-                TvTheme.DESCRIPTION, TvTheme.SECONDARY);
+                TvTheme.DESCRIPTION, TvTheme.secondary());
             EditText address = activity.input("http://192.168.1.10:32400", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
             activity.button("Connect", () -> {
                 String input = address.getText().toString();
@@ -390,8 +390,8 @@ final class DirectSetup {
         String code = DirectProvider.field(challenge,"Code"), secret = DirectProvider.field(challenge,"Secret");
         if (code.isEmpty() || secret.isEmpty()) { activity.message("Quick Connect is unavailable on this server."); return; }
         activity.screen("Jellyfin Quick Connect", () -> jellyfinSignIn(server.origin));
-        activity.heading("In Jellyfin, open Quick Connect and enter this code.", TvTheme.DESCRIPTION, TvTheme.SECONDARY);
-        activity.heading(code, TvTheme.HEADING, TvTheme.ACCENT);
+        activity.heading("In Jellyfin, open Quick Connect and enter this code.", TvTheme.DESCRIPTION, TvTheme.secondary());
+        activity.heading(code, TvTheme.HEADING, TvTheme.accent());
         pollJellyfin(server,secret,activity.screenGeneration(),80);
     }
 
@@ -431,7 +431,7 @@ final class DirectSetup {
             names[libraries.length()] = "Discover playlists now";
             names[libraries.length() + 1] = "Discover collections now";
             activity.heading("Playlist and collection discovery can take longer. You can enable either later in Automatic channel rules.",
-                TvTheme.DESCRIPTION, TvTheme.SECONDARY);
+                TvTheme.DESCRIPTION, TvTheme.secondary());
             TvSelection.show(activity, "Choose media libraries", names, defaults, "Build channels", true, checked -> {
                 JSONArray selected = new JSONArray();
                 for (int i = 0; i < libraries.length(); i++) if (checked[i]) selected.put(libraries.optJSONObject(i));
@@ -475,7 +475,7 @@ final class DirectSetup {
     private void chooseStarterChannels(DirectGuide guide, JSONArray libraries, String account) {
         activity.screen("Choose starter channels", () -> chooseLibraries(guide.provider));
         activity.heading("Choose which channels appear in your guide. You can change these later in Manage Channels.",
-            TvTheme.DESCRIPTION, TvTheme.SECONDARY);
+            TvTheme.DESCRIPTION, TvTheme.secondary());
         java.util.Map<String,List<JSONObject>> groups = new java.util.LinkedHashMap<>();
         String[] categories = {DirectSchedule.LIVE_CHANNELS, "Movie genres", "TV genres", "Playlist", "Collection", "Networks", "Seasonal", "Categories", "Series"};
         String[] labels = {DirectSchedule.SMART_CHANNELS_LABEL, "Movie genres", "TV genres", "Playlists", "Collections", "Networks", "Seasonal", "Categories", "Series"};
