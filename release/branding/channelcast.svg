@@ -1,6 +1,17 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 460 110" role="img" aria-label="ChannelCast. Your media. Your channels.">
-<rect width="460" height="110" rx="12" fill="#080F1C"/>
-<path fill="#C5A46D" d="M78,26 A32,32 0,1 0,78,74 L69,64 A19,19 0,1 1,69,36 Z" transform="translate(8 5)"/>
-<path fill="#F4F6F9" d="M45,39 L62,50 L45,61 Z" transform="translate(8 5)"/>
-<text x="100" y="60" font-family="Inter,Roboto,sans-serif" font-size="47" font-weight="700" fill="#F4F6F9">Channel<tspan fill="#C5A46D">Cast</tspan></text>
-<text x="102" y="83" font-family="Inter,Roboto,sans-serif" font-size="16" fill="#A4ADBB">Your media. Your channels.</text></svg>
+  <defs>
+    <linearGradient id="gold" gradientUnits="userSpaceOnUse" x1="22" y1="24" x2="78" y2="78">
+      <stop stop-color="#E9CE99"/>
+      <stop offset=".5" stop-color="#AE8950"/>
+      <stop offset="1" stop-color="#E6CA91"/>
+    </linearGradient>
+  </defs>
+  <rect width="460" height="110" rx="12" fill="#080F1C"/>
+  <g transform="translate(12 5)">
+    <path fill="url(#gold)" d="M86,20 H49 C28,20 14,33 14,50 C14,68 28,80 49,80 H60 C71,80 80,74 86,66 H50 C39,66 32,59 32,50 C32,41 39,34 50,34 H74 Z"/>
+    <path fill="#F4F6F9" d="M49,40 L65,50 L49,60 Z"/>
+  </g>
+  <path stroke="#A4ADBB" d="M115,25 V85"/>
+  <text x="132" y="63" font-family="Inter,Roboto,sans-serif" font-size="42" font-weight="700" fill="#F4F6F9">Channel<tspan fill="#C5A46D">Cast</tspan></text>
+  <text x="134" y="85" font-family="Inter,Roboto,sans-serif" font-size="11" letter-spacing="2.3" fill="#A4ADBB">YOUR MEDIA. YOUR CHANNELS.</text>
+</svg>

@@ -4,6 +4,7 @@ import android.content.Context;
 import android.content.res.ColorStateList;
 import android.graphics.drawable.GradientDrawable;
 import android.view.Gravity;
+import android.view.View;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -39,12 +40,20 @@ final class StartupView extends FrameLayout {
         int available = getResources().getDisplayMetrics().widthPixels - dp(64);
         addView(panel, new FrameLayout.LayoutParams(Math.min(available, dp(490)), -2, Gravity.CENTER));
 
+        LinearLayout brand = new LinearLayout(context);
+        brand.setGravity(Gravity.CENTER);
         ImageView mark = new ImageView(context);
         mark.setImageResource(R.drawable.startup_mark);
-        panel.addView(mark, new LinearLayout.LayoutParams(dp(78), dp(53)));
+        brand.addView(mark, new LinearLayout.LayoutParams(dp(72), dp(66)));
+        View divider = new View(context);
+        divider.setBackgroundColor(TvTheme.tint(secondary, 0xa0));
+        LinearLayout.LayoutParams dividerSize = new LinearLayout.LayoutParams(dp(1), dp(40));
+        dividerSize.setMarginEnd(dp(14));
+        brand.addView(divider, dividerSize);
         TextView wordmark = label("", 42, foreground, true);
         TvTheme.setWordmark(wordmark, "");
-        panel.addView(wordmark, row(2));
+        brand.addView(wordmark);
+        panel.addView(brand, row(2));
         panel.addView(label(title, 21, foreground, false), row(10));
         for (int i = 0; i < stages.length; i++) {
             stages[i] = label("", 17, secondary, false);
