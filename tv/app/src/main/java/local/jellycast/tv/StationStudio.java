@@ -718,7 +718,8 @@ final class StationStudio extends Dialog {
             browse();
         });
         if (mode.equals("filter")) button(body, "Edit filters", false, () -> metadata(id, definition));
-        if (mode.equals("playlist")) button(body, "Reload playlist contents", false, () ->
+        if (mode.equals("playlist") && !definition.optString("playlist").isEmpty())
+            button(body, "Reload playlist contents", false, () ->
             load("Reloading playlist…", () -> guide.provider.videoPlaylistItems(definition.optString("playlist")), ids -> {
                 put(definition, "selected", new JSONArray(ids));
                 preview(id, definition, () -> manageOne(id, definition), false);
