@@ -2912,9 +2912,8 @@ public final class MainActivity extends Activity {
             speedSettings.setVisibility(View.GONE);
             speedSettings.setFocusable(false);
         }
-        for (int id : new int[]{androidx.media3.ui.R.id.exo_play_pause, androidx.media3.ui.R.id.exo_rew,
-                androidx.media3.ui.R.id.exo_ffwd, androidx.media3.ui.R.id.exo_subtitle}) {
-            View control = view.findViewById(id);
+        View playPause = view.findViewById(androidx.media3.ui.R.id.exo_play_pause);
+        for (View control : new View[]{rewind, playPause, forward, subtitleButton}) {
             if (control != null) styleTransportFocus(control);
         }
         view.setControllerAutoShow(false);
@@ -2953,7 +2952,6 @@ public final class MainActivity extends Activity {
         overlay.addView(playerMode);
         overlay.addView(playerTitle);
         overlay.addView(playerTime);
-        View playPause = view.findViewById(androidx.media3.ui.R.id.exo_play_pause);
         Button restart = programmeTile("Play from start", TvTheme.surface(), false, () -> {
             if (restartAction != null && !switching) restartAction.run();
         });
@@ -2990,11 +2988,23 @@ public final class MainActivity extends Activity {
             View previous = view.findViewById(androidx.media3.ui.R.id.exo_prev);
             if (previous != null) previous.setVisibility(View.GONE);
             Button prior = programmeTile("Skip to previous programme", TvTheme.surface(), false, () -> adjacentProgramme(false));
+            prior.setId(View.generateViewId());
             transportAction(prior, "Skip to previous programme", 10);
             prior.setScaleX(-1f);
             transport.addView(prior, 0, new LinearLayout.LayoutParams(dp(52), dp(48)));
             transportAction(skip, "Skip to next programme", 10);
             transport.addView(skip, dp(52), dp(48));
+            View left = null;
+            for (View control : new View[]{prior, rewind, playPause, forward, skip}) {
+                if (control == null) continue;
+                control.setFocusable(true);
+                if (timeline != null) control.setNextFocusDownId(timeline.getId());
+                if (left != null) {
+                    left.setNextFocusRightId(control.getId());
+                    control.setNextFocusLeftId(left.getId());
+                }
+                left = control;
+            }
         }
         for (int icon = 0; icon < playerActions.length; icon++) {
             Button action = playerActions[icon];
