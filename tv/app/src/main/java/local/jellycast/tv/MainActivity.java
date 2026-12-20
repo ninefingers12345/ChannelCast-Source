@@ -704,13 +704,16 @@ public final class MainActivity extends Activity {
         new SettingsPanels().show();
     }
 
-    private final class SettingsPanels extends android.app.Dialog {
+    final class SettingsPanels extends android.app.Dialog {
         private final LinearLayout columns = new LinearLayout(MainActivity.this);
         private final LinearLayout categories;
         private final LinearLayout details;
         private final View divider;
         private final TextView settingsTitle;
-        private final Button[] categoryButtons = new Button[SETTINGS_CATEGORIES.length];
+        private final String[] names;
+        private final Button[] categoryButtons;
+        private final DirectGuide generated;
+        private int selectedCategory;
         private final java.util.ArrayList<Button> rows = new java.util.ArrayList<>();
         private final java.util.ArrayDeque<Page> history = new java.util.ArrayDeque<>();
         private Page page;
@@ -727,8 +730,14 @@ public final class MainActivity extends Activity {
             }
         }
 
-        SettingsPanels() {
+        SettingsPanels() { this(null, settingsCategory); }
+
+        SettingsPanels(DirectGuide generated, int initialCategory) {
             super(MainActivity.this);
+            this.generated = generated;
+            this.selectedCategory = initialCategory;
+            names = generated == null ? SETTINGS_CATEGORIES : DirectSetup.GENERATED_SETTINGS;
+            categoryButtons = new Button[names.length];
             requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
             columns.setBackgroundColor(TvTheme.background());
             columns.setPadding(dp(30), dp(20), dp(30), dp(20));
@@ -745,22 +754,22 @@ public final class MainActivity extends Activity {
             ImageView mark = new ImageView(MainActivity.this);
             mark.setImageResource(R.drawable.startup_mark);
             heading.addView(mark, dp(30), dp(30));
-            settingsTitle = guideLabel("Settings", TvTheme.TITLE, TvTheme.primary());
+            settingsTitle = guideLabel(generated == null ? "Settings" : "Manage channels", TvTheme.TITLE, TvTheme.primary());
             heading.addView(settingsTitle);
             categories.addView(heading, -1, dp(50));
             for (int i = 0; i < categoryButtons.length; i++) {
                 int category = i;
-                Button tile = programmeTile(SETTINGS_CATEGORIES[i], TvTheme.surface(), false, () -> {
-                    if (category == 0) launch(MainActivity.this::channelManagement);
-                    else if (category == 1) launch(MainActivity.this::showStationBuilder);
+                Button tile = programmeTile(names[i], TvTheme.surface(), false, () -> {
+                    if (generated == null && category == 0) launch(MainActivity.this::channelManagement);
+                    else if (generated == null && category == 1) launch(MainActivity.this::showStationBuilder);
                     else {
-                        if (settingsCategory != category || !history.isEmpty()) select(category);
+                        if (selectedCategory != category || !history.isEmpty()) select(category);
                         focusRow(0);
                     }
                 });
                 tile.setId(View.generateViewId());
                 tile.setOnFocusChangeListener((view, focused) -> {
-                    if (focused && !rendering && (page == null || settingsCategory != category || !history.isEmpty()))
+                    if (focused && !rendering && (page == null || selectedCategory != category || !history.isEmpty()))
                         select(category);
                 });
                 categoryButtons[i] = tile;
@@ -777,37 +786,41 @@ public final class MainActivity extends Activity {
                 window.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(TvTheme.background()));
                 window.setLayout(-1, -1);
             }
-            select(settingsCategory);
-            categoryButtons[settingsCategory].requestFocus();
+            select(selectedCategory);
+            categoryButtons[selectedCategory].requestFocus();
         }
 
         @Override public void onBackPressed() {
             if (!history.isEmpty()) {
                 page = history.pop();
                 redraw(true);
-            } else if (!categoryButtons[settingsCategory].hasFocus()) {
-                categoryButtons[settingsCategory].requestFocus();
+            } else if (!categoryButtons[selectedCategory].hasFocus()) {
+                categoryButtons[selectedCategory].requestFocus();
             } else {
                 dismiss();
-                showWhatsOn();
+                if (generated == null) showWhatsOn();
             }
         }
 
         private void select(int category) {
-            settingsCategory = category;
+            selectedCategory = category;
+            if (generated == null) settingsCategory = category;
             history.clear();
             updatePalette();
-            page = new Page(SETTINGS_CATEGORIES[category], () -> renderCategory(category));
+            page = new Page(names[category], () -> {
+                if (generated == null) renderCategory(category);
+                else directSetup.generatedSettings(this, generated, category);
+            });
             redraw(false);
         }
 
-        private void open(String title, Runnable render) {
+        void open(String title, Runnable render) {
             history.push(page);
             page = new Page(title, render);
             redraw(true);
         }
 
-        private void redraw(boolean focus) {
+        void redraw(boolean focus) {
             rendering = true;
             try {
                 details.removeAllViews();
@@ -815,28 +828,31 @@ public final class MainActivity extends Activity {
                 rows.clear();
                 details.addView(guideLabel(page.title, TvTheme.TITLE, TvTheme.primary()), -1, dp(46));
                 page.render.run();
-                if (rows.isEmpty()) {
-                    categoryButtons[settingsCategory].setNextFocusRightId(categoryButtons[settingsCategory].getId());
-                } else {
-                    categoryButtons[settingsCategory].setNextFocusRightId(rows.get(0).getId());
-                }
+                Button category = categoryButtons[selectedCategory];
+                View first = firstDetailControl();
+                if (first != null && first.getId() == View.NO_ID) first.setId(View.generateViewId());
+                category.setNextFocusRightId(first == null ? category.getId() : first.getId());
                 if (focus) focusRow(page.selected);
             } finally {
                 rendering = false;
             }
         }
 
-        private void focusRow(int index) {
-            if (index == 0) {
-                for (int i = 1; i < details.getChildCount(); i++) {
-                    View child = details.getChildAt(i);
-                    if (child.isFocusable() && child.requestFocus()) return;
-                }
+        private View firstDetailControl() {
+            for (int i = 1; i < details.getChildCount(); i++) {
+                View child = details.getChildAt(i);
+                if (child.isFocusable()) return child;
             }
+            return null;
+        }
+
+        private void focusRow(int index) {
+            View first = firstDetailControl();
+            if (index == 0 && first != null && first.requestFocus()) return;
             if (!rows.isEmpty()) rows.get(Math.min(index, rows.size() - 1)).requestFocus();
         }
 
-        private void text(String value) {
+        void text(String value) {
             TextView label = new TextView(MainActivity.this);
             label.setText(value);
             label.setTextColor(TvTheme.secondary());
@@ -845,11 +861,11 @@ public final class MainActivity extends Activity {
             details.addView(label, -1, -2);
         }
 
-        private void row(String label, Runnable action) {
+        void row(String label, Runnable action) {
             int index = rows.size();
             Button tile = programmeTile(label, TvTheme.surface(), false, action);
             tile.setId(View.generateViewId());
-            tile.setNextFocusLeftId(history.isEmpty() ? categoryButtons[settingsCategory].getId() : tile.getId());
+            tile.setNextFocusLeftId(history.isEmpty() ? categoryButtons[selectedCategory].getId() : tile.getId());
             tile.setOnFocusChangeListener((view, focused) -> { if (focused) page.selected = index; });
             rows.add(tile);
             addSettingsRow(details, tile, 40);
@@ -866,6 +882,12 @@ public final class MainActivity extends Activity {
             dismiss();
             action.run();
         }
+
+        LinearLayout fields() { return details; }
+
+        Object pageKey() { return page; }
+
+        boolean displaying(Object key) { return isShowing() && page == key; }
 
         private void managed() {
             text("Your ChannelCast server administrator manages this setting in the web portal.");
@@ -1000,7 +1022,7 @@ public final class MainActivity extends Activity {
             settingsTitle.setTextColor(TvTheme.primary());
             for (int i = 0; i < categoryButtons.length; i++) {
                 categoryButtons[i].setTextColor(TvTheme.primary());
-                categoryButtons[i].setBackground(focusBackground(i == settingsCategory ? TvTheme.selection() : TvTheme.surface()));
+                categoryButtons[i].setBackground(focusBackground(i == selectedCategory ? TvTheme.selection() : TvTheme.surface()));
             }
             if (getWindow() != null)
                 getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(TvTheme.background()));
@@ -1029,7 +1051,7 @@ public final class MainActivity extends Activity {
             redraw(true);
         }
 
-        private String choice(String label, boolean selected) {
+        String choice(String label, boolean selected) {
             return selected ? "✓  " + label : label;
         }
 
