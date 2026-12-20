@@ -110,33 +110,55 @@ final class DirectGuide {
             } finally { db.endTransaction(); }
         }
 
+        private static final class SavedChannel {
+            final String id, title, category;
+            final JSONArray lineup;
+
+            SavedChannel(String id, String title, String category, JSONArray lineup) {
+                this.id = id;
+                this.title = title;
+                this.category = category;
+                this.lineup = lineup;
+            }
+        }
+
         Map<String,DirectSchedule.Channel> read() throws Exception {
-            Map<String,DirectSchedule.Item> items = new LinkedHashMap<>();
-            try (Cursor rows = getReadableDatabase().rawQuery("SELECT id, body FROM media", null)) {
+            Set<String> needed = new HashSet<>();
+            List<SavedChannel> saved = new ArrayList<>();
+            SQLiteDatabase db = getReadableDatabase();
+            try (Cursor rows = db.rawQuery("SELECT id, title, category, lineup FROM channel ORDER BY rowid", null)) {
                 while (rows.moveToNext()) {
+                    JSONArray lineup;
+                    try { lineup = new JSONArray(rows.getString(3)); }
+                    catch (org.json.JSONException invalid) { continue; }
+                    saved.add(new SavedChannel(rows.getString(0), rows.getString(1), rows.getString(2), lineup));
+                    for (int i = 0; i < lineup.length(); i++) needed.add(lineup.optString(i));
+                }
+            }
+            Map<String,DirectSchedule.Channel> channels = new LinkedHashMap<>();
+            if (needed.isEmpty()) return channels;
+
+            Map<String,DirectSchedule.Item> items = new HashMap<>();
+            try (Cursor rows = db.rawQuery("SELECT id, body FROM media", null)) {
+                while (!needed.isEmpty() && rows.moveToNext()) {
+                    String id = rows.getString(0);
+                    if (!needed.remove(id)) continue;
                     try {
                         JSONObject item = new JSONObject(rows.getString(1));
-                        String id = rows.getString(0);
                         if (item.optLong("duration") > 0) items.put(id, readMedia(id, item));
                     } catch (org.json.JSONException invalid) {
                         android.util.Log.w("JellyCastGuide", "Skipped unreadable cached media");
                     }
                 }
             }
-            Map<String,DirectSchedule.Channel> channels = new LinkedHashMap<>();
-            try (Cursor rows = getReadableDatabase().rawQuery("SELECT id, title, category, lineup FROM channel ORDER BY rowid", null)) {
-                while (rows.moveToNext()) {
-                    JSONArray ids;
-                    try { ids = new JSONArray(rows.getString(3)); }
-                    catch (org.json.JSONException invalid) { continue; }
-                    List<DirectSchedule.Item> lineup = new ArrayList<>();
-                    for (int i = 0; i < ids.length(); i++) {
-                        DirectSchedule.Item item = items.get(ids.optString(i));
-                        if (item != null) lineup.add(item);
-                    }
-                    String id = rows.getString(0);
-                    if (!lineup.isEmpty()) channels.put(id, new DirectSchedule.Channel(id, rows.getString(1), rows.getString(2), lineup));
+            for (SavedChannel row : saved) {
+                List<DirectSchedule.Item> lineup = new ArrayList<>();
+                for (int i = 0; i < row.lineup.length(); i++) {
+                    DirectSchedule.Item item = items.get(row.lineup.optString(i));
+                    if (item != null) lineup.add(item);
                 }
+                if (!lineup.isEmpty())
+                    channels.put(row.id, new DirectSchedule.Channel(row.id, row.title, row.category, lineup));
             }
             return channels;
         }
@@ -549,6 +571,17 @@ final class DirectGuide {
             if (!savedCustom.has(generatedId)) visible.remove(generatedId);
         }
         channels = visible;
+        if (anchor <= 0 && !channels.isEmpty()) {
+            // Lineups are usable even if the stored schedule start is missing.
+            long now = System.currentTimeMillis();
+            long reference = now;
+            try {
+                long synced = Long.parseLong(cache.value("synced", "0"));
+                if (synced > 0 && synced <= now) reference = synced;
+            } catch (NumberFormatException ignored) { }
+            anchor = reference - reference % DirectSchedule.DAY;
+            cache.set("anchor", Long.toString(anchor));
+        }
         String storedMode = cache.value("rotationVaries", "");
         if (storedMode.isEmpty()) {
             try {

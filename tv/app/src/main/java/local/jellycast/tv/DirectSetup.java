@@ -95,8 +95,12 @@ final class DirectSetup {
             DirectGuide guide = (DirectGuide)result;
             if (guide.ready()) {
                 activate(guide);
-                if (guide.provider.plex()) checkSavedPlex(guide);
-                else refreshIfNeeded(guide);
+                // Let the saved guide render before starting catalogue or route checks.
+                activity.after(1500, () -> {
+                    if (!activity.usesDirect(guide) || activity.isFinishing()) return;
+                    if (guide.provider.plex()) checkSavedPlex(guide);
+                    else resume(guide);
+                });
             } else recoverSavedGuide(guide);
         });
     }

@@ -608,29 +608,38 @@ final class DirectProvider {
         Map<String,DirectSchedule.Item> items = new LinkedHashMap<>();
         JSONObject libraryCounts = new JSONObject();
         List<String> sections = new ArrayList<>();
-        for (int n = 0; n < libraries.length(); n++) {
-            JSONObject library = libraries.getJSONObject(n);
-            String id = library.getString("id");
-            if (!validId(id)) throw new IllegalArgumentException("Invalid media library.");
+        // Bound parallel requests and merge results in the selected library order.
+        if (libraries.length() == 1) {
+            JSONObject library = libraries.getJSONObject(0);
+            String id = libraryId(library);
             sections.add(id);
-            boolean tv = library.optBoolean("tv");
-            String name = library.optString("name");
-            String location = "Library " + (n + 1) + " of " + libraries.length() + " · " + name;
-            progress.update(location, 0, 0);
-            Map<String,JSONObject> series = new LinkedHashMap<>();
-            String section = "/library/sections/" + id + "/all?type=";
-            if (tv) pages(plex() ? section + "2" : jellyfinItems(id, "Series"), plex(),
-                row -> series.put(field(row, plex() ? "ratingKey" : "Id"), row), progress, "Series · " + location);
-            if (tv) progress.update("Reading episodes · " + location, 0, 0);
-            int[] count = {0};
-            pages(plex() ? section + (tv ? "4" : BuildConfig.TRENDING_ORIGIN.isEmpty() ? "1" : "1&includeGuids=1") : jellyfinItems(id, tv ? "Episode" : "Movie"), plex(), row -> {
-                DirectSchedule.Item item = item(row, series);
-                if (item != null && item.playable()) {
-                    count[0]++;
-                    if (!items.containsKey(item.id)) items.put(item.id, item);
+            List<DirectSchedule.Item> scanned = scanLibrary(library, id, 1, 1, progress);
+            libraryCounts.put(id, scanned.size());
+            for (DirectSchedule.Item item : scanned) items.putIfAbsent(item.id, item);
+        } else {
+            java.util.concurrent.ExecutorService workers = java.util.concurrent.Executors.newFixedThreadPool(2);
+            try {
+                for (int start = 0; start < libraries.length(); start += 2) {
+                    List<java.util.concurrent.Future<List<DirectSchedule.Item>>> batch = new ArrayList<>();
+                    for (int index = start; index < Math.min(start + 2, libraries.length()); index++) {
+                        JSONObject library = libraries.getJSONObject(index);
+                        String id = libraryId(library);
+                        sections.add(id);
+                        int number = index + 1;
+                        batch.add(workers.submit(() -> scanLibrary(library, id, number, libraries.length(), progress)));
+                    }
+                    for (int index = 0; index < batch.size(); index++) {
+                        List<DirectSchedule.Item> scanned;
+                        try { scanned = batch.get(index).get(); }
+                        catch (java.util.concurrent.ExecutionException error) {
+                            if (error.getCause() instanceof Exception) throw (Exception)error.getCause();
+                            throw error;
+                        }
+                        libraryCounts.put(sections.get(start + index), scanned.size());
+                        for (DirectSchedule.Item item : scanned) items.putIfAbsent(item.id, item);
+                    }
                 }
-            }, progress, (tv ? "Episodes · " : "Films · ") + location);
-            libraryCounts.put(id, count[0]);
+            } finally { workers.shutdownNow(); }
         }
         if (!playlists && !collections) return new Snapshot(new ArrayList<>(items.values()), new ArrayList<>(), libraryCounts);
         progress.update("Finding playlists and collections", 0, 0);
@@ -676,6 +685,31 @@ final class DirectProvider {
             } catch (Rejected error) { if (error.status != 404 && error.status != 403) throw error; }
         }
         return new Snapshot(new ArrayList<>(items.values()), groups, libraryCounts);
+    }
+
+    private String libraryId(JSONObject library) throws Exception {
+        String id = library.getString("id");
+        if (!validId(id)) throw new IllegalArgumentException("Invalid media library.");
+        return id;
+    }
+
+    private List<DirectSchedule.Item> scanLibrary(JSONObject library, String id, int number, int total, Progress progress) throws Exception {
+        boolean tv = library.optBoolean("tv");
+        String location = "Library " + number + " of " + total + " · " + library.optString("name");
+        progress.update(location, 0, 0);
+        Map<String,JSONObject> series = new LinkedHashMap<>();
+        String section = "/library/sections/" + id + "/all?type=";
+        if (tv) pages(plex() ? section + "2" : jellyfinItems(id, "Series"), plex(),
+            row -> series.put(field(row, plex() ? "ratingKey" : "Id"), row), progress, "Series · " + location);
+        if (tv) progress.update("Reading episodes · " + location, 0, 0);
+        List<DirectSchedule.Item> items = new ArrayList<>();
+        pages(plex() ? section + (tv ? "4" : BuildConfig.TRENDING_ORIGIN.isEmpty() ? "1" : "1&includeGuids=1") : jellyfinItems(id, tv ? "Episode" : "Movie"), plex(), row -> {
+            DirectSchedule.Item item = item(row, series);
+            if (item != null && item.playable()) {
+                items.add(item);
+            }
+        }, progress, (tv ? "Episodes · " : "Films · ") + location);
+        return items;
     }
 
     android.graphics.Bitmap stationPoster(String id) throws Exception {
