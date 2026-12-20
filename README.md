@@ -33,3 +33,13 @@ ChannelCast source in this repository is licensed under GPL-3.0-only. See [LICEN
 The Android application bundles the io.github.makd:mpv-android:2026.12.17 build. The matching bindings, patches, dependency pins and build instructions are available in the [native source tree](https://github.com/MakD/mpv-build/tree/6955cbb42cd5ac675785ec1aa3e355626e6a8944) and from the release. The APK includes native library notices under assets/licenses. Android Media3 is available from the [version 1.6.1 source tree](https://github.com/androidx/media/tree/1.6.1).
 
 ChannelCast is unaffiliated with Plex, Jellyfin and Plezy.
+
+## Beta development
+
+The stable Fire TV build is v0.93.8. Use the beta branch for experimental changes. Build the beta with its separate Android application ID so it can be installed alongside the stable app.
+
+```sh
+gradle -p tv :app:assembleDebug -PchannelcastEnvironment=beta -PjellycastVersionName=0.93.9-beta.1 -PjellycastVersionCode=17
+```
+
+Install beta builds separately from the stable Downloader code. If sharing a beta on GitHub Releases, mark it as a prerelease and use its version-specific download URL. Keep the latest stable APK and update metadata available through the existing Downloader URL.
