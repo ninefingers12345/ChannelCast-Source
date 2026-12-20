@@ -170,15 +170,21 @@ final class DirectGuide {
             item.optString("rating"), item.optLong("duration"), item.optLong("added"),
             item.optInt("year"), item.optInt("season"), item.optInt("episode"));
         media.summary = item.optString("summary");
+        media.reviewScores = item.optString("reviewScores");
         media.resolution = item.optString("resolution");
         return media;
     }
 
     private static String mediaBody(DirectSchedule.Item item) {
-        return DirectProvider.json("title",item.title,"series",item.series,"seriesTitle",item.seriesTitle,
+        JSONObject data = DirectProvider.json("title",item.title,"series",item.series,"seriesTitle",item.seriesTitle,
             "genres",item.genres,"studio",item.studio,"country",item.country,"rating",item.rating,
             "duration",item.duration,"added",item.added,"year",item.year,"season",item.season,"episode",item.episode,
-            "summary",item.summary,"resolution",item.resolution).toString();
+            "summary",item.summary,"resolution",item.resolution);
+        if (!item.reviewScores.isEmpty()) {
+            try { data.put("reviewScores", item.reviewScores); }
+            catch (org.json.JSONException impossible) { throw new IllegalStateException(impossible); }
+        }
+        return data.toString();
     }
 
     private static void digest(java.security.MessageDigest fingerprint, String value) {
@@ -927,7 +933,7 @@ final class DirectGuide {
             "live",start <= now && now < end,"season",item.season,"episode",item.episode,
             "mediaType",item.tv() ? "episode" : "movie","seriesTitle",item.seriesTitle,"episodeTitle",item.tv() ? item.title : "",
             "seriesId",item.series,"itemId",item.id,
-            "summary",item.summary,"resolution",item.resolution);
+            "summary",item.summary,"resolution",item.resolution,"reviewScores",item.reviewScores);
     }
 
     private JSONObject scheduleRefreshes() {
@@ -1137,8 +1143,12 @@ final class DirectGuide {
             if (entry.group(4).equals("details")) {
                 JSONObject details = provider.details(item);
                 String summary = details.optString("summary");
-                if (!summary.isEmpty() && !summary.equals(item.summary)) {
-                    item.summary = summary;
+                String scores = details.optString("reviewScores");
+                if (scores.isEmpty()) details.put("reviewScores", item.reviewScores);
+                if ((!summary.isEmpty() && !summary.equals(item.summary)) ||
+                        (!scores.isEmpty() && !scores.equals(item.reviewScores))) {
+                    if (!summary.isEmpty()) item.summary = summary;
+                    if (!scores.isEmpty()) item.reviewScores = scores;
                     ContentValues values = new ContentValues();
                     values.put("body", mediaBody(item));
                     cache.getWritableDatabase().update("media", values, "id = ?", new String[]{item.id});

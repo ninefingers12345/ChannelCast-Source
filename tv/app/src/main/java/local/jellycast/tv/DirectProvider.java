@@ -859,6 +859,7 @@ final class DirectProvider {
         DirectSchedule.Item item = new DirectSchedule.Item(id, title, seriesId, seriesName, genres, studio,
             tags(parent, plex() ? "Country" : "ProductionLocations"), rating, duration, added, year,
             row.optInt(plex() ? "parentIndex" : "ParentIndexNumber"), row.optInt(plex() ? "index" : "IndexNumber"));
+        if (plex()) item.reviewScores = plexReviewScores(row);
         String key = plex() ? "summary" : "Overview";
         String summary = field(row, key);
         item.summary = (summary.isEmpty() ? field(parent, key) : summary).trim();
@@ -930,6 +931,37 @@ final class DirectProvider {
         return json("kind",kind,"origin",origin,"name",name,"user",user,"device",device,"plexRoute",plexRoute);
     }
 
+    static String plexReviewScores(JSONObject data) {
+        if (data == null) return "";
+        double imdb = -1;
+        double tomatoes = -1;
+        JSONArray ratings = array(data, "Rating");
+        for (int i = 0; i < ratings.length(); i++) {
+            JSONObject rating = ratings.optJSONObject(i);
+            if (rating == null) continue;
+            String source = field(rating, "image");
+            double score = rating.optDouble("value", -1);
+            if (!(score >= 0 && score <= 10)) continue;
+            if ("imdb://image.rating".equals(source)) imdb = score;
+            else if ("critic".equals(field(rating, "type")) && isTomatometer(source)) tomatoes = score;
+        }
+        String criticSource = field(data, "ratingImage");
+        if (tomatoes < 0 && isTomatometer(criticSource)) tomatoes = data.optDouble("rating", -1);
+        if (imdb < 0 && "imdb://image.rating".equals(criticSource)) imdb = data.optDouble("rating", -1);
+        if (imdb < 0 && "imdb://image.rating".equals(field(data, "audienceRatingImage")))
+            imdb = data.optDouble("audienceRating", -1);
+
+        List<String> labels = new ArrayList<>(2);
+        if (imdb >= 0 && imdb <= 10) labels.add(String.format(Locale.US, "IMDb %.1f/10", imdb));
+        if (tomatoes >= 0 && tomatoes <= 10) labels.add("Rotten Tomatoes " + Math.round(tomatoes * 10) + "%");
+        return String.join("  ·  ", labels);
+    }
+
+    private static boolean isTomatometer(String source) {
+        return "rottentomatoes://image.rating.ripe".equals(source) ||
+            "rottentomatoes://image.rating.rotten".equals(source);
+    }
+
     JSONObject details(DirectSchedule.Item item) throws Exception {
         JSONObject data;
         if (plex()) {
@@ -955,7 +987,7 @@ final class DirectProvider {
         String parentArt = !item.tv() ? "" : plex() ? plexBackdrop(field(data, "grandparentArt")) :
             jellyfinBackdrop(field(data, "ParentBackdropItemId"), array(data, "ParentBackdropImageTags").optString(0));
         return json("title",item.title,"series",item.seriesTitle,"season",item.season,"episode",item.episode,
-            "rating",item.rating,"year",item.year,"summary",summary,"durationMs",item.duration,
+            "rating",item.rating,"year",item.year,"summary",summary,"durationMs",item.duration,"reviewScores",plexReviewScores(plex() ? data : null),
             "mediaType",item.tv() ? "episode" : "movie",
             "backdrop",art,"parentBackdrop",parentArt,"backdropSeries",item.tv() ? item.series : "",
             "resolution",item.tv() ? "" : movieResolution(data == null ? new JSONObject() : data));

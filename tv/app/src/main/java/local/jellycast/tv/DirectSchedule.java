@@ -22,6 +22,7 @@ final class DirectSchedule {
         final long duration, added;
         final int year, season, episode;
         volatile String summary = "";
+        volatile String reviewScores = "";
         String resolution = "";
         String tmdbId = "";
         Item(String id, String title, String series, String seriesTitle, String genres, String studio,

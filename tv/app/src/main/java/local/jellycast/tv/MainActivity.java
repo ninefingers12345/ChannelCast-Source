@@ -1823,6 +1823,10 @@ public final class MainActivity extends Activity {
         liveBadge.setTypeface(TvTheme.MEDIUM);
         liveBadge.setVisibility(View.GONE);
         channelLine.addView(liveBadge, new LinearLayout.LayoutParams(-2, -1));
+        TextView reviewScores = guideLabel("", TvTheme.META, TvTheme.secondary());
+        reviewScores.setPadding(dp(TvTheme.GAP), 0, 0, 0);
+        reviewScores.setVisibility(View.GONE);
+        channelLine.addView(reviewScores, new LinearLayout.LayoutParams(-2, -1));
         TextView selectedTitle = guideLabel("Choose a programme", TvTheme.TITLE, TvTheme.primary());
         selectedTitle.setTypeface(TvTheme.MEDIUM);
         TextView episode = guideLabel("", TvTheme.EPISODE, TvTheme.primary());
@@ -2063,6 +2067,7 @@ public final class MainActivity extends Activity {
                             highlightedChannel = channel.optString("id");
                             focusEntry[0] = entry;
                             selectedChannel.setText(name);
+                            showText(reviewScores, entry.optString("reviewScores"));
                             selectedTitle.setText(title);
                             showText(selectedTime, timeRange(entry));
                             long occurrenceRevision = ++detailsRevision;
@@ -2071,7 +2076,7 @@ public final class MainActivity extends Activity {
                             showText(facts, resolution);
                             showText(synopsis, entry.optString("summary"));
                             setLogo(null, programmeImage, null);
-                            showProgrammeDetails(entry, occurrenceRevision, selectedTitle, episode, facts, synopsis, programmeImage, backdrop);
+                            showProgrammeDetails(entry, occurrenceRevision, selectedTitle, episode, facts, synopsis, reviewScores, programmeImage, backdrop);
                             updateLiveDisplay(entry, liveBadge, elapsed, scheduleNow());
                             showChannelArtwork(channel, art, initials, selectedLogo);
                         });
@@ -2251,13 +2256,14 @@ public final class MainActivity extends Activity {
     }
 
     private void showProgrammeDetails(JSONObject entry, long revision, TextView title, TextView episodeTitle,
-                                      TextView facts, TextView synopsis, ImageView image, ImageView backdrop) {
+                                      TextView facts, TextView synopsis, TextView reviewScores, ImageView image, ImageView backdrop) {
         String programmeId = entry.optString("id");
         if (!programmeId.matches("[a-f0-9-]{36}/[0-9]+/[0-9]+")) return;
         String itemId = entry.optString("itemId", programmeId);
         JSONObject cached = guideDetails.get(itemId);
         if (cached != null) {
             bindProgrammeDetails(cached, title, episodeTitle, facts, synopsis);
+            showText(reviewScores, cached.optString("reviewScores", entry.optString("reviewScores")));
             Bitmap bitmap = programmeArtwork.get(itemId);
             if (bitmap != null || !cached.optBoolean("artAvailable")) {
                 setLogo(bitmap, image, null);
@@ -2287,6 +2293,7 @@ public final class MainActivity extends Activity {
                         if (bitmap != null) programmeArtwork.put(itemId, bitmap);
                         setLogo(bitmap, image, null);
                         bindProgrammeDetails(details, title, episodeTitle, facts, synopsis);
+                        showText(reviewScores, details.optString("reviewScores", entry.optString("reviewScores")));
                         queueGuideBackdrop(details, revision, backdrop);
                     });
                 } catch (Exception ignored) {
