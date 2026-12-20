@@ -1144,7 +1144,9 @@ public final class MainActivity extends Activity {
         content.setOrientation(LinearLayout.VERTICAL);
         content.setPadding(dp(45), dp(30), dp(45), dp(24));
         content.setBackgroundColor(TvTheme.background());
-        TextView title = guideLabel("ChannelCast", TvTheme.TITLE, TvTheme.primary());
+        TextView title = guideLabel("", TvTheme.TITLE, TvTheme.primary());
+        title.setTypeface(TvTheme.MEDIUM);
+        TvTheme.setWordmark(title, "");
         content.addView(title, -1, dp(52));
         String[] labels = {"Return to TV", "Programme Guide", "Channel Builder",
             "Manage Channels", "Settings", "What's On"};
@@ -1626,7 +1628,8 @@ public final class MainActivity extends Activity {
     private LinearLayout createGuideNavigation() {
         LinearLayout navigation = new LinearLayout(this);
         navigation.setGravity(Gravity.CENTER_VERTICAL);
-        TextView brand = guideLabel("ChannelCast", TvTheme.EPISODE, TvTheme.primary());
+        TextView brand = guideLabel("", TvTheme.EPISODE, TvTheme.primary());
+        TvTheme.setWordmark(brand, "");
         brand.setTypeface(TvTheme.MEDIUM);
         android.graphics.drawable.Drawable mark = getDrawable(R.drawable.startup_mark);
         mark.setBounds(0, 0, dp(24), dp(24));

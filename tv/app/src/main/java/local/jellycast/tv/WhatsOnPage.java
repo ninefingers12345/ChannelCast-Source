@@ -155,6 +155,19 @@ final class WhatsOnPage extends Dialog {
         shade(feature, GradientDrawable.Orientation.LEFT_RIGHT, TvTheme.background(), TvTheme.tint(TvTheme.background(), 0xc9), TvTheme.tint(TvTheme.background(), 0x31));
         shade(feature, GradientDrawable.Orientation.TOP_BOTTOM, TvTheme.tint(TvTheme.background(), 0x10), TvTheme.tint(TvTheme.background(), 0x16), TvTheme.background());
 
+        TextView brand = new TextView(getContext());
+        brand.setTextSize(16);
+        brand.setTypeface(TvTheme.MEDIUM);
+        brand.setGravity(Gravity.CENTER_VERTICAL);
+        TvTheme.setWordmark(brand, "");
+        android.graphics.drawable.Drawable mark = getContext().getDrawable(R.drawable.startup_mark);
+        mark.setBounds(0, 0, dp(22), dp(22));
+        brand.setCompoundDrawables(mark, null, null, null);
+        brand.setCompoundDrawablePadding(dp(6));
+        FrameLayout.LayoutParams brandBounds = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.START);
+        brandBounds.setMargins(dp(INSET), dp(16), 0, 0);
+        feature.addView(brand, brandBounds);
+
         TextClock clock = new TextClock(getContext());
         clock.setTextColor(TvTheme.primary());
         clock.setTextSize(16);

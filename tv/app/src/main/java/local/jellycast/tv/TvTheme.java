@@ -1,6 +1,10 @@
 package local.jellycast.tv;
 
 import android.graphics.Typeface;
+import android.text.Spannable;
+import android.text.SpannableString;
+import android.text.style.ForegroundColorSpan;
+import android.widget.TextView;
 
 /** Shared visual tokens for the television UI. */
 final class TvTheme {
@@ -87,6 +91,16 @@ final class TvTheme {
     static final int PROGRAMME = 14;
     static final int META = 13;
     static final int TIME = 13;
+    static void setWordmark(TextView label, String suffix) {
+        String brand = "ChannelCast";
+        SpannableString text = new SpannableString(brand + suffix);
+        text.setSpan(new ForegroundColorSpan(selected.light() ? primary() : Preset.ORIGINAL.primary),
+            0, "Channel".length(), Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+        text.setSpan(new ForegroundColorSpan(selected.light() ? 0xff76591f : Preset.ORIGINAL.accent),
+            "Channel".length(), brand.length(), Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+        label.setText(text);
+    }
+
     static final Typeface REGULAR = Typeface.create("sans-serif", Typeface.NORMAL);
     static final Typeface MEDIUM = Typeface.create("sans-serif-medium", Typeface.NORMAL);
 

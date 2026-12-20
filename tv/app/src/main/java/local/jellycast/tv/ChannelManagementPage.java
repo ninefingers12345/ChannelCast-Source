@@ -31,7 +31,9 @@ final class ChannelManagementPage extends Dialog {
         ImageView mark = new ImageView(owner);
         mark.setImageResource(R.drawable.startup_mark);
         brand.addView(mark, dp(25), dp(18));
-        TextView name = text("ChannelCast", 17, TvTheme.primary());
+        TextView name = text("", 17, TvTheme.primary());
+        name.setTypeface(TvTheme.MEDIUM);
+        TvTheme.setWordmark(name, "");
         name.setPadding(dp(9), 0, 0, 0);
         brand.addView(name);
         root.addView(brand, -1, dp(28));

@@ -42,7 +42,9 @@ final class StartupView extends FrameLayout {
         ImageView mark = new ImageView(context);
         mark.setImageResource(R.drawable.startup_mark);
         panel.addView(mark, new LinearLayout.LayoutParams(dp(78), dp(53)));
-        panel.addView(label("ChannelCast", 42, foreground, true), row(2));
+        TextView wordmark = label("", 42, foreground, true);
+        TvTheme.setWordmark(wordmark, "");
+        panel.addView(wordmark, row(2));
         panel.addView(label(title, 21, foreground, false), row(10));
         for (int i = 0; i < stages.length; i++) {
             stages[i] = label("", 17, secondary, false);

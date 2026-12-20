@@ -144,7 +144,9 @@ final class StationStudio extends Dialog {
         LinearLayout root = column();
         root.setBackgroundColor(TvTheme.background());
         root.setPadding(dp(34), dp(20), dp(34), dp(15));
-        root.addView(text("ChannelCast  /  " + section, 14, TvTheme.accent()));
+        TextView brand = text("", 14, TvTheme.secondary());
+        TvTheme.setWordmark(brand, "  /  " + section);
+        root.addView(brand);
         TextView heading = text(title, 32, TvTheme.primary());
         heading.setPadding(0, dp(4), 0, dp(4));
         root.addView(heading);
