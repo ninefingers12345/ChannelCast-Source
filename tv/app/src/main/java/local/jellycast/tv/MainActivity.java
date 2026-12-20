@@ -938,7 +938,7 @@ public final class MainActivity extends Activity {
                 case 8 -> {
                     text("Version " + BuildConfig.VERSION_NAME + "  ·  Build " + BuildConfig.VERSION_CODE);
                     row("Diagnostics", this::diagnosticsPage);
-                    if (updater != null) row("Check for updates", updater::check);
+                    if (updater != null) row("Check for updates", updater::checkManually);
                     if (!BuildConfig.TRENDING_ORIGIN.isEmpty()) row("TMDB credits",
                         () -> open("The Movie Database", () -> details.addView(tmdbCredits())));
                 }

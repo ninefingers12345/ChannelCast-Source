@@ -20,6 +20,7 @@ if (trendingFixture && !(trendingFixture ==~ /http:\/\/127\.0\.0\.1:3847[0-9]/))
 }
 def distribution = providers.gradleProperty('jellycastDistributionRepo').orElse('').get()
 def channel = providers.gradleProperty('jellycastChannel').orElse('sideload').get()
+def betaRepository = 'ninefingers12345/ChannelCast-Source'
 def releaseName = providers.gradleProperty('jellycastVersionName').orElse('0.9').get()
 def plexWindowMiB = providers.gradleProperty('channelcastPlexWindowMiB').orElse('8').get().toInteger()
 if (plexWindowMiB < 8 || plexWindowMiB > 16) throw new GradleException('Plex range window must be 8–16 MiB')
@@ -52,7 +53,8 @@ android {
         versionCode releaseCode
         versionName releaseName
         buildConfigField 'String', 'API_ORIGIN', '""'
-        buildConfigField 'String', 'UPDATE_REPOSITORY', '""'
+        buildConfigField 'String', 'UPDATE_REPOSITORY', environment == 'beta' ? '"' + betaRepository + '"' : '""'
+        buildConfigField 'String', 'UPDATE_APK', environment == 'beta' ? '"ChannelCast-TV-Beta.apk"' : '"ChannelCast-TV.apk"'
         buildConfigField 'String', 'TRENDING_ORIGIN', '"' + trendingOrigin + '"'
     }
 
@@ -68,6 +70,10 @@ android {
     }
     buildTypes {
         debug {
+            if (environment == 'beta') {
+                sourceSets.debug.manifest.srcFile 'src/sideload/AndroidManifest.xml'
+                sourceSets.debug.res.srcDir 'src/sideload/res'
+            }
             buildConfigField 'String', 'API_ORIGIN', '"' + apiOrigin + '"'
             if (trendingFixture) buildConfigField 'String', 'TRENDING_ORIGIN', '"' + trendingFixture + '"'
         }
@@ -75,6 +81,8 @@ android {
             if (signingConfigs.findByName('production')) signingConfig signingConfigs.production
             if (channel == 'sideload' && distribution) {
                 buildConfigField 'String', 'UPDATE_REPOSITORY', '"' + distribution + '"'
+            }
+            if (environment == 'beta' || (channel == 'sideload' && distribution)) {
                 sourceSets.release.manifest.srcFile 'src/sideload/AndroidManifest.xml'
                 sourceSets.release.res.srcDir 'src/sideload/res'
             }
