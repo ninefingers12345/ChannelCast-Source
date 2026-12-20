@@ -255,7 +255,7 @@ public final class MainActivity extends Activity {
         diagnostics = DiagnosticStore.open(this, getPreferences(MODE_PRIVATE));
         rememberedSession = new RememberedSession(getPreferences(MODE_PRIVATE));
         directSetup = new DirectSetup(this);
-        String saved = BuildConfig.DEBUG ? BuildConfig.API_ORIGIN : getPreferences(MODE_PRIVATE).getString("gateway", "");
+        String saved = getPreferences(MODE_PRIVATE).getString("gateway", BuildConfig.API_ORIGIN);
         try { base = saved.isEmpty() ? "" : ServerAddress.parse(saved, BuildConfig.DEBUG); }
         catch (IllegalArgumentException ignored) { base = ""; }
         localPreview = BuildConfig.DEBUG && base.equals("http://127.0.0.1:38471")

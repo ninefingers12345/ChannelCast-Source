@@ -1,8 +1,10 @@
 plugins {
     id 'com.android.application'
 }
-def apiOrigin = providers.gradleProperty('jellycastApiOrigin').orElse('http://127.0.0.1:38471').get()
-if (!(apiOrigin == 'http://127.0.0.1:38471' || apiOrigin ==~ /https:\/\/[A-Za-z0-9.-]+(:[0-9]{1,5})?/)) {
+def environment = providers.gradleProperty('channelcastEnvironment').orElse('stable').get()
+def defaultApiOrigin = environment == 'stable' ? 'http://127.0.0.1:38471' : ''
+def apiOrigin = providers.gradleProperty('jellycastApiOrigin').orElse(defaultApiOrigin).get()
+if (apiOrigin && !(apiOrigin == 'http://127.0.0.1:38471' || apiOrigin ==~ /https:\/\/[A-Za-z0-9.-]+(:[0-9]{1,5})?/)) {
     throw new GradleException('Use an HTTPS viewer origin or the development loopback endpoint.')
 }
 def trendingOrigin = providers.gradleProperty('jellycastTrendingOrigin').orElse('').get()
@@ -28,7 +30,6 @@ if (!(channel in ['sideload', 'play']) || (distribution && !(distribution ==~ /[
 if (releaseCode < 1 || releaseCode > 2100000000 || !(releaseName ==~ /\d+\.\d+(\.\d+)?(-[A-Za-z0-9.-]+)?/)) {
     throw new GradleException('Invalid Android release version.')
 }
-def environment = providers.gradleProperty('channelcastEnvironment').orElse('stable').get()
 def environmentLabels = [stable: 'ChannelCast', beta: 'ChannelCast Beta', alpha: 'ChannelCast Alpha', dev: 'ChannelCast Dev']
 if (!environmentLabels.containsKey(environment)) throw new GradleException('Choose stable, beta, alpha or dev.')
 if (environment != 'stable' && (distribution || channel != 'sideload')) {
