@@ -163,3 +163,60 @@ test('100 virtual channels, schedule advancement and guide browsing make zero pr
     assert.equal(requests, 0);
 });
 
+
+test('exact lineup changes queue in order and cut over at the stated instant', () => {
+    const store = scheduleStore(':memory:', /^\d+$/);
+    try {
+        const now = Date.now();
+        const row = itemId => ({ itemId, title: 'Programme ' + itemId, durationMs: 60000 });
+        const channel = store.create({ name: 'Timed', anchor: now - 10000, lineup: [row('1')] });
+        const rules = { preserveOrder: true, randomEpisodes: false, episodesPerRun: 1 };
+        const queue = (startsAt, itemId) => store.revise(channel.id, {
+            lineup: [row(itemId)], repeat: true, startsAt, startMode: 'exact', rules,
+        }, now);
+        const first = now + 15000;
+        const second = now + 38000;
+        assert.equal(queue(first, '2').appliesAt, first);
+        assert.equal(queue(second, '3').appliesAt, second);
+        assert.throws(() => queue(first - 1, '4'), /latest planned change/);
+        assert.equal(queue(second, '4').appliesAt, second);
+        assert.deepEqual(store.editor(channel.id).planned.map(entry => entry.startsAt), [first, second]);
+        const guide = store.guide(channel.id, now, second + 1, now);
+        assert.deepEqual(guide.map(entry => [entry.itemId, entry.startsAt, entry.endsAt]),
+            [['1', now - 10000, first], ['2', first, second], ['4', second, second + 60000]]);
+        for (const entry of guide) {
+            const [, cycle, index] = entry.id.split('/');
+            assert.equal(store.occurrence(channel.id, Number(cycle), Number(index)).endsAt, entry.endsAt);
+        }
+        store.configure(channel.id, { name: 'Renamed' }, now);
+        assert.equal(store.list()[0].name, 'Renamed');
+    } finally { store.close(); }
+});
+
+test('weekly lineups recur, split the regular programme, and resolve playback IDs', () => {
+    const store = scheduleStore(':memory:', /^\d+$/);
+    try {
+        const start = Date.UTC(2026, 3, 5, 19, 30);
+        const hour = 3600000;
+        const base = { itemId: '1', title: 'Scheduled film', durationMs: 2 * hour };
+        const special = { itemId: '2', title: 'Weekly slot', durationMs: hour / 2 };
+        const channel = store.create({ name: 'Weekly', anchor: start - hour / 2, lineup: [base] });
+        const slot = store.addWeekly(channel.id, { weekday: 0, minute: 1170, lineup: [special] }, start - 1);
+        assert.throws(() => store.addWeekly(channel.id, { weekday: 0, minute: 1175, lineup: [special] }, start - 1), /overlaps/);
+        const rows = store.guide(channel.id, start - 1, start + hour, start + hour / 2 + 1000);
+        assert.deepEqual(rows.map(row => [row.itemId, row.startsAt, row.endsAt, row.mediaOffsetMs]), [
+            ['1', start - hour / 2, start, 0],
+            ['2', start, start + hour / 2, 0],
+            ['1', start + hour / 2, start + hour * 1.5, hour],
+        ]);
+        for (const row of rows) {
+            const [, cycle, index] = row.id.split('/');
+            assert.equal(store.occurrence(channel.id, Number(cycle), Number(index)).itemId, row.itemId);
+        }
+        const nextWeek = start + 7 * 24 * hour;
+        assert.equal(store.guide(channel.id, nextWeek, nextWeek + 1, nextWeek)[0].itemId, '2');
+        assert.equal(store.removeWeekly(channel.id, slot.id, start + hour), true);
+        assert.equal(store.guide(channel.id, nextWeek, nextWeek + 1, nextWeek)[0].itemId, '1');
+        assert.equal(store.guide(channel.id, start, start + 1, start)[0].itemId, '2');
+    } finally { store.close(); }
+});

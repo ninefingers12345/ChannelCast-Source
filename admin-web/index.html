@@ -9,7 +9,7 @@
 </head>
 <body>
 <aside class="app-sidebar" id="app-sidebar">
-  <div class="sidebar-brand"><span class="brand">ChannelCast</span></div>
+  <div class="sidebar-brand"><img src="/admin/channelcast-mark.png" alt="" width="32" height="32"><span class="brand">Channel<span>Cast</span></span></div>
   <nav id="channel-tabs" aria-label="Administration" hidden>
     <button id="dashboard-tab" data-icon="dashboard" type="button" aria-controls="dashboard-panel">Dashboard</button>
     <button id="view-tab" data-icon="channels" type="button" aria-controls="view-panel">Channels</button>
@@ -26,7 +26,8 @@
 <header class="app-header">
   <button id="sidebar-toggle" type="button" aria-label="Toggle navigation" aria-controls="app-sidebar" aria-expanded="true" data-icon="menu"><span class="sr-only">Navigation</span></button>
   <h1 id="page-title">Dashboard</h1>
-  <button id="create-tab" class="primary" type="button" aria-controls="create-panel" hidden>Create channel</button>
+  <button id="auto-build-tab" type="button" hidden>Auto-build channels</button>
+  <button id="create-tab" class="primary" type="button" aria-controls="create-panel" hidden>Channel Builder</button>
 </header>
 <p id="status" role="status">Connecting to ChannelCast…</p>
 <section id="library-setup" aria-labelledby="library-setup-heading" hidden>
@@ -38,7 +39,9 @@
       <div id="setup-libraries" class="items"></div>
     </fieldset>
     <p id="setup-count" class="muted" aria-live="polite"></p>
-  <button id="confirm-library-setup" class="primary" type="submit" disabled>Build channels and schedule</button>
+  <div id="setup-plan" hidden><h3>Suggested channels</h3><div id="setup-candidates"></div></div>
+  <button id="confirm-library-setup" class="primary" type="submit" disabled>Scan libraries</button>
+      <button id="scan-libraries-again" type="button" hidden>Scan again</button>
     <button id="close-library-setup" type="button">Back to channels</button>
   </form>
 </section>
@@ -63,6 +66,7 @@
       <div class="button-row channel-filters">
         <label>Sort by<select id="channel-sort"><option value="name">Name</option><option value="number">Channel number</option><option value="programmes">Programme count</option></select></label>
         <label>Status<select id="channel-filter"><option value="">All statuses</option><option value="on">Enabled</option><option value="off">Disabled</option></select></label>
+        <label>Source<select id="channel-origin"><option value="">All channels</option><option value="created">Created</option><option value="generated">Generated</option></select></label>
         <label>Category<select id="channel-category"><option value="">All categories</option></select></label>
       </div>
       <div class="button-row channel-bulk">
@@ -94,6 +98,7 @@
         <button id="stats-detail-tab" type="button" aria-pressed="false" aria-controls="channel-stats">Statistics</button>
       </nav>
   <dl id="channel-overview" class="key-values" hidden></dl>
+  <form id="rename-channel" hidden><label>Channel name<input name="name" required maxlength="100"></label><button type="submit">Save name</button></form>
   <dl id="channel-stats" class="key-values" hidden></dl>
   <form id="channel-rules">
     <div id="channel-content-fields">
@@ -104,12 +109,21 @@
     </div>
     <div id="channel-scheduling-fields" hidden>
     <fieldset class="rule-fields"><legend>Schedule rules</legend>
+    <label>Start mode<select name="startMode"><option value="boundary">At a programme boundary</option><option value="exact">At an exact time</option></select></label>
     <label>New start time<input name="startsAt" type="datetime-local" aria-describedby="lineup-start"></label>
     <label>Playback schedule<select name="repeat"><option value="repeat">Repeat lineup</option><option value="once">Play once</option></select></label>
     <label>Programme order<select name="order"><option value="manual">Use lineup order</option><option value="sequence">Sequential by show</option><option value="shuffle">Shuffle within shows</option></select></label>
     <label>Episodes from one show in a row<input name="episodesPerRun" type="number" required min="1" max="20" value="1"></label>
     </fieldset>
     <p id="lineup-start" class="muted" aria-live="polite"></p>
+    <ul id="planned-lineups" class="data-list" aria-label="Upcoming lineup changes"></ul>
+    <fieldset class="rule-fields"><legend>Weekly time slots</legend>
+      <label>Day<select id="weekly-day"><option value="1">Monday</option><option value="2">Tuesday</option><option value="3">Wednesday</option><option value="4">Thursday</option><option value="5">Friday</option><option value="6">Saturday</option><option value="0">Sunday</option></select></label>
+      <label>Start time (UTC)<input id="weekly-time" type="time"></label>
+      <button id="weekly-add" type="button">Add current draft as weekly slot</button>
+      <p class="muted">The slot plays this lineup once each week in lineup order. The regular schedule resumes afterward.</p>
+      <ul id="weekly-slots" class="data-list" aria-label="Weekly slots"></ul>
+    </fieldset>
     </div>
     <button class="primary">Save lineup and schedule</button>
   </form>
@@ -143,9 +157,12 @@
   <p class="muted">Server connections are configured in the Windows launcher or the deployment environment. Credentials stay on the backend.</p>
 </section>
 <section id="settings-panel" aria-label="Settings" hidden>
+  <fieldset class="appearance-settings"><legend>Appearance</legend>
+    <label>Theme<select id="portal-theme"><option value="original">Original</option><option value="white">White</option><option value="grey">Grey</option><option value="light-blue">Light Blue</option><option value="dark-blue">Dark Blue</option><option value="dark-green">Dark Green</option><option value="purple">Purple</option><option value="black">Black</option></select></label>
+  </fieldset>
   <h2>Runtime configuration</h2>
   <dl id="runtime-settings" class="key-values"></dl>
-  <p class="muted">Edit deployment settings in the Windows launcher environment or the Docker and Unraid container configuration, then restart JellyCast.</p>
+  <p class="muted">Edit deployment settings in the Windows launcher environment or the Docker and Unraid container configuration, then restart ChannelCast.</p>
 </section>
 <section id="create-panel" aria-labelledby="lineup-heading" hidden>
   <h2 id="lineup-heading">Create a channel</h2>
@@ -228,6 +245,13 @@
     <label>Password<input name="password" type="password" required minlength="12" maxlength="256" autocomplete="new-password" aria-describedby="viewer-password-hint"></label>
     <p id="viewer-password-hint" class="muted">Use 12–256 characters. Enter these credentials on the TV.</p>
     <button class="primary">Add user</button>
+  </form>
+  <form id="viewer-preferences">
+    <h3>Shared favourites and channel order</h3>
+    <label>User<select id="viewer-preferences-name"></select></label>
+    <div class="button-row"><button id="viewer-order-reset" type="button">Reset to alphabetical</button></div>
+    <ol id="viewer-channel-order" class="data-list"></ol>
+    <button id="viewer-preferences-save" class="primary" disabled>Save channel preferences</button>
   </form>
   <form id="viewer-grant">
     <h3>Channel access</h3>

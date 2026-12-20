@@ -40,6 +40,10 @@ export function accountStore(filename) {
             last_title TEXT NOT NULL,
             PRIMARY KEY (viewer, channel)
         ) STRICT;
+        CREATE TABLE IF NOT EXISTS viewer_channel_preferences (
+            viewer TEXT PRIMARY KEY REFERENCES viewer(name) ON DELETE CASCADE,
+            body TEXT NOT NULL
+        ) STRICT;
         CREATE TABLE IF NOT EXISTS playback_progress (
             viewer TEXT NOT NULL REFERENCES viewer(name) ON DELETE CASCADE,
             item TEXT NOT NULL,
@@ -68,10 +72,17 @@ export function accountStore(filename) {
     const positions = db.prepare('SELECT item, position FROM playback_progress WHERE viewer = ?');
     const savePosition = db.prepare(`INSERT INTO playback_progress VALUES (?, ?, ?)
         ON CONFLICT(viewer, item) DO UPDATE SET position = excluded.position`);
+    const readPreferences = db.prepare('SELECT body FROM viewer_channel_preferences WHERE viewer = ?');
+    const writePreferences = db.prepare('INSERT OR REPLACE INTO viewer_channel_preferences VALUES (?, ?)');
     const decoySalt = randomBytes(16).toString('hex');
 
     return {
         channelWatch: id => channelWatch.get(id),
+        hasViewer: name => Boolean(getViewer.get(name)),
+        channelPreferences: name => JSON.parse(readPreferences.get(name)?.body ?? '{}'),
+        saveChannelPreferences(name, preferences) {
+            writePreferences.run(name, JSON.stringify(preferences));
+        },
         list() {
             const users = new Map(listViewers.all().map(({ name }) => [name, {
                 name, removedChannels: [], watchedMs: 0, lastWatched: null, mostWatchedChannel: null,

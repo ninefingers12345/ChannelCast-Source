@@ -24,7 +24,13 @@ Development APKs use a local debug key. Official downloads use the previously es
 
 Copy .env.example to .env, set your Plex or Jellyfin server address and place the server token and a separate admin key in the local files named in .env. Choose plex or jellyfin as the provider. Run docker compose up -d --build. The default Compose port is bound to loopback. Open http://127.0.0.1:38471/admin/ on the host. See .env.example for the default port and connection variables.
 
-Run backend tests with node --test tests/*.test.mjs.
+In the portal, use **Channels → Auto-build channels** to scan selected libraries, review suggestions, and choose which channels to create. Use **Channel Builder** for a hand-picked lineup. In a channel’s **Scheduling** tab, use **At an exact time** to queue future lineup changes in chronological order. Times are shown in the browser’s local time zone. An exact change can end the on-air programme early. **At a programme boundary** preserves the on-air programme and replaces upcoming lineup changes. **Play once** leaves the channel off air when the lineup ends unless another lineup is queued.
+
+Use **Scheduling → Weekly time slots** to play the current draft once at a fixed UTC weekday and time each week. A slot takes precedence over the regular schedule while it plays. Slots on the same channel cannot overlap. Open **Users → Shared favourites and channel order** to manage what a signed-in user sees across compatible gateway-connected TV apps. Collection suggestions are optional in the auto-build preview.
+
+TV clients signed in to the ChannelCast gateway use these server-managed schedules. A TV connected directly to Plex or Jellyfin keeps its own local channel database.
+
+Run backend tests with node --test tests/*.test.mjs. Run the portal smoke test with node tests/admin-browser.mjs.
 
 ## License
 

@@ -26,6 +26,7 @@ function plexResolution(media = [], preferredOnly = false) {
 const adminFiles = new Map([
     ['/admin/', ['index.html', 'text/html']],
     ['/admin/admin.css', ['admin.css', 'text/css']],
+    ['/admin/channelcast-mark.png', ['channelcast-mark.png', 'image/png']],
     ['/admin/admin.mjs', ['admin.mjs', 'text/javascript']],
 ]);
 
@@ -178,7 +179,8 @@ export function gateway({ upstream, token, key, provider = 'plex', extraSources 
                     id: String(row.ratingKey), title: row.title, durationMs: row.duration,
                     showId: row.grandparentRatingKey, show: row.grandparentTitle,
                     season: row.parentIndex, episode: row.index, genres: (row.Genre ?? []).map(genre => genre.tag),
-                    summary: row.summary, resolution: kind === 'movie' ? plexResolution(row.Media, true) : undefined,
+                    summary: row.summary, addedAt: Number(row.addedAt) * 1000,
+                    resolution: kind === 'movie' ? plexResolution(row.Media, true) : undefined,
                     stations: Array.isArray(row.Network) && row.Network.length
                         ? row.Network.map(network => typeof network === 'string' ? network : network?.tag ?? network?.title)
                         : [row.network ?? row.Network ?? row.studio],
@@ -229,15 +231,18 @@ export function gateway({ upstream, token, key, provider = 'plex', extraSources 
         return lineup;
     }
 
-    async function libraryGroups(library, kind, res, includeStations = false) {
+    async function libraryGroups(library, kind, res, includeStations = false, includeRecent = false) {
         const resolved = resolve(library);
         const shows = new Map();
         if (kind === 'show') {
             for (const series of await catalogueRows(resolved, 'series', res)) shows.set(series.id, series);
         }
         const groups = new Map();
+        const recent = [];
+        const recentCutoff = Date.now() - 45 * 86400000;
         for (const row of await catalogueRows(resolved, kind, res)) {
             if (!playable(row)) continue;
+            if (includeRecent && row.addedAt >= recentCutoff) recent.push(row);
             const show = shows.get(row.showId);
             const categories = [['genre', [...(row.genres ?? []), ...(show?.genres ?? [])]]];
             if (includeStations && kind === 'show') {
@@ -263,11 +268,48 @@ export function gateway({ upstream, token, key, provider = 'plex', extraSources 
                 }
             }
         }
-        return [...groups.values()].filter(group => !group.samples || group.samples.size >= minimumNetworkShows)
+        const result = [...groups.values()].filter(group => !group.samples || group.samples.size >= minimumNetworkShows)
             .map(({ name, genreKey, items, samples }) => {
                 const lineup = samples ? new Map([...Array.from(samples.values(), item => [item.itemId, item]), ...items]) : items;
                 return { name, genreKey, lineup: [...lineup.values()].slice(0, 1000) };
             });
+        if (recent.length) {
+            recent.sort((a, b) => b.addedAt - a.addedAt);
+            result.push({ name: kind === 'movie' ? 'Recently Added Films' : 'Recently Added TV',
+                genreKey: JSON.stringify([library, kind, 'recently-added', 'recent']),
+                lineup: recent.slice(0, 1000).map(lineupItem) });
+        }
+        return result;
+    }
+
+    async function collectionGroups(library, kind, res, only) {
+        const resolved = resolve(library);
+        const { source, id, alias } = resolved;
+        const available = (await catalogueRows(resolved, kind, res)).filter(playable);
+        const collections = source.jellyfin ? await source.jellyfin.collections() :
+            ((await source.metadata('/library/sections/' + id + '/collections')).Metadata ?? [])
+                .map(row => ({ id: String(row.ratingKey), name: row.title }));
+        const groups = [];
+        for (const collection of collections.slice(0, only ? undefined : 50)) {
+            if (res.destroyed) break;
+            if (!source.id.test(collection.id) || (only && collection.id !== only) ||
+                    typeof collection.name !== 'string' || !collection.name.trim()) continue;
+            const members = new Set();
+            for (let offset = 0; offset < 10000 && !res.destroyed; offset += 50) {
+                const page = source.jellyfin ? await source.jellyfin.collectionMembers(collection.id, offset) :
+                    ((await source.metadata('/library/metadata/' + collection.id + '/children?X-Plex-Container-Start=' +
+                        offset + '&X-Plex-Container-Size=50')).Metadata ?? []).map(row => String(row.ratingKey));
+                const previousCount = members.size;
+                for (const member of page) if (source.id.test(member)) members.add(reference(alias, member));
+                if (page.length < 50 || members.size === previousCount) break;
+            }
+            const matching = available.filter(item => members.has(item.id) || members.has(item.showId));
+            if (!matching.length) continue;
+            groups.push({ name: collection.name.trim().slice(0, 100),
+                genreKey: JSON.stringify([library, kind, collection.id, 'collection']),
+                lineup: matching.slice(0, 1000).map(lineupItem) });
+        }
+        return groups;
     }
 
     async function discoverLibraries() {
@@ -292,6 +334,7 @@ export function gateway({ upstream, token, key, provider = 'plex', extraSources 
     let previewSession;
     let adminTicket;
     let browserAdmin;
+    let setupPlan;
     let loginWindow = Date.now();
     let loginAttempts = 0;
     let buildingSetup = false;
@@ -420,7 +463,7 @@ export function gateway({ upstream, token, key, provider = 'plex', extraSources 
                 const [file, type] = adminFiles.get(path);
                 const bytes = readFileSync(new URL('../admin-web/' + file, import.meta.url));
                 res.writeHead(200, {
-                    'Content-Type': type + '; charset=utf-8',
+                    'Content-Type': type.startsWith('image/') ? type : type + '; charset=utf-8',
                     'Cache-Control': 'no-store',
                     'X-Content-Type-Options': 'nosniff',
                     'Referrer-Policy': 'no-referrer',
@@ -598,6 +641,56 @@ export function gateway({ upstream, token, key, provider = 'plex', extraSources 
                     throw error;
                 }
             }
+            const preferencesRoute = /^\/accounts\/([a-z0-9][a-z0-9_.-]{2,47})\/channel-preferences$/.exec(path);
+            if (accounts && schedule && (path === '/viewer/channel-preferences' || preferencesRoute) &&
+                    ['GET', 'PUT'].includes(req.method)) {
+                const name = preferencesRoute && admin ? preferencesRoute[1] :
+                    !preferencesRoute && viewer && !viewer.preview ? viewer.name : null;
+                if (!name) return json(403, { error: 'Sign in to manage channel preferences.' });
+                if (!accounts.hasViewer(name)) return json(404, { error: 'User account unavailable.' });
+                const available = new Set(schedule.list().filter(row => row.enabled &&
+                    accounts.permitted(name, row.id)).map(row => row.id));
+                const previous = accounts.channelPreferences(name);
+                if (req.method === 'PUT') {
+                    const body = await readLineup(req);
+                    const next = { ...previous };
+                    for (const key of ['favourites', 'order']) {
+                        if (!Object.hasOwn(body, key)) continue;
+                        const ids = body[key];
+                        if (!Array.isArray(ids) || ids.length > 1000 ||
+                                ids.some(id => typeof id !== 'string' || !available.has(id))) {
+                            return json(400, { error: 'Choose enabled channels available to this user.' });
+                        }
+                        next[key] = [...new Set(ids)];
+                    }
+                    accounts.saveChannelPreferences(name, next);
+                    Object.assign(previous, next);
+                }
+                return json(200, Object.fromEntries(Object.entries(previous).map(([key, ids]) =>
+                    [key, ids.filter(id => available.has(id))])));
+            }
+            const weeklyRoute = /^\/channels\/([a-f0-9-]{36})\/weekly(?:\/([a-f0-9-]{36}))?$/.exec(path);
+            if (admin && schedule && weeklyRoute) {
+                const [, channel, slot] = weeklyRoute;
+                if (!slot && req.method === 'GET') {
+                    const rules = schedule.weekly(channel);
+                    return rules ? json(200, rules) : json(404, { error: 'Channel unavailable.' });
+                }
+                if (!slot && req.method === 'POST') {
+                    const body = await readLineup(req);
+                    try {
+                        const created = schedule.addWeekly(channel, body, Date.now());
+                        return created ? json(201, created) : json(404, { error: 'Channel unavailable.' });
+                    } catch (error) {
+                        if (error instanceof TypeError) return json(400, { error: error.message });
+                        throw error;
+                    }
+                }
+                if (slot && req.method === 'DELETE') {
+                    return schedule.removeWeekly(channel, slot, Date.now()) ? json(200, {}) :
+                        json(404, { error: 'Weekly slot unavailable.' });
+                }
+            }
             const access = /^\/channels\/([a-f0-9-]{36})\/access$/.exec(path);
             if (admin && accounts && access && req.method === 'POST') {
                 const { name, allowed } = await readLineup(req);
@@ -630,14 +723,16 @@ export function gateway({ upstream, token, key, provider = 'plex', extraSources 
                 const id = refreshRoute[1];
                 const before = schedule.editor(id);
                 if (!before?.source) return json(404, { error: 'This channel has no linked library group or playlist.' });
-                const [first, second, , type] = before.source;
+                if (before.planned.length) return json(409, { error: 'This channel has upcoming lineup changes. Refresh after those changes take effect.' });
+                const [first, second, sourceId, type] = before.source;
                 const playlist = first === 'plex-playlist';
                 const resolved = resolve(playlist ? second : first);
                 if (!resolved || (playlist && resolved.source.provider !== 'plex')) {
                     return json(404, { error: 'The linked source is unavailable.' });
                 }
-                const lineup = playlist ? await playlistLineup(resolved, res) :
-                    (await libraryGroups(first, second, res, type === 'station'))
+                const lineup = playlist ? await playlistLineup(resolved, res) : type === 'collection' ?
+                    (await collectionGroups(first, second, res, sourceId))[0]?.lineup ?? [] :
+                    (await libraryGroups(first, second, res, type === 'station', type === 'recent'))
                         .find(group => group.genreKey === JSON.stringify(before.source))?.lineup ?? [];
                 if (res.destroyed) return;
                 if (!lineup.length) return json(422, { error: 'The source has no playable titles. The lineup was kept.' });
@@ -776,7 +871,20 @@ export function gateway({ upstream, token, key, provider = 'plex', extraSources 
                 return json(200, { needed: libraries.length === 0 && schedule.list().length === 0, libraries });
             }
             if (admin && schedule && path === '/setup/channels' && req.method === 'POST') {
-                const { libraries } = await readLineup(req);
+                const { libraries, preview, plan, keys } = await readLineup(req);
+                if (plan !== undefined) {
+                    if (!setupPlan || setupPlan.id !== plan || setupPlan.expires <= Date.now()) {
+                        return json(409, { error: 'This preview expired. Scan your libraries again.' });
+                    }
+                    if (!Array.isArray(keys) || !keys.length || keys.some(key => !setupPlan.candidates.has(key))) {
+                        return json(400, { error: 'Select at least one channel from this preview.' });
+                    }
+                    const selected = [...new Set(keys)].map(key => setupPlan.candidates.get(key));
+                    const result = schedule.createFromLibraries(setupPlan.libraries, selected, Date.now());
+                    const empty = setupPlan.empty;
+                    setupPlan = undefined;
+                    return json(200, { ...result, empty });
+                }
                 if (!Array.isArray(libraries) || !libraries.length ||
                     libraries.some(library => typeof library !== 'string' || !resolve(library))) {
                     return json(400, { error: 'Select at least one available film or TV library.' });
@@ -794,11 +902,53 @@ export function gateway({ upstream, token, key, provider = 'plex', extraSources 
                     for (const id of selected) {
                         if (res.destroyed) return;
                         const library = available.get(id);
-                        const groups = await libraryGroups(id, library.kind, res, true);
+                        const groups = await libraryGroups(id, library.kind, res, true, preview === true);
                         if (!groups.length) empty.push(library.label);
                         candidates.push(...groups);
                     }
                     if (res.destroyed) return;
+                    if (preview === true) {
+                        const plexAliases = new Set(selected.map(resolve).filter(row => row.source.provider === 'plex').map(row => row.alias));
+                        const unavailable = [];
+                        for (const library of selected) {
+                            if (res.destroyed) return;
+                            try { candidates.push(...await collectionGroups(library, available.get(library).kind, res)); }
+                            catch { unavailable.push(available.get(library).label + ' collections'); }
+                        }
+                        for (const alias of plexAliases) {
+                            const source = sources.get(alias);
+                            try {
+                                const { Metadata: playlists = [] } = await source.metadata('/playlists?playlistType=video');
+                                for (const entry of playlists.slice(0, 50)) {
+                                    if (res.destroyed) return;
+                                    if (entry.playlistType !== 'video' || !idPattern.test(entry.ratingKey) ||
+                                            typeof entry.title !== 'string' || !entry.title.trim()) continue;
+                                    const id = String(entry.ratingKey);
+                                    const lineup = await playlistLineup({ source, alias, id }, res);
+                                    if (!lineup.length) continue;
+                                    candidates.push({ name: entry.title.trim().slice(0, 100), lineup,
+                                        genreKey: JSON.stringify(['plex-playlist', reference(alias, id)]) });
+                                }
+                            } catch { unavailable.push(alias || 'Primary Plex server'); }
+                        }
+                        if (!candidates.length) return json(422, { error: 'No playable channel suggestions were found.' });
+                        const id = randomBytes(18).toString('hex');
+                        const channels = candidates.map(group => {
+                            const [source, kind, , type] = JSON.parse(group.genreKey);
+                            if (source === 'plex-playlist') return { key: group.genreKey, name: group.name,
+                                titles: new Set(group.lineup.map(item => item.showId || item.itemId)).size, category: 'Plex playlists', selected: true };
+                            const films = kind === 'movie';
+                            const titles = new Set(group.lineup.map(item => films ? item.itemId : item.showId).filter(Boolean)).size;
+                            return { key: group.genreKey, name: group.name, titles,
+                                category: type === 'collection' ? 'Collections' : type === 'recent' ? 'Smart channels' :
+                                    type === 'station' ? 'Networks' : films ? 'Film genres' : 'TV genres',
+                                selected: type === 'recent' ? films : !['collection', 'station'].includes(type) && titles >= (films ? 10 : 4), films };
+                        }).sort((a, b) => b.titles - a.titles || a.name.localeCompare(b.name));
+                        setupPlan = { id, expires: Date.now() + 600000, libraries: selected, empty,
+                            candidates: new Map(candidates.map(group => [group.genreKey, group])) };
+                        setTimeout(() => { if (setupPlan?.id === id) setupPlan = undefined; }, 600000).unref();
+                        return json(200, { id, channels, unavailable });
+                    }
                     if (!candidates.length) return json(422, { error: 'No playable genres or networks with at least four shows were found.' });
                     return json(200, { ...schedule.createFromLibraries(selected, candidates, Date.now()), empty });
                 } finally {

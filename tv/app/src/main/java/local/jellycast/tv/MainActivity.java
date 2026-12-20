@@ -296,6 +296,7 @@ public final class MainActivity extends Activity {
         if (startup == null && (direct != null || token != null) && returnChannel != null &&
             !resumePreviousChannel()) showWhatsOn();
         if (direct != null) directSetup.resume(direct);
+        else if (startup == null && unfilteredRows != null) syncManagedPreferences(this::applyChannelPreferences);
     }
 
     void configureGateway() {
@@ -1418,7 +1419,7 @@ public final class MainActivity extends Activity {
         long from = gridStart == 0 ? now - now % SLOT : gridStart;
         startupConnection("Connecting to ChannelCast Server…", 1200, reporter -> loadGuideWindow(from, saved), data -> {
             guideWindows.put(from, (JSONArray)data);
-            showGrid(from);
+            syncManagedPreferences(() -> showGrid(from));
         });
     }
 
@@ -1445,7 +1446,7 @@ public final class MainActivity extends Activity {
                 if (!rememberedSession.save(base, token)) {
                     android.widget.Toast.makeText(this, "This TV could not save your sign-in.", android.widget.Toast.LENGTH_LONG).show();
                 }
-                showChannels();
+                syncManagedPreferences(this::showChannels);
             });
         });
         if (!BuildConfig.DEBUG) button("Change server", this::configureGateway);
@@ -2565,7 +2566,8 @@ public final class MainActivity extends Activity {
                         return;
                     }
                     long offset = position == LIVE_POSITION ?
-                        Math.max(0, scheduleNow() - programme.optLong("startsAt")) : position;
+                        Math.max(0, scheduleNow() - programme.optLong("startsAt")) + programme.optLong("mediaOffsetMs") :
+                        "restart".equals(reason) ? position : Math.max(position, programme.optLong("mediaOffsetMs"));
                     if (direct != null && position == 0 && !live && reason.equals("initial") &&
                         programme.optLong("endsAt") <= scheduleNow()) offset = result.optLong("resumeMs");
                     progressId = live ? null : result.optString("playbackId", null);
@@ -3845,7 +3847,7 @@ public final class MainActivity extends Activity {
                             " playing=" + playing.isPlaying() + " state=" + playing.getPlaybackState());
                     }
                 }
-                long lag = scheduleNow() - programme.optLong("startsAt") - playing.getCurrentPosition();
+                long lag = scheduleNow() - programme.optLong("startsAt") + programme.optLong("mediaOffsetMs") - playing.getCurrentPosition();
                 String label = live ? (lag > 12000 ? "TIME SHIFT" : "LIVE") : "ON DEMAND";
                 int displayedNumber = studioStationNumber(playerChannel);
                 String badge = (displayedNumber > 0 ? String.format(java.util.Locale.ROOT, "%02d  ", displayedNumber) : "") + channelName + "  ·  " + label + "  ·  " + (conversion ? "Server transcoding" : "Original");
@@ -3878,7 +3880,7 @@ public final class MainActivity extends Activity {
         long now = scheduleNow();
         if (player != null && live && player.isCurrentMediaItemSeekable()
             && now < programme.optLong("endsAt") && now >= programme.optLong("startsAt")) {
-            long offset = now - programme.optLong("startsAt");
+            long offset = now - programme.optLong("startsAt") + programme.optLong("mediaOffsetMs");
             if (player.getDuration() > offset) {
                 player.seekTo(offset);
                 player.play();
@@ -3886,6 +3888,55 @@ public final class MainActivity extends Activity {
             }
         }
         followLive(now, true);
+    }
+
+    private long managedPreferencesRevision;
+
+    private void syncManagedPreferences(Runnable complete) {
+        if (localPreview || direct != null || token == null) { complete.run(); return; }
+        String origin = base, auth = token, scope = channelPrefsKey();
+        long revision = ++managedPreferencesRevision, generation = viewGeneration;
+        network.execute(() -> {
+            JSONObject shared = null;
+            try { shared = (JSONObject)requestTo(origin, "GET", "/viewer/channel-preferences", null, auth, false); }
+            catch (Exception ignored) { }
+            JSONObject result = shared;
+            runOnUiThread(() -> {
+                if (isFinishing() || direct != null || !java.util.Objects.equals(auth, token) ||
+                        !scope.equals(channelPrefsKey()) || generation != viewGeneration) return;
+                if (result != null && revision == managedPreferencesRevision) {
+                    JSONObject preferences = channelPreferences();
+                    try {
+                        for (String field : new String[]{"order", "favourites"}) {
+                            JSONArray values = result.optJSONArray(field);
+                            if (values == null) continue;
+                            preferences.put(field, values);
+                            if ("order".equals(field)) preferences.put("orderMode", values.length() == 0 ? "alphabetical" : "custom");
+                        }
+                        saveChannelPreferences(preferences);
+                    } catch (org.json.JSONException ignored) { }
+                }
+                complete.run();
+            });
+        });
+    }
+
+    private void shareManagedChannelChoice(String field, JSONArray values) {
+        if (localPreview || direct != null || token == null) return;
+        if (!"favourites".equals(field) && !"order".equals(field)) return;
+        ++managedPreferencesRevision;
+        String origin = base, auth = token;
+        JSONObject body = DirectProvider.json(field, values);
+        network.execute(() -> {
+            try { requestTo(origin, "PUT", "/viewer/channel-preferences", body, auth, false); }
+            catch (GatewayRejected failure) {
+                if (failure.status == 404 || failure.status == 403) return;
+                runOnUiThread(() -> {
+                    if (!isFinishing() && java.util.Objects.equals(auth, token))
+                        android.widget.Toast.makeText(this, "Could not share channel preferences.", android.widget.Toast.LENGTH_SHORT).show();
+                });
+            } catch (Exception ignored) { }
+        });
     }
 
     private String channelPrefsKey() {
@@ -4038,6 +4089,7 @@ public final class MainActivity extends Activity {
                 try { prefs.put("orderMode", "alphabetical"); }
                 catch (org.json.JSONException invalid) { throw new IllegalStateException(invalid); }
                 saveChannelPreferences(prefs);
+                shareManagedChannelChoice("order", new JSONArray());
                 applyChannelPreferences();
                 channelManagementMessage("Channels sorted A–Z.");
             }).show();
@@ -4189,6 +4241,7 @@ public final class MainActivity extends Activity {
         }
         catch (org.json.JSONException error) { throw new IllegalStateException(error); }
         saveChannelPreferences(preferences);
+        shareManagedChannelChoice(field, values);
         applyChannelPreferences();
     }
 
