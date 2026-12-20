@@ -292,8 +292,8 @@ final class StationStudio extends Dialog {
         }
         LinearLayout footer = row(body);
         button(footer, "Audio stations", false, () -> unavailable("Audio stations", "The station catalogue currently supports movies and television programmes."));
-        Button manage = button(footer, "Manage existing stations", false, this::manage);
-        if (focused.equals("Manage existing stations")) manage.requestFocus();
+        Button manage = button(footer, "Manage created channels", false, this::manage);
+        if (focused.equals("Manage created channels")) manage.requestFocus();
     }
 
     private void unavailable(String name, String explanation) {
@@ -677,8 +677,9 @@ final class StationStudio extends Dialog {
     }
 
     private void manage() {
-        focused = "Manage existing stations";
-        screen("Channel Builder", "Manage existing stations", "Custom stations on this connection.", entryPage == 2 ? this::dismiss : this::landing);
+        focused = "Manage created channels";
+        Runnable previous = entryPage == 2 ? this::dismiss : this::landing;
+        screen("Channel Builder", "Manage created channels", "Channels you created on this connection.", previous);
         load("Loading stations…", guide::customDirectory, entries -> {
             LinearLayout cards = null;
             for (int i = 0; i < entries.length(); i++) {
@@ -693,8 +694,8 @@ final class StationStudio extends Dialog {
                     rule.optInt("artStyle") == 0 ? summary.optString("artId") : "", () -> manageOne(id, rule));
                 if (i == 0) tile.requestFocus();
             }
-            if (entries.length() == 0) notice("You have no custom stations yet.");
-            button(body, "Back to Channel Builder", false, this::landing);
+            if (entries.length() == 0) notice("You have no created channels yet.");
+            button(body, entryPage == 2 ? "Back to Channel management" : "Back to Channel Builder", false, previous);
         });
     }
 

@@ -78,7 +78,7 @@ try {
     $null=Nodes "//node[@text='Back to Station Builder']"
     Shot '06-public-lists'
     TV shell input keyevent KEYCODE_BACK
-    Named 'Manage existing stations'
+    Named 'Manage created channels'
     $null=Nodes "//node[@content-desc='$stationName']"
     Shot '10-management'
     'Station Studio fixture created a mixed station and found it in management.'

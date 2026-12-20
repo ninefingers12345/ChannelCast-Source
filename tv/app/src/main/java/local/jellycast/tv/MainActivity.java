@@ -3909,7 +3909,7 @@ public final class MainActivity extends Activity {
                 () -> new StationStudio(this, direct, 1).show());
             page.option("↻", DirectSchedule.SMART_CHANNELS_LABEL, "Manage channels that update with your library.",
                 this::channelServerName, () -> directSetup.chooseChannel(direct, true));
-            page.option("≡", "Edit existing channels", "Edit channel lineups, favourites, artwork and scheduling options.",
+            page.option("≡", "Manage created channels", "Edit the channels you created, including lineups, artwork and schedules.",
                 this::channelServerName, () -> new StationStudio(this, direct, 2).show());
             page.option("▦", "Manage generated channels", "Control generated lineups, guide filters and generation rules.",
                 this::channelServerName, () -> directSetup.manage(direct));
