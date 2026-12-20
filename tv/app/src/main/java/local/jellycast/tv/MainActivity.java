@@ -560,7 +560,6 @@ public final class MainActivity extends Activity {
     }
 
     private void load(Load action, Show display, StartupTask task) {
-        if (task == null) message("Loading…");
         long generation = viewGeneration;
         network.execute(() -> {
             try {
