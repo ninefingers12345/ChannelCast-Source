@@ -246,6 +246,16 @@ public final class MainActivity extends Activity {
     private ReleaseUpdater updater;
     private boolean restoreLiveOnStartup;
     private boolean startingLastChannel;
+    private static final String RETURN_CHANNEL = "returnChannel";
+    private record ReturnChannel(String scope, String id, String name) {}
+    private ReturnChannel returnChannel;
+
+    private ReturnChannel channelToResume() {
+        if (localPreview || (player == null && mpvPlayer == null && !startingLastChannel)) return returnChannel;
+        String id = playerChannel == null ? channelId : playerChannel;
+        if (id == null || !id.matches("[a-f0-9-]{36}")) return null;
+        return new ReturnChannel(channelPrefsKey(), id, channelName);
+    }
 
     private DiagnosticStore diagnostics;
 
@@ -260,6 +270,13 @@ public final class MainActivity extends Activity {
         catch (IllegalArgumentException ignored) { base = ""; }
         localPreview = BuildConfig.DEBUG && base.equals("http://127.0.0.1:38471")
             && getIntent().getBooleanExtra("jellycast.preview", true);
+        if (restored != null && !localPreview) {
+            Bundle savedReturn = restored.getBundle(RETURN_CHANNEL);
+            if (savedReturn != null) {
+                returnChannel = new ReturnChannel(savedReturn.getString("scope", ""),
+                    savedReturn.getString("id", ""), savedReturn.getString("name", ""));
+            }
+        }
         restoreLiveOnStartup = !localPreview && !getIntent().getBooleanExtra("jellycast.setup", false) &&
             (directSetup.hasActive() || !base.isEmpty());
         if (BuildConfig.DEBUG && getIntent().getBooleanExtra("jellycast.setup", false)) {
@@ -276,6 +293,8 @@ public final class MainActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         updater.resume();
+        if (startup == null && (direct != null || token != null) && returnChannel != null &&
+            !resumePreviousChannel()) showWhatsOn();
         if (direct != null) directSetup.resume(direct);
     }
 
@@ -655,10 +674,8 @@ public final class MainActivity extends Activity {
         token = null;
         direct = next;
         base = next.provider.origin;
-        if (restoreLiveOnStartup && foreground) {
-            restoreLiveOnStartup = false;
-            showWhatsOn();
-        } else showChannels();
+        if ((restoreLiveOnStartup || returnChannel != null) && foreground) showStartupHome();
+        else showChannels();
     }
 
     void connectManaged() {
@@ -1390,10 +1407,12 @@ public final class MainActivity extends Activity {
         String saved = rememberedSession.read(base);
         if (saved == null) {
             restoreLiveOnStartup = false;
+            returnChannel = null;
             signIn();
             return;
         }
         token = saved;
+        if (returnChannel != null && resumePreviousChannel()) return;
         expireGuideWindows();
         long now = scheduleNow();
         long from = gridStart == 0 ? now - now % SLOT : gridStart;
@@ -1678,9 +1697,49 @@ public final class MainActivity extends Activity {
     }
 
     private void showStartupHome() {
-        if (!restoreLiveOnStartup || !foreground || player != null) return;
+        if ((!restoreLiveOnStartup && returnChannel == null) || !foreground || player != null) return;
         restoreLiveOnStartup = false;
-        showWhatsOn();
+        if (!resumePreviousChannel()) showWhatsOn();
+    }
+
+    private boolean resumePreviousChannel() {
+        ReturnChannel previous = returnChannel;
+        if (previous == null || !foreground || active) return false;
+        returnChannel = null;
+        if (!channelPrefsKey().equals(previous.scope()) || !previous.id().matches("[a-f0-9-]{36}") ||
+                studioStationHidden(previous.id())) return false;
+
+        channelId = previous.id();
+        channelName = previous.name();
+        startingLastChannel = true;
+        active = true;
+        restoreLiveOnStartup = false;
+        setScreenAwake(true);
+        long revision = ++tuneRevision;
+        long started = android.os.SystemClock.elapsedRealtime();
+        String auth = token;
+        DirectGuide source = direct;
+        tuneLookup.execute(() -> {
+            JSONObject found = null;
+            Exception failure = null;
+            try { found = lookupProgramme(previous.id(), scheduleNow(), auth); }
+            catch (Exception error) { failure = error; }
+            JSONObject programme = found;
+            Exception error = failure;
+            runOnUiThread(() -> {
+                if (revision != tuneRevision || !foreground || !active || direct != source || isFinishing()) return;
+                if (error instanceof SessionRejected) {
+                    endPlayback();
+                    rememberedSession.clear();
+                    signIn();
+                } else if (programme == null || programme.optLong("endsAt") <= scheduleNow()) {
+                    stopWithPlaybackNotice("The last channel is unavailable right now.");
+                } else {
+                    tuneProgrammeStream(programme, false, true, LIVE_POSITION, revision, started, "resume_channel");
+                }
+            });
+        });
+        return true;
     }
 
     void manageGeneratedChannels(DirectGuide guide) {
@@ -5170,14 +5229,26 @@ public final class MainActivity extends Activity {
         foreground = true;
     }
 
+    @Override protected void onSaveInstanceState(Bundle state) {
+        super.onSaveInstanceState(state);
+        ReturnChannel previous = channelToResume();
+        if (previous == null || isFinishing()) return;
+        Bundle savedReturn = new Bundle();
+        savedReturn.putString("scope", previous.scope());
+        savedReturn.putString("id", previous.id());
+        savedReturn.putString("name", previous.name());
+        state.putBundle(RETURN_CHANNEL, savedReturn);
+    }
+
     @Override protected void onStop() {
+        if (!isFinishing()) returnChannel = channelToResume();
         foreground = false;
         super.onStop();
-        if (player != null) {
+        if (active || player != null || mpvPlayer != null) {
+            viewGeneration++;
             endPlayback();
-            if (!isFinishing()) showChannels();
+            if (returnChannel == null && !isFinishing()) showChannels();
         }
-        else if (active) { viewGeneration++; endPlayback(); }
     }
 
     @Override protected void onDestroy() {
