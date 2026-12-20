@@ -2,6 +2,7 @@ plugins {
     id 'com.android.application'
 }
 def environment = providers.gradleProperty('channelcastEnvironment').orElse('stable').get()
+def armOnly = providers.gradleProperty('channelcastArmOnly').map { it.toBoolean() }.orElse(false).get()
 def defaultApiOrigin = environment == 'stable' ? 'http://127.0.0.1:38471' : ''
 def apiOrigin = providers.gradleProperty('jellycastApiOrigin').orElse(defaultApiOrigin).get()
 if (apiOrigin && !(apiOrigin == 'http://127.0.0.1:38471' || apiOrigin ==~ /https:\/\/[A-Za-z0-9.-]+(:[0-9]{1,5})?/)) {
@@ -47,6 +48,9 @@ android {
     defaultConfig {
         applicationId(environment == 'stable' ? 'local.channelcast.tv' : 'local.channelcast.tv.' + environment)
         manifestPlaceholders = [channelcastLabel: environmentLabels[environment]]
+        if (armOnly) {
+            ndk { abiFilters 'armeabi-v7a', 'arm64-v8a' }
+        }
         minSdk 25
         targetSdk 35
         buildConfigField 'int', 'PLEX_WINDOW_MIB', plexWindowMiB.toString()
