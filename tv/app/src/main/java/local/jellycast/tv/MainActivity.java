@@ -2876,17 +2876,23 @@ public final class MainActivity extends Activity {
         control.setForeground(outline);
     }
 
-    private void transportAction(Button action, String label, int icon) {
-        android.graphics.drawable.LayerDrawable glyph = new android.graphics.drawable.LayerDrawable(
-            new android.graphics.drawable.Drawable[]{new PlayerActionIcon(icon, dp(24))});
-        glyph.setLayerSize(0, dp(24), dp(24));
-        glyph.setLayerGravity(0, Gravity.CENTER);
-        action.setBackground(glyph);
-        styleTransportFocus(action);
-        action.setGravity(Gravity.CENTER);
-        action.setPadding(0, 0, 0, 0);
-        action.setContentDescription(label);
-        action.setText("");
+    private View programmeSkipButton(boolean forward) {
+        android.widget.ImageButton button = new android.widget.ImageButton(this);
+        button.setId(View.generateViewId());
+        button.setScaleType(ImageView.ScaleType.CENTER);
+        android.graphics.drawable.LayerDrawable icon = new android.graphics.drawable.LayerDrawable(
+            new android.graphics.drawable.Drawable[]{new PlayerActionIcon(10, dp(24))});
+        icon.setLayerSize(0, dp(24), dp(24));
+        icon.setLayerGravity(0, Gravity.CENTER);
+        button.setImageDrawable(icon);
+        button.setBackgroundTintList(null);
+        button.setBackground(focusBackground(android.graphics.Color.TRANSPARENT));
+        button.setStateListAnimator(null);
+        button.setPadding(0, 0, 0, 0);
+        button.setContentDescription(forward ? "Skip to next programme" : "Skip to previous programme");
+        if (!forward) button.setScaleX(-1f);
+        button.setOnClickListener(control -> adjacentProgramme(forward));
+        return button;
     }
 
     private void createPlayer() {
@@ -2977,8 +2983,6 @@ public final class MainActivity extends Activity {
         Button previousAction = null;
         TextView actionHint = guideLabel("", TvTheme.META, TvTheme.primary());
         actionHint.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
-        Button skip = programmeTile("Skip to next programme", TvTheme.surface(), false, () -> adjacentProgramme(true));
-        skip.setId(View.generateViewId());
         Button[] playerActions = {restart, scale, live, audio, timer, manage};
         int[] icons = {0, 1, 2, 3, 4, 5};
         if (controls instanceof LinearLayout) {
@@ -2987,12 +2991,9 @@ public final class MainActivity extends Activity {
             if (next != null) next.setVisibility(View.GONE);
             View previous = view.findViewById(androidx.media3.ui.R.id.exo_prev);
             if (previous != null) previous.setVisibility(View.GONE);
-            Button prior = programmeTile("Skip to previous programme", TvTheme.surface(), false, () -> adjacentProgramme(false));
-            prior.setId(View.generateViewId());
-            transportAction(prior, "Skip to previous programme", 10);
-            prior.setScaleX(-1f);
+            View prior = programmeSkipButton(false);
+            View skip = programmeSkipButton(true);
             transport.addView(prior, 0, new LinearLayout.LayoutParams(dp(52), dp(48)));
-            transportAction(skip, "Skip to next programme", 10);
             transport.addView(skip, dp(52), dp(48));
             View left = null;
             for (View control : new View[]{prior, rewind, playPause, forward, skip}) {
