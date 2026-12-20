@@ -688,96 +688,380 @@ public final class MainActivity extends Activity {
         dialog.getListView().setSelector(focusBackground(TvTheme.SURFACE));
     }
 
-    private interface SelectedSettingsCategory { void open(int category); }
+    private static final String[] SETTINGS_CATEGORIES = {"Manage Channels", "Channel Builder", "Programme Scheduling",
+        "Guide and Schedule", "Account and Connection", "Media Libraries", "Playback Settings", "Appearance", "About"};
     private int settingsCategory;
 
     private void showTvSettings() {
-        android.app.Dialog dialog = new android.app.Dialog(this);
-        dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
-        LinearLayout columns = new LinearLayout(this);
-        columns.setBackgroundColor(TvTheme.BACKGROUND);
-        columns.setPadding(dp(30), dp(20), dp(30), dp(20));
-        LinearLayout categories = settingsColumn(columns, 1);
-        LinearLayout options = settingsColumn(columns, 2);
-        View divider = new View(this);
-        divider.setBackgroundColor(TvTheme.DIVIDER);
-        columns.addView(divider, 1, new LinearLayout.LayoutParams(dp(1), -1));
-        options.setPadding(dp(28), dp(8), dp(18), dp(16));
-        String[] names = {"Manage Channels", "Build Your Own Channel", "Programme Scheduling", "Guide and Schedule",
-            "Account and Connection", "Media Libraries", "Playback Settings", "Appearance", "About"};
-        String[] descriptions = {"Hide or reorder channels and refresh their schedules.",
-            "Build channels from your saved media libraries.", "Control programme order and scheduling rules.",
-            "Manage guide data and synchronisation.", "Review your active server or switch connections.",
-            "Manage which libraries ChannelCast uses.", "Change how video fits your screen.",
-            "Adjust the display using the available playback settings.", "Check the installed version and look for updates."};
-        String[] actionNames = {"Manage channels", "Open station builder", "Set programme order", "Guide options",
-            "Manage connection", "Select libraries", "Set video scaling", "Set video scaling", "Diagnostics and updates"};
-        Runnable[] actions = {this::channelManagement, this::showStationBuilder, this::schedulingSettings,
-            this::guideSettings, this::accountSettings,
-            () -> managedSetting("Media Libraries"),
-            this::playbackSettings, this::playbackSettings, this::aboutTv};
-        LinearLayout heading = new LinearLayout(this);
-        heading.setGravity(Gravity.CENTER_VERTICAL);
-        ImageView mark = new ImageView(this);
-        mark.setImageResource(R.drawable.startup_mark);
-        heading.addView(mark, dp(30), dp(30));
-        heading.addView(guideLabel("Settings", TvTheme.TITLE, TvTheme.PRIMARY));
-        categories.addView(heading, -1, dp(50));
-        Button[] buttons = new Button[names.length];
-        Button[] primary = new Button[1];
-        SelectedSettingsCategory showCategory = index -> {
-            settingsCategory = index;
-            for (int button = 0; button < buttons.length; button++) {
-                if (buttons[button] != null) buttons[button].setBackground(
-                    focusBackground(button == index ? TvTheme.SELECTED : TvTheme.SURFACE));
+        new SettingsPanels().show();
+    }
+
+    private final class SettingsPanels extends android.app.Dialog {
+        private final LinearLayout columns = new LinearLayout(MainActivity.this);
+        private final LinearLayout categories;
+        private final LinearLayout details;
+        private final Button[] categoryButtons = new Button[SETTINGS_CATEGORIES.length];
+        private final java.util.ArrayList<Button> rows = new java.util.ArrayList<>();
+        private final java.util.ArrayDeque<Page> history = new java.util.ArrayDeque<>();
+        private Page page;
+        private boolean rendering;
+
+        private final class Page {
+            final String title;
+            final Runnable render;
+            int selected;
+
+            Page(String title, Runnable render) {
+                this.title = title;
+                this.render = render;
             }
-            options.removeAllViews();
-            options.addView(guideLabel(names[index], TvTheme.TITLE, TvTheme.PRIMARY), -1, dp(46));
-            TextView detail = guideLabel(descriptions[index], TvTheme.DESCRIPTION, TvTheme.SECONDARY);
-            detail.setSingleLine(false);
-            options.addView(detail, -1, dp(50));
-            primary[0] = programmeTile(actionNames[index], TvTheme.SURFACE, false, () -> {
-                if (index == 5 && direct != null) {
-                    directSetup.editLibraries(direct, dialog);
+        }
+
+        SettingsPanels() {
+            super(MainActivity.this);
+            requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
+            columns.setBackgroundColor(TvTheme.BACKGROUND);
+            columns.setPadding(dp(30), dp(20), dp(30), dp(20));
+            categories = settingsColumn(columns, 1);
+            details = settingsColumn(columns, 2);
+            View divider = new View(MainActivity.this);
+            divider.setBackgroundColor(TvTheme.DIVIDER);
+            columns.addView(divider, 1, new LinearLayout.LayoutParams(dp(1), -1));
+            details.setPadding(dp(28), dp(8), dp(18), dp(16));
+            details.setFocusable(true);
+            details.setDescendantFocusability(ViewGroup.FOCUS_AFTER_DESCENDANTS);
+            LinearLayout heading = new LinearLayout(MainActivity.this);
+            heading.setGravity(Gravity.CENTER_VERTICAL);
+            ImageView mark = new ImageView(MainActivity.this);
+            mark.setImageResource(R.drawable.startup_mark);
+            heading.addView(mark, dp(30), dp(30));
+            heading.addView(guideLabel("Settings", TvTheme.TITLE, TvTheme.PRIMARY));
+            categories.addView(heading, -1, dp(50));
+            for (int i = 0; i < categoryButtons.length; i++) {
+                int category = i;
+                Button tile = programmeTile(SETTINGS_CATEGORIES[i], TvTheme.SURFACE, false, () -> {
+                    if (category == 0) launch(MainActivity.this::channelManagement);
+                    else if (category == 1) launch(MainActivity.this::showStationBuilder);
+                    else {
+                        if (settingsCategory != category || !history.isEmpty()) select(category);
+                        focusRow(0);
+                    }
+                });
+                tile.setId(View.generateViewId());
+                tile.setOnFocusChangeListener((view, focused) -> {
+                    if (focused && !rendering && (page == null || settingsCategory != category || !history.isEmpty()))
+                        select(category);
+                });
+                categoryButtons[i] = tile;
+                addSettingsRow(categories, tile, 40);
+            }
+            setContentView(columns);
+        }
+
+        @Override public void show() {
+            super.show();
+            android.view.Window window = getWindow();
+            if (window != null) {
+                window.setWindowAnimations(0);
+                window.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(TvTheme.BACKGROUND));
+                window.setLayout(-1, -1);
+            }
+            select(settingsCategory);
+            categoryButtons[settingsCategory].requestFocus();
+        }
+
+        @Override public void onBackPressed() {
+            if (!history.isEmpty()) {
+                page = history.pop();
+                redraw(true);
+            } else if (!categoryButtons[settingsCategory].hasFocus()) {
+                categoryButtons[settingsCategory].requestFocus();
+            } else {
+                dismiss();
+                showWhatsOn();
+            }
+        }
+
+        private void select(int category) {
+            settingsCategory = category;
+            history.clear();
+            for (int i = 0; i < categoryButtons.length; i++)
+                categoryButtons[i].setBackground(focusBackground(i == category ? TvTheme.SELECTED : TvTheme.SURFACE));
+            page = new Page(SETTINGS_CATEGORIES[category], () -> renderCategory(category));
+            redraw(false);
+        }
+
+        private void open(String title, Runnable render) {
+            history.push(page);
+            page = new Page(title, render);
+            redraw(true);
+        }
+
+        private void redraw(boolean focus) {
+            rendering = true;
+            try {
+                details.removeAllViews();
+                ((ScrollView)details.getParent()).scrollTo(0, 0);
+                rows.clear();
+                details.addView(guideLabel(page.title, TvTheme.TITLE, TvTheme.PRIMARY), -1, dp(46));
+                page.render.run();
+                if (rows.isEmpty()) {
+                    categoryButtons[settingsCategory].setNextFocusRightId(categoryButtons[settingsCategory].getId());
+                } else {
+                    categoryButtons[settingsCategory].setNextFocusRightId(rows.get(0).getId());
+                }
+                if (focus) focusRow(page.selected);
+            } finally {
+                rendering = false;
+            }
+        }
+
+        private void focusRow(int index) {
+            if (index == 0) {
+                for (int i = 1; i < details.getChildCount(); i++) {
+                    View child = details.getChildAt(i);
+                    if (child.isFocusable() && child.requestFocus()) return;
+                }
+            }
+            if (!rows.isEmpty()) rows.get(Math.min(index, rows.size() - 1)).requestFocus();
+        }
+
+        private void text(String value) {
+            TextView label = new TextView(MainActivity.this);
+            label.setText(value);
+            label.setTextColor(TvTheme.SECONDARY);
+            label.setTextSize(TvTheme.DESCRIPTION);
+            label.setPadding(0, dp(8), 0, dp(12));
+            details.addView(label, -1, -2);
+        }
+
+        private void row(String label, Runnable action) {
+            int index = rows.size();
+            Button tile = programmeTile(label, TvTheme.SURFACE, false, action);
+            tile.setId(View.generateViewId());
+            tile.setNextFocusLeftId(history.isEmpty() ? categoryButtons[settingsCategory].getId() : tile.getId());
+            tile.setOnFocusChangeListener((view, focused) -> { if (focused) page.selected = index; });
+            rows.add(tile);
+            addSettingsRow(details, tile, 40);
+        }
+
+        private void addSettingsRow(LinearLayout column, Button tile, int height) {
+            tile.setFocusableInTouchMode(true);
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, dp(height));
+            params.bottomMargin = dp(4);
+            column.addView(tile, params);
+        }
+
+        private void launch(Runnable action) {
+            dismiss();
+            action.run();
+        }
+
+        private void managed() {
+            text("Your ChannelCast server administrator manages this setting in the web portal.");
+        }
+
+        private void renderCategory(int category) {
+            switch (category) {
+                case 0 -> row("Open Manage Channels", () -> launch(MainActivity.this::channelManagement));
+                case 1 -> row("Open Channel Builder", () -> launch(MainActivity.this::showStationBuilder));
+                case 2 -> {
+                    if (direct == null) managed();
+                    else {
+                        row("Channel programme order", () -> open("Channel programme order", this::channelOrder));
+                        row("Automatic channel rules", () -> open("Automatic channel rules",
+                            () -> directSetup.showRuleFields(direct, details, this::row, this::onBackPressed)));
+                    }
+                }
+                case 3 -> {
+                    row("Jump to now", () -> launch(() -> {
+                        long now = scheduleNow();
+                        focusedProgramme = null;
+                        navigateGuideWindow(now - now % SLOT);
+                    }));
+                    if (direct == null) {
+                        row("Reload server guide", MainActivity.this::refreshVisibleGuide);
+                        row("About shared schedules", () -> open("Shared schedules", this::managed));
+                    } else {
+                        row("Refresh highlighted channel schedule", () -> {
+                            if (highlightedChannel != null) refreshChannelSchedules(highlightedChannel);
+                        });
+                        row("Refresh entire guide", () -> refreshChannelSchedules(null));
+                    }
+                    row("Synchronise media libraries", () -> {
+                        if (direct != null) directSetup.update(direct, true);
+                        else open("Media Libraries", this::managed);
+                    });
+                }
+                case 4 -> account();
+                case 5 -> {
+                    if (direct == null) managed();
+                    else row("Select libraries", this::chooseLibraries);
+                }
+                case 6 -> {
+                    row("Video scaling", () -> open("Video scaling", this::scaling));
+                    row("Playback engine", () -> open("Direct Plex playback engine", this::engine));
+                }
+                case 7 -> scaling();
+                case 8 -> {
+                    text("Version " + BuildConfig.VERSION_NAME + "  ·  Build " + BuildConfig.VERSION_CODE);
+                    row("Diagnostics", this::diagnosticsPage);
+                    if (updater != null) row("Check for updates", updater::check);
+                    if (!BuildConfig.TRENDING_ORIGIN.isEmpty()) row("TMDB credits",
+                        () -> open("The Movie Database", () -> details.addView(tmdbCredits())));
+                }
+            }
+        }
+
+        private void channelOrder() {
+            if (guideChannels == null || guideChannels.length() == 0) {
+                text("No channels available.");
+                return;
+            }
+            DirectGuide connection = direct;
+            for (int i = 0; i < guideChannels.length(); i++) {
+                JSONObject channel = guideChannels.optJSONObject(i);
+                if (channel == null) continue;
+                String name = channel.optString("name");
+                String id = channel.optString("id");
+                row(name, () -> {
+                    String[] modes = {"shuffle", "sequential", "chronological", "random", "source"};
+                    String[] labels = {"Shuffle series and episodes", "Shuffle series, sequential episodes",
+                        "Chronological", "Fully random", "Source order"};
+                    int saved = Math.max(0, java.util.Arrays.asList(modes).indexOf(connection.channelOrder(id)));
+                    int[] selected = {saved};
+                    open(name, () -> {
+                        for (int index = 0; index < labels.length; index++) {
+                            int option = index;
+                            row(choice(labels[index], option == selected[0]), () -> {
+                                selected[0] = option;
+                                redraw(true);
+                            });
+                        }
+                        row("Save future schedule", () -> {
+                            if (direct == connection && selected[0] != saved) refreshChannelSchedules(id, modes[selected[0]]);
+                            onBackPressed();
+                        });
+                    });
+                });
+            }
+        }
+
+        private void account() {
+            DirectGuide connection = direct;
+            String type = connection == null ? "ChannelCast server" : connection.provider.plex() ? "Plex" : "Jellyfin";
+            String name = connection == null ? getPreferences(MODE_PRIVATE).getString("managedViewer:" + base, "") :
+                connection.provider.plex() ? connection.provider.name : connection.provider.name + "  ·  " + connection.provider.user;
+            text(type + (name.isEmpty() ? "" : "  ·  " + name) + "\n" + base);
+            if (connection != null && connection.provider.plex()) {
+                row("Plex connection", () -> open("Plex connection", () -> {
+                    row("Reconnect to Plex", () -> launch(() -> { endPlayback(); directSetup.plex(); }));
+                    row("Connection diagnostics", () -> open("Plex connection diagnostics", () -> {
+                        String report = DirectProvider.plexDiagnostics();
+                        row("Copy report", () -> copyReport("Plex diagnostics", report));
+                        text(report.isEmpty() ? "No connection events in this session." : report);
+                    }));
+                }));
+            }
+            row("Switch connection", () -> launch(MainActivity.this::switchConnection));
+            row("Sign out", () -> open("Sign out", () -> {
+                text("Sign out of ChannelCast?");
+                row("Cancel", this::onBackPressed);
+                row("Sign out", () -> launch(MainActivity.this::signOut));
+            }));
+        }
+
+        private void scaling() {
+            boolean zoom = getPreferences(MODE_PRIVATE).getBoolean("zoomVideo", false);
+            row(choice("Fit", !zoom), () -> setScaling(false));
+            row(choice("Zoom", zoom), () -> setScaling(true));
+        }
+
+        private void setScaling(boolean zoom) {
+            getPreferences(MODE_PRIVATE).edit().putBoolean("zoomVideo", zoom).apply();
+            if (playerView != null) applyVideoScaling();
+            redraw(true);
+        }
+
+        private void engine() {
+            boolean mpv = getPreferences(MODE_PRIVATE).getBoolean("plexMpvPlayback", false);
+            row(choice("Media3", !mpv), () -> setEngine(false));
+            row(choice("mpv (experimental)", mpv), () -> setEngine(true));
+        }
+
+        private void setEngine(boolean mpv) {
+            getPreferences(MODE_PRIVATE).edit().putBoolean("plexMpvPlayback", mpv).apply();
+            redraw(true);
+        }
+
+        private String choice(String label, boolean selected) {
+            return selected ? "✓  " + label : label;
+        }
+
+        private void chooseLibraries() {
+            DirectGuide connection = direct;
+            String[][] names = {null};
+            String[] error = {"Loading accessible libraries…"};
+            boolean[][] checked = {null};
+            TvSelection.Confirm[] save = {null};
+            open("Select libraries", () -> {
+                if (checked[0] == null) {
+                    text(error[0]);
+                    row("Back", this::onBackPressed);
                     return;
                 }
-                dialog.dismiss();
-                actions[index].run();
+                String[] labels = names[0];
+                for (int i = 0; i < labels.length; i++) {
+                    int index = i;
+                    row(choice(labels[i], checked[0][i]), () -> {
+                        checked[0][index] = !checked[0][index];
+                        redraw(true);
+                    });
+                }
+                row("Select all", () -> { java.util.Arrays.fill(checked[0], true); redraw(true); });
+                row("Clear selection", () -> { java.util.Arrays.fill(checked[0], false); redraw(true); });
+                row("Save and synchronise", () -> {
+                    for (boolean selected : checked[0]) if (selected) {
+                        save[0].apply(checked[0].clone());
+                        onBackPressed();
+                        return;
+                    }
+                    android.widget.Toast.makeText(MainActivity.this, "Select at least one library.", android.widget.Toast.LENGTH_SHORT).show();
+                });
             });
-            primary[0].setId(View.generateViewId());
-            primary[0].setNextFocusLeftId(buttons[index].getId());
-            buttons[index].setNextFocusRightId(primary[0].getId());
-            options.addView(primary[0], -1, dp(36));
-            if (index == names.length - 1) options.addView(guideLabel(
-                "Version " + BuildConfig.VERSION_NAME + "  ·  Build " + BuildConfig.VERSION_CODE,
-                TvTheme.META, TvTheme.SECONDARY), -1, dp(40));
-        };
-        for (int index = 0; index < names.length; index++) {
-            int category = index;
-            Button button = programmeTile(names[index], TvTheme.SURFACE, false, () -> {
-                if (settingsCategory != category) showCategory.open(category);
-                primary[0].requestFocus();
+            Page loading = page;
+            directSetup.loadLibraryChoices(connection, (labels, selected, confirm) -> {
+                if (!isShowing() || page != loading) return;
+                names[0] = labels;
+                checked[0] = selected;
+                save[0] = confirm;
+                redraw(true);
+            }, message -> {
+                if (!isShowing() || page != loading) return;
+                error[0] = message;
+                redraw(true);
             });
-            button.setId(View.generateViewId());
-            button.setOnFocusChangeListener((view, focused) -> {
-                if (focused && (settingsCategory != category || primary[0] == null)) showCategory.open(category);
-            });
-            buttons[index] = button;
-            LinearLayout.LayoutParams categoryRow = new LinearLayout.LayoutParams(-1, dp(40));
-            categoryRow.bottomMargin = dp(4);
-            categories.addView(button, categoryRow);
         }
-        dialog.setOnCancelListener(ignored -> showWhatsOn());
-        dialog.setContentView(columns);
-        if (dialog.getWindow() != null) dialog.getWindow().setWindowAnimations(0);
-        dialog.show();
-        android.view.Window window = dialog.getWindow();
-        if (window != null) {
-            window.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(TvTheme.BACKGROUND));
-            window.setLayout(-1, -1);
+
+        private void diagnosticsPage() {
+            String[] report = {"Loading diagnostics…"};
+            open("Diagnostics", () -> {
+                row("Copy report", () -> readDiagnosticReport(diagnosticHeader(),
+                    value -> copyReport("ChannelCast diagnostics", value)));
+                text(report[0]);
+            });
+            Page loading = page;
+            readDiagnosticReport(diagnosticHeader(), value -> {
+                if (!isShowing() || page != loading) return;
+                report[0] = value;
+                redraw(true);
+            });
         }
-        showCategory.open(settingsCategory);
-        buttons[settingsCategory].requestFocus();
+    }
+
+    private void copyReport(String label, String value) {
+        android.content.ClipboardManager clipboard = getSystemService(android.content.ClipboardManager.class);
+        if (clipboard != null) clipboard.setPrimaryClip(android.content.ClipData.newPlainText(label, value));
     }
 
     private LinearLayout settingsColumn(LinearLayout columns, float weight) {
@@ -799,7 +1083,7 @@ public final class MainActivity extends Activity {
         content.setBackgroundColor(TvTheme.BACKGROUND);
         TextView title = guideLabel("ChannelCast", TvTheme.TITLE, TvTheme.PRIMARY);
         content.addView(title, -1, dp(52));
-        String[] labels = {"Return to TV", "Programme Guide", "Build Your Own Channel",
+        String[] labels = {"Return to TV", "Programme Guide", "Channel Builder",
             "Manage Channels", "Settings", "What's On"};
         Runnable[] actions = {() -> {}, this::showChannels, this::showStationBuilder,
             this::channelManagement, this::showTvSettings, this::showWhatsOn};
@@ -887,7 +1171,7 @@ public final class MainActivity extends Activity {
         };
         if (player != null || lastStation != null) actions.put("Continue watching TV", resume);
         actions.put("TV Guide", this::showChannels);
-        actions.put("Build Your Own Channel", this::showStationBuilder);
+        actions.put("Channel Builder", this::showStationBuilder);
         actions.put("Manage Channels", this::channelManagement);
         actions.put("Settings", this::showTvSettings);
         actions.put("Server and Libraries", this::accountSettings);
@@ -1009,74 +1293,9 @@ public final class MainActivity extends Activity {
             .setOnCancelListener(dialog -> { if (previous != null) previous.run(); }).show();
     }
 
-    private void schedulingSettings() {
-        if (direct == null) { managedSetting("Programme Scheduling"); return; }
-        settingsMenu("Programme Scheduling", new String[]{"Channel programme order", "Automatic channel rules"},
-            java.util.Arrays.asList(this::channelScheduling, () -> directSetup.configureRules(direct)), this::showTvSettings);
-    }
-
-    private void channelScheduling() {
-        DirectGuide connection = direct;
-        if (connection == null || guideChannels == null) return;
-        JSONArray channels = guideChannels;
-        String[] names = new String[channels.length()];
-        for (int i = 0; i < names.length; i++) names[i] = channels.optJSONObject(i).optString("name");
-        new android.app.AlertDialog.Builder(this).setTitle("Channel programme order").setItems(names, (dialog, index) -> {
-            String id = channels.optJSONObject(index).optString("id");
-            String[] modes = {"shuffle", "sequential", "chronological", "random", "source"};
-            String[] labels = {"Shuffle series and episodes", "Shuffle series, sequential episodes",
-                "Chronological", "Fully random", "Source order"};
-            int selected = Math.max(0, java.util.Arrays.asList(modes).indexOf(connection.channelOrder(id)));
-            int[] choice = {selected};
-            new android.app.AlertDialog.Builder(this).setTitle(names[index])
-                .setSingleChoiceItems(labels, selected, (rules, order) -> choice[0] = order)
-                .setNegativeButton("Cancel", null).setPositiveButton("Save future schedule", (rules, save) -> {
-                    if (choice[0] != selected) refreshChannelSchedules(id, modes[choice[0]]);
-                }).show();
-        }).setOnCancelListener(dialog -> schedulingSettings()).show();
-    }
-
-    private void managedSetting(String title) {
-        new android.app.AlertDialog.Builder(this).setTitle(title)
-            .setMessage("Your ChannelCast server administrator manages this setting in the web portal.")
-            .setPositiveButton("Back", (dialog, button) -> showTvSettings())
-            .setOnCancelListener(dialog -> showTvSettings()).show();
-    }
-
-    private void guideSettings() {
-        settingsMenu("Guide and Schedule", new String[]{"Jump to now", direct == null ? "Reload server guide" : "Refresh highlighted channel schedule",
-            direct == null ? "About shared schedules" : "Refresh entire guide", "Synchronise media libraries"}, java.util.Arrays.asList(
-                () -> { long now = scheduleNow(); focusedProgramme = null; navigateGuideWindow(now - now % SLOT); },
-                () -> {
-                    if (direct == null) refreshVisibleGuide();
-                    else if (highlightedChannel != null) refreshChannelSchedules(highlightedChannel);
-                },
-                () -> { if (direct != null) refreshChannelSchedules(null); else managedSetting("Shared schedules"); },
-                () -> { if (direct != null) directSetup.update(direct, true); else managedSetting("Media Libraries"); }
-            ), this::showTvSettings);
-    }
-
     private void accountSettings() {
-        String type = direct == null ? "ChannelCast server" : direct.provider.plex() ? "Plex" : "Jellyfin";
-        String name = direct == null ? getPreferences(MODE_PRIVATE).getString("managedViewer:" + base, "") :
-            direct.provider.plex() ? direct.provider.name : direct.provider.name + "  ·  " + direct.provider.user;
-        new android.app.AlertDialog.Builder(this).setTitle("Account and Connection")
-            .setMessage(type + (name.isEmpty() ? "" : "  ·  " + name) + "\n" + base)
-            .setNegativeButton("Back", (dialog, button) -> showTvSettings())
-            .setNeutralButton(direct != null && direct.provider.plex() ? "Plex connection" : "Switch connection", (dialog, button) -> {
-                if (direct == null || !direct.provider.plex()) { connectionSettings(); return; }
-                settingsMenu("Plex connection", new String[]{"Reconnect to Plex", "Connection diagnostics"},
-                    java.util.Arrays.asList(() -> { endPlayback(); directSetup.plex(); }, this::plexConnectionDiagnostics),
-                    this::accountSettings);
-            })
-            .setPositiveButton("Sign out", (dialog, button) -> new android.app.AlertDialog.Builder(this)
-                .setTitle("Sign out of ChannelCast?").setNegativeButton("Cancel", (confirm, no) -> accountSettings())
-                .setPositiveButton("Sign out", (confirm, yes) -> signOut()).show())
-            .setOnCancelListener(dialog -> showTvSettings()).show();
-    }
-
-    private void plexConnectionDiagnostics() {
-        plexConnectionDiagnostics(this::accountSettings);
+        settingsCategory = 4;
+        showTvSettings();
     }
 
     void plexConnectionDiagnostics(Runnable back) {
@@ -1090,28 +1309,6 @@ public final class MainActivity extends Activity {
             }).setPositiveButton("Back", (popup, button) -> { if (back != null) back.run(); });
         if (back != null) dialog.setOnCancelListener(popup -> back.run());
         dialog.show();
-    }
-
-    private void playbackSettings() {
-        new android.app.AlertDialog.Builder(this).setTitle("Video scaling")
-            .setSingleChoiceItems(new String[]{"Fit", "Zoom"},
-                getPreferences(MODE_PRIVATE).getBoolean("zoomVideo", false) ? 1 : 0, (dialog, index) -> {
-                    getPreferences(MODE_PRIVATE).edit().putBoolean("zoomVideo", index == 1).apply();
-                    if (playerView != null) applyVideoScaling();
-                }).setPositiveButton("Back", (dialog, button) -> showTvSettings())
-            .setNeutralButton("Playback engine", (dialog, button) -> choosePlaybackEngine())
-            .setOnCancelListener(dialog -> showTvSettings()).show();
-    }
-
-    private void choosePlaybackEngine() {
-        boolean mpv = getPreferences(MODE_PRIVATE).getBoolean("plexMpvPlayback", false);
-        new android.app.AlertDialog.Builder(this).setTitle("Direct Plex playback engine")
-            .setSingleChoiceItems(new String[]{"Media3", "mpv (experimental)"}, mpv ? 1 : 0, (dialog, index) -> {
-                getPreferences(MODE_PRIVATE).edit().putBoolean("plexMpvPlayback", index == 1).apply();
-                dialog.dismiss();
-                playbackSettings();
-            }).setNegativeButton("Back", (dialog, button) -> playbackSettings())
-            .setOnCancelListener(dialog -> playbackSettings()).show();
     }
 
     private String connectionMessage(Exception error) {
@@ -2367,18 +2564,7 @@ public final class MainActivity extends Activity {
         diagnostics.record(detail);
     }
 
-    private void aboutTv() {
-        Runnable updates = () -> { if (updater != null) updater.check(); };
-        if (BuildConfig.TRENDING_ORIGIN.isEmpty()) {
-            settingsMenu("About ChannelCast TV", new String[]{"Diagnostics", "Check for updates"},
-                java.util.Arrays.asList(this::showTvDiagnostics, updates), this::showTvSettings);
-        } else {
-            settingsMenu("About ChannelCast TV", new String[]{"Diagnostics", "Check for updates", "TMDB credits"},
-                java.util.Arrays.asList(this::showTvDiagnostics, updates, this::showTmdbCredits), this::showTvSettings);
-        }
-    }
-
-    private void showTmdbCredits() {
+    private View tmdbCredits() {
         LinearLayout credits = new LinearLayout(this);
         credits.setOrientation(LinearLayout.VERTICAL);
         credits.setPadding(dp(24), dp(12), dp(24), dp(12));
@@ -2393,11 +2579,11 @@ public final class MainActivity extends Activity {
         notice.setText("This product uses the TMDB API but is not endorsed or certified by TMDB.");
         notice.setPadding(0, dp(12), 0, 0);
         credits.addView(notice);
-        new android.app.AlertDialog.Builder(this).setTitle("The Movie Database").setView(credits)
-            .setPositiveButton("Back", (dialog, button) -> aboutTv()).setOnCancelListener(dialog -> aboutTv()).show();
+        notice.setTextColor(TvTheme.SECONDARY);
+        return credits;
     }
 
-    private void showTvDiagnostics() {
+    private String diagnosticHeader() {
         String mode = direct != null ? direct.provider.kind : "ChannelCast server";
         boolean local = false;
         try {
@@ -2432,15 +2618,7 @@ public final class MainActivity extends Activity {
                 .append(" · ").append(validMime(video.sampleMimeType));
             if (audio != null) report.append("\nAudio: ").append(validMime(audio.sampleMimeType));
         }
-        String header = report.toString();
-        readDiagnosticReport(header, value -> new android.app.AlertDialog.Builder(this).setTitle("Diagnostics").setMessage(value)
-            .setNeutralButton("Copy report", (dialog, button) -> readDiagnosticReport(header, fresh -> {
-                android.content.ClipboardManager clipboard =
-                    (android.content.ClipboardManager)getSystemService(CLIPBOARD_SERVICE);
-                if (clipboard != null) clipboard.setPrimaryClip(android.content.ClipData.newPlainText("ChannelCast diagnostics", fresh));
-                aboutTv();
-            })).setPositiveButton("Done", (dialog, button) -> aboutTv())
-            .setOnCancelListener(dialog -> aboutTv()).show());
+        return report.toString();
     }
 
     private void readDiagnosticReport(String header, DiagnosticStore.Callback<String> callback) {

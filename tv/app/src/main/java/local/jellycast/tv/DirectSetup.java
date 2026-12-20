@@ -777,9 +777,15 @@ final class DirectSetup {
         });
     }
 
-    void editLibraries(DirectGuide guide, android.app.Dialog settings) {
-        if (refreshing) { notify("A library update is already running."); return; }
-        notify("Loading accessible libraries…");
+    interface LibraryChoices {
+        void show(String[] labels, boolean[] selected, TvSelection.Confirm save);
+    }
+
+    void loadLibraryChoices(DirectGuide guide, LibraryChoices callback, java.util.function.Consumer<String> error) {
+        if (refreshing) {
+            error.accept("A library update is already running.");
+            return;
+        }
         sync.execute(() -> {
             try {
                 JSONArray available = guide.provider.libraries();
@@ -794,21 +800,25 @@ final class DirectSetup {
                     selected[i] = selectedIds.contains(row.optString("id"));
                 }
                 activity.runOnUiThread(() -> {
-                    if (!activity.usesDirect(guide) || activity.isFinishing() || !settings.isShowing()) return;
-                    TvSelection.show(activity, "Media Libraries", labels, selected, "Save and synchronise", true, checked -> {
-                            JSONArray next = new JSONArray();
-                            java.util.Set<String> nextIds = new java.util.HashSet<>();
-                            for (int i = 0; i < checked.length; i++) if (checked[i]) {
-                                JSONObject library = available.optJSONObject(i);
-                                next.put(library);
-                                nextIds.add(library.optString("id"));
-                            }
-                            if (next.length() == 0) { notify("Select at least one library."); return; }
-                            if (!nextIds.equals(selectedIds)) syncLibraries(guide, next, true);
-                        }, null);
+                    if (!activity.usesDirect(guide) || activity.isFinishing()) return;
+                    if (labels.length == 0) {
+                        error.accept("No accessible media libraries.");
+                        return;
+                    }
+                    callback.show(labels, selected, checked -> {
+                        JSONArray next = new JSONArray();
+                        java.util.Set<String> nextIds = new java.util.HashSet<>();
+                        for (int i = 0; i < checked.length; i++) if (checked[i]) {
+                            JSONObject library = available.optJSONObject(i);
+                            next.put(library);
+                            nextIds.add(library.optString("id"));
+                        }
+                        if (next.length() == 0) { notify("Select at least one library."); return; }
+                        if (!nextIds.equals(selectedIds)) syncLibraries(guide, next, true);
+                    });
                 });
-            } catch (Exception error) {
-                activity.runOnUiThread(() -> notify("Could not load media libraries."));
+            } catch (Exception unavailable) {
+                activity.runOnUiThread(() -> error.accept("Could not load media libraries."));
             }
         });
     }
@@ -838,32 +848,48 @@ final class DirectSetup {
     }
 
     void configureRules(DirectGuide guide) {
-        DirectSchedule.Settings saved = settings(guide);
         android.widget.LinearLayout fields = new android.widget.LinearLayout(activity);
         fields.setOrientation(android.widget.LinearLayout.VERTICAL);
-        EditText series = number(fields,"Minimum TV series",saved.series);
-        EditText films = number(fields,"Minimum films",saved.films);
-        EditText playlists = number(fields,"Minimum playlist films",saved.playlistFilms);
-        android.widget.CheckBox single = check(fields,"Single-series channels",saved.singleSeries);
-        android.widget.CheckBox includePlaylists = check(fields,"Playlist channels",saved.playlists);
-        android.widget.CheckBox includeCollections = check(fields,"Collection channels",saved.collections);
-        String[] modes = {"shuffle","sequential","chronological","random","source"};
-        android.widget.Spinner order = new android.widget.Spinner(activity);
-        order.setAdapter(new android.widget.ArrayAdapter<>(activity,android.R.layout.simple_spinner_dropdown_item,
-            new String[]{"Shuffle series and episodes","Shuffle series, sequential episodes","Chronological","Fully random","Source order"}));
-        order.setSelection(Math.max(0,java.util.Arrays.asList(modes).indexOf(saved.order)));
-        fields.addView(order);
         android.widget.ScrollView scroll = new android.widget.ScrollView(activity);
         scroll.addView(fields);
-        new AlertDialog.Builder(activity).setTitle("Automatic channel rules").setView(scroll).setNegativeButton("Cancel",null)
-            .setNeutralButton("Restore defaults",(d,b) -> { guide.cache.set("rules","{}"); update(guide,true); })
-            .setPositiveButton("Save and refresh",(d,b) -> {
-                guide.cache.set("rules",DirectProvider.json("series",readNumber(series,saved.series),"films",readNumber(films,saved.films),
-                    "playlistFilms",readNumber(playlists,saved.playlistFilms),"singleSeries",single.isChecked(),
-                    "playlists",includePlaylists.isChecked(),"collections",includeCollections.isChecked(),
-                    "order",modes[order.getSelectedItemPosition()]).toString());
-                update(guide,true);
-            }).show();
+        AlertDialog.Builder dialog = new AlertDialog.Builder(activity).setTitle("Automatic channel rules")
+            .setView(scroll).setNegativeButton("Cancel", null);
+        showRuleFields(guide, fields, (label, action) -> {
+            if ("Restore defaults".equals(label)) dialog.setNeutralButton(label, (popup, button) -> action.run());
+            else dialog.setPositiveButton(label, (popup, button) -> action.run());
+        }, () -> {});
+        dialog.show();
+    }
+
+    void showRuleFields(DirectGuide guide, android.widget.LinearLayout fields,
+                        java.util.function.BiConsumer<String, Runnable> action, Runnable done) {
+        DirectSchedule.Settings saved = settings(guide);
+        EditText series = number(fields, "Minimum TV series", saved.series);
+        EditText films = number(fields, "Minimum films", saved.films);
+        EditText playlists = number(fields, "Minimum playlist films", saved.playlistFilms);
+        android.widget.CheckBox single = check(fields, "Single-series channels", saved.singleSeries);
+        android.widget.CheckBox includePlaylists = check(fields, "Playlist channels", saved.playlists);
+        android.widget.CheckBox includeCollections = check(fields, "Collection channels", saved.collections);
+        String[] modes = {"shuffle","sequential","chronological","random","source"};
+        android.widget.Spinner order = new android.widget.Spinner(activity);
+        order.setContentDescription("Programme order");
+        order.setAdapter(new android.widget.ArrayAdapter<>(activity, android.R.layout.simple_spinner_dropdown_item,
+            new String[]{"Shuffle series and episodes","Shuffle series, sequential episodes","Chronological","Fully random","Source order"}));
+        order.setSelection(Math.max(0, java.util.Arrays.asList(modes).indexOf(saved.order)));
+        fields.addView(order);
+        action.accept("Save and refresh", () -> {
+            guide.cache.set("rules", DirectProvider.json("series", readNumber(series, saved.series),
+                "films", readNumber(films, saved.films), "playlistFilms", readNumber(playlists, saved.playlistFilms),
+                "singleSeries", single.isChecked(), "playlists", includePlaylists.isChecked(),
+                "collections", includeCollections.isChecked(), "order", modes[order.getSelectedItemPosition()]).toString());
+            update(guide, true);
+            done.run();
+        });
+        action.accept("Restore defaults", () -> {
+            guide.cache.set("rules", "{}");
+            update(guide, true);
+            done.run();
+        });
     }
 
     private EditText number(android.widget.LinearLayout fields, String label, int value) {

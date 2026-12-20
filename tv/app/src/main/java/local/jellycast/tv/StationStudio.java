@@ -266,7 +266,7 @@ final class StationStudio extends Dialog {
     }
 
     private void landing() {
-        screen("Channel Builder", "Build Your Own Channel",
+        screen("Channel Builder", "Build a channel",
             "Turn your favourite movies and television shows into personalised channels that are always playing.", this::dismiss);
         if (guide == null) {
             body.addView(text("Stations on this connection are managed in the ChannelCast web portal.", 17, TvTheme.SECONDARY));
@@ -297,7 +297,7 @@ final class StationStudio extends Dialog {
     }
 
     private void unavailable(String name, String explanation) {
-        screen("Station Builder", name, explanation, this::landing);
+        screen("Channel Builder", name, explanation, this::landing);
         button(body, "Back to Channel Builder", false, this::landing).requestFocus();
     }
 
@@ -668,7 +668,7 @@ final class StationStudio extends Dialog {
 
     private void complete(String id, JSONObject definition) {
         String name = definition.optString("name");
-        screen("Station Builder", "Your station is ready", name + " is scheduled and available in the programme guide.", this::landing);
+        screen("Channel Builder", "Your station is ready", name + " is scheduled and available in the programme guide.", this::landing);
         LinearLayout options = row(body);
         button(options, "Watch station now", true, () -> { dismiss(); activity.openStudioStation(id, name, true); }).requestFocus();
         button(options, "View in programme guide", false, () -> { dismiss(); activity.openStudioStation(id, name, false); });
@@ -678,7 +678,7 @@ final class StationStudio extends Dialog {
 
     private void manage() {
         focused = "Manage existing stations";
-        screen("Station Builder", "Manage existing stations", "Custom stations on this connection.", entryPage == 2 ? this::dismiss : this::landing);
+        screen("Channel Builder", "Manage existing stations", "Custom stations on this connection.", entryPage == 2 ? this::dismiss : this::landing);
         load("Loading stations…", guide::customDirectory, entries -> {
             LinearLayout cards = null;
             for (int i = 0; i < entries.length(); i++) {
