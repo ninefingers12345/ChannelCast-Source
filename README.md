@@ -1,8 +1,8 @@
 # ChannelCast
 
-ChannelCast turns Plex and Jellyfin libraries into scheduled TV channels. The project includes an Android TV and Fire TV app, a self-hosted streaming gateway, a browser administration portal, a Windows playback lab and a standalone Android playback diagnostic lab.
+ChannelCast turns Plex and Jellyfin libraries into scheduled TV channels. The project includes an Android TV and Fire TV app, the self-hosted ChannelCast Server App with a browser administration portal, a Windows playback lab and a standalone Android playback diagnostic lab.
 
-Start with the [ChannelCast downloads and project overview](https://github.com/ninefingers12345/ChannelCast) for TV installation, direct and managed modes, and comparisons with QuasiTV, dizqueTV and Tunarr. This repository contains the source and build instructions. The public v1.0 backend download is in preparation.
+Start with the [ChannelCast downloads and project overview](https://github.com/ninefingers12345/ChannelCast) for TV installation, direct and managed modes, and comparisons with QuasiTV, dizqueTV and Tunarr. This repository contains the source and build instructions. The public v1.0 Server App download is in preparation.
 
 ## Install on Fire TV
 
@@ -20,13 +20,15 @@ Install JDK 17 or later, Gradle 8.11.1 and Android SDK Platform 36. Set ANDROID_
 gradle -p tv :app:assembleDebug :plex-baseline:assembleDebug
 ```
 
-Development APKs use a local debug key. Official downloads use the previously established production signing key.
+Development APKs use a local debug key. Stable TV downloads use the production signing key. Beta downloads use the existing beta signing certificate and can be installed alongside stable.
 
-## Run the self-hosted gateway
+<a name="run-the-self-hosted-gateway"></a>
 
-Copy .env.example to .env, set your Plex or Jellyfin server address and place the server token and a separate admin key in the local files named in .env. Choose plex or jellyfin as the provider. Run docker compose up -d --build. The default Compose port is bound to loopback. Open http://127.0.0.1:38471/admin/ on the host. See .env.example for the default port and connection variables.
+## Run the ChannelCast Server App
 
-Run backend tests with node --test tests/*.test.mjs.
+Copy [`.env.example`](.env.example) to `.env`, set your Plex or Jellyfin server address and place the server token and a separate admin key in the local files named in .env. Choose plex or jellyfin as the provider. Run docker compose up -d --build. The default Compose port is bound to loopback. The admin portal is served at http://127.0.0.1:38471/admin/ and requires an authenticated local admin handoff. See .env.example for the default port and connection variables.
+
+Run Server App tests with `node --test tests/*.test.mjs`.
 
 ## License
 
