@@ -721,7 +721,7 @@ public final class MainActivity extends Activity {
     }
 
     private static final String[] SETTINGS_CATEGORIES = {"Manage Channels", "Channel Builder", "Programme Scheduling",
-        "Guide and Schedule", "Account and Connection", "Media Libraries", "Playback Settings", "Appearance", "About"};
+        "Guide and Schedule", "Account and Connection", "Media Libraries", "Playback Settings", "Appearance", "About", "Remote controls"};
     private int settingsCategory;
 
     private void showTvSettings() {
@@ -959,6 +959,7 @@ public final class MainActivity extends Activity {
                     row("Playback engine", () -> open("Direct Plex playback engine", this::engine));
                 }
                 case 7 -> appearance();
+                case 9 -> remoteControls();
                 case 8 -> {
                     text("Version " + BuildConfig.VERSION_NAME + "  ·  Build " + BuildConfig.VERSION_CODE);
                     row("Diagnostics", this::diagnosticsPage);
@@ -1050,6 +1051,31 @@ public final class MainActivity extends Activity {
             }
             if (getWindow() != null)
                 getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(TvTheme.background()));
+        }
+
+        private void remoteControls() {
+            text("Choose a button to change what it does during Media3 playback. Arrow and OK shortcuts apply when the video is full-screen and player controls are hidden.");
+            text("Back, number keys, and menu navigation keep their usual behaviour. Home, volume and power are handled by your TV. The experimental mpv player keeps its own controls.");
+            row("Restore default controls", () -> {
+                RemoteControls.reset(getPreferences(MODE_PRIVATE));
+                redraw(true);
+            });
+            for (RemoteControls.Button button : RemoteControls.BUTTONS) {
+                RemoteControls.Action current = RemoteControls.assigned(getPreferences(MODE_PRIVATE), button);
+                String assignment = current == RemoteControls.Action.DEFAULT ? button.defaultAction().label : current.label;
+                row(button.label() + "  ·  " + assignment, () -> open(button.label(), () -> editRemoteButton(button)));
+            }
+        }
+
+        private void editRemoteButton(RemoteControls.Button button) {
+            RemoteControls.Action selected = RemoteControls.assigned(getPreferences(MODE_PRIVATE), button);
+            for (RemoteControls.Action action : RemoteControls.Action.values()) {
+                String label = action == RemoteControls.Action.DEFAULT ? "Default · " + button.defaultAction().label : action.label;
+                row(choice(label, action == selected), () -> {
+                    RemoteControls.set(getPreferences(MODE_PRIVATE), button, action);
+                    onBackPressed();
+                });
+            }
         }
 
         private void scaling() {
@@ -1252,7 +1278,6 @@ public final class MainActivity extends Activity {
             if (player != null) returnToVideo();
             else if (lastStation != null) openStudioStation(lastStation.optString("id"), lastStation.optString("name"), true);
         };
-        if (player != null || lastStation != null) actions.put("Continue watching TV", resume);
         actions.put("TV Guide", this::showChannels);
         actions.put("Channel Builder", this::showStationBuilder);
         actions.put("Manage Channels", this::channelManagement);
@@ -1260,8 +1285,12 @@ public final class MainActivity extends Activity {
         actions.put("Server and Libraries", this::accountSettings);
         if (hasFavourites) actions.put(allChannels ? "Favourite channels" : "All visible channels",
             () -> openWhatsOn(current, !allChannels));
-        WhatsOnPage page = new WhatsOnPage(this, ordered, scheduleNow(), (channel, programme) ->
-            openStudioStation(channel.optString("id"), channel.optString("name"), true),
+        String tuned = player == null ? null : playerChannel;
+        WhatsOnPage page = new WhatsOnPage(this, ordered, scheduleNow(), tuned, (channel, programme) -> {
+            String id = channel.optString("id");
+            if (player != null && id.equals(playerChannel)) returnToVideo();
+            else openStudioStation(id, channel.optString("name"), true);
+        },
             this::requestDiscoveryArtwork, this::showChannels, actions);
         page.setOnCancelListener(dialog -> { if (lastStation == null && player == null) showChannels(); else resume.run(); });
         page.show();
@@ -4685,7 +4714,58 @@ public final class MainActivity extends Activity {
         tuneChannel(guideChannels.optJSONObject(direction > 0 ? 0 : guideChannels.length() - 1));
     }
 
+    private final android.util.SparseBooleanArray remappedRemoteKeys = new android.util.SparseBooleanArray();
+
+    private boolean handleRemoteOverride(KeyEvent event) {
+        int key = event.getKeyCode();
+        if (event.getAction() == KeyEvent.ACTION_UP) {
+            boolean handled = remappedRemoteKeys.get(key);
+            remappedRemoteKeys.delete(key);
+            return handled;
+        }
+        if (event.getAction() != KeyEvent.ACTION_DOWN) return false;
+        if (event.getRepeatCount() != 0) return remappedRemoteKeys.get(key);
+        remappedRemoteKeys.delete(key);
+        if (player == null || playerView == null || guideVisible) return false;
+        boolean navigation = miniGuide != null || playerView.isControllerFullyVisible() ||
+            channelDigits.length() != 0 || pendingSeek != C.TIME_UNSET;
+        RemoteControls.Action action = RemoteControls.override(getPreferences(MODE_PRIVATE), key, navigation);
+        if (action == RemoteControls.Action.DEFAULT) return false;
+        remappedRemoteKeys.put(key, true);
+        switch (action) {
+            case CONTROLS -> {
+                closeMiniGuide();
+                playerView.showController();
+                View playPause = playerView.findViewById(androidx.media3.ui.R.id.exo_play_pause);
+                if (playPause != null) playPause.requestFocus();
+            }
+            case GUIDE -> { finishSeek(false); showChannels(); }
+            case MINI_GUIDE -> { if (miniGuide == null) openMiniGuide(); else closeMiniGuide(); }
+            case TOGGLE_PLAY -> { if (player.getPlayWhenReady()) player.pause(); else player.play(); }
+            case PLAY -> player.play();
+            case PAUSE -> player.pause();
+            case REWIND -> seekRelative(-30000);
+            case FORWARD -> seekRelative(30000);
+            case PREVIOUS -> adjacentProgramme(false);
+            case NEXT -> adjacentProgramme(true);
+            case CHANNEL_UP -> changeChannel(1);
+            case CHANNEL_DOWN -> changeChannel(-1);
+            case LAST_CHANNEL -> {
+                int previous = indexOfChannel(guideChannels, previousChannel);
+                if (previous >= 0) tuneChannel(guideChannels.optJSONObject(previous));
+            }
+            case LIVE -> { if (returnToLive != null && !switching) returnToLive.run(); }
+            case OPTIONS -> playbackOptions();
+            case AUDIO -> { closeMiniGuide(); playerView.showController(); chooseAudio(playerView); }
+            case CAPTIONS -> { closeMiniGuide(); playerView.showController(); chooseTracks(playerView, C.TRACK_TYPE_TEXT); }
+            case STOP -> { endPlayback(); showChannels(); }
+            case NONE, DEFAULT -> { }
+        }
+        return true;
+    }
+
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
+        if (handleRemoteOverride(event)) return true;
         int key = event.getKeyCode();
         boolean pressed = event.getAction() == KeyEvent.ACTION_DOWN;
         boolean first = pressed && event.getRepeatCount() == 0;

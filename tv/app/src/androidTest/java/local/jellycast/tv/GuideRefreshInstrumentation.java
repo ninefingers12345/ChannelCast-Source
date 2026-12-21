@@ -24,6 +24,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
     @Override public void onStart() {
         Bundle report = new Bundle();
         try {
+            verifyRemoteControls();
             verify("plex");
             verify("jellyfin");
             if (!fixturePort.isEmpty()) {
@@ -38,6 +39,24 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             report.putString("stream", android.util.Log.getStackTraceString(failure));
             finish(Activity.RESULT_CANCELED, report);
         }
+    }
+
+    private void verifyRemoteControls() {
+        android.content.SharedPreferences settings = getTargetContext().getSharedPreferences(
+            "remote-test-" + UUID.randomUUID(), Context.MODE_PRIVATE);
+        try {
+            RemoteControls.Button up = java.util.Arrays.stream(RemoteControls.BUTTONS)
+                .filter(button -> button.code() == android.view.KeyEvent.KEYCODE_DPAD_UP).findFirst().orElseThrow();
+            RemoteControls.set(settings, up, RemoteControls.Action.TOGGLE_PLAY);
+            require(RemoteControls.override(settings, up.code(), false) == RemoteControls.Action.TOGGLE_PLAY,
+                "Custom playback action was not persisted.");
+            require(RemoteControls.override(settings, up.code(), true) == RemoteControls.Action.DEFAULT,
+                "Custom arrow action interfered with navigation.");
+            require(RemoteControls.override(settings, android.view.KeyEvent.KEYCODE_BACK, false) == RemoteControls.Action.DEFAULT,
+                "Back must keep its standard navigation behaviour.");
+            RemoteControls.reset(settings);
+            require(RemoteControls.assigned(settings, up) == RemoteControls.Action.DEFAULT, "Reset did not restore defaults.");
+        } finally { settings.edit().clear().apply(); }
     }
 
     private void verify(String providerKind) throws Exception {

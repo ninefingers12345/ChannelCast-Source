@@ -34,14 +34,17 @@ final class WhatsOnPage extends Dialog {
     private interface ProgrammeAction { void accept(Programme programme); }
 
     private final LinearLayout body;
+    private final String tunedChannel;
     private View first;
     private View featured;
     private ImageView backdrop;
     private TextView status, title, timing, summary;
     private static final int INSET = 36;
 
-    WhatsOnPage(Activity activity, JSONArray guide, long now, Tune tune, Artwork artwork, Runnable openGuide, java.util.Map<String, Runnable> actions) {
+    WhatsOnPage(Activity activity, JSONArray guide, long now, String tunedChannel, Tune tune, Artwork artwork,
+            Runnable openGuide, java.util.Map<String, Runnable> actions) {
         super(activity);
+        this.tunedChannel = tunedChannel;
         requestWindowFeature(Window.FEATURE_NO_TITLE);
         ScrollView scroll = new ScrollView(activity);
         scroll.setFillViewport(true);
@@ -121,6 +124,7 @@ final class WhatsOnPage extends Dialog {
             Button tile = new Button(getContext());
             tile.setAllCaps(false);
             tile.setText(entry.getKey());
+            tile.setTextSize(20);
             tile.setTextColor(TvTheme.primary());
             StateListDrawable focus = new StateListDrawable();
             focus.addState(new int[]{android.R.attr.state_focused}, panel(TvTheme.surface(), TvTheme.focus()));
@@ -242,12 +246,13 @@ final class WhatsOnPage extends Dialog {
             this.live = live;
             String name = item.entry.optString("title", "Programme");
             String channel = item.channel.optString("name");
+            boolean playing = live && item.channel.optString("id").equals(tunedChannel);
             long starts = item.entry.optLong("startsAt");
             long ends = item.entry.optLong("endsAt");
             setFocusable(true);
             setClickable(true);
             setContentDescription(name + ", " + channel + ", " + (live ? "on now" : time(starts)) +
-                (item.channel.optBoolean("favourite") ? ", favourite" : ""));
+                (item.channel.optBoolean("favourite") ? ", favourite" : "") + (playing ? ", currently playing channel" : ""));
             setBackground(panel(TvTheme.surface(), TvTheme.surface()));
             setClipToOutline(true);
 
@@ -282,8 +287,10 @@ final class WhatsOnPage extends Dialog {
             addView(captions, captionBounds);
 
             StateListDrawable focus = new StateListDrawable();
-            focus.addState(new int[]{android.R.attr.state_focused}, panel(0, TvTheme.focus()));
-            focus.addState(new int[0], panel(0, 0));
+            int gold = TvTheme.Preset.ORIGINAL.focus;
+            int focusColour = tunedChannel == null ? TvTheme.focus() : TvTheme.primary();
+            focus.addState(new int[]{android.R.attr.state_focused}, panel(0, playing ? gold : focusColour));
+            focus.addState(new int[0], panel(0, playing ? gold : 0));
             setForeground(focus);
             setOnClickListener(view -> action.accept(item));
             setOnFocusChangeListener((view, focused) -> {
