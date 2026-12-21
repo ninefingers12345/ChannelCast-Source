@@ -17,7 +17,7 @@ final class TvSelection {
         Dialog dialog = new Dialog(context);
         dialog.setTitle(title);
         LinearLayout content = new LinearLayout(context);
-        content.setBackgroundColor(TvTheme.background());
+        content.setBackground(TvTheme.canvas());
         int padding = Math.round(20 * context.getResources().getDisplayMetrics().density);
         content.setPadding(padding, padding, padding, padding);
         ListView list = new ListView(context);

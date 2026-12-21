@@ -705,7 +705,7 @@ public final class MainActivity extends Activity {
     }
 
     private void settingsMenu(String title, String[] labels, java.util.List<Runnable> actions, Runnable previous) {
-        android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(this).setTitle(title)
+        android.app.AlertDialog dialog = TvTheme.dialog(this).setTitle(title)
             .setItems(labels, (popup, index) -> actions.get(index).run()).create();
         if (previous != null) dialog.setOnCancelListener(ignored -> previous.run());
         dialog.show();
@@ -763,12 +763,12 @@ public final class MainActivity extends Activity {
             names = generated == null ? SETTINGS_CATEGORIES : DirectSetup.GENERATED_SETTINGS;
             categoryButtons = new Button[names.length];
             requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
-            columns.setBackgroundColor(TvTheme.background());
+            columns.setBackground(TvTheme.canvas());
             columns.setPadding(dp(30), dp(20), dp(30), dp(20));
             categories = settingsColumn(columns, 1);
             details = settingsColumn(columns, 2);
             divider = new View(MainActivity.this);
-            divider.setBackgroundColor(TvTheme.selection());
+            divider.setBackgroundColor(TvTheme.tint(TvTheme.primary(), 0x27));
             columns.addView(divider, 1, new LinearLayout.LayoutParams(dp(1), -1));
             details.setPadding(dp(28), dp(8), dp(18), dp(16));
             details.setFocusable(true);
@@ -1042,8 +1042,8 @@ public final class MainActivity extends Activity {
         }
 
         private void updatePalette() {
-            columns.setBackgroundColor(TvTheme.background());
-            divider.setBackgroundColor(TvTheme.selection());
+            columns.setBackground(TvTheme.canvas());
+            divider.setBackgroundColor(TvTheme.tint(TvTheme.primary(), 0x27));
             settingsTitle.setTextColor(TvTheme.primary());
             for (int i = 0; i < categoryButtons.length; i++) {
                 categoryButtons[i].setTextColor(TvTheme.primary());
@@ -1187,7 +1187,7 @@ public final class MainActivity extends Activity {
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
         content.setPadding(dp(45), dp(30), dp(45), dp(24));
-        content.setBackgroundColor(TvTheme.background());
+        content.setBackground(TvTheme.canvas());
         TextView title = guideLabel("", TvTheme.TITLE, TvTheme.primary());
         title.setTypeface(TvTheme.MEDIUM);
         TvTheme.setWordmark(title, "");
@@ -1359,7 +1359,7 @@ public final class MainActivity extends Activity {
         String[] labels = {"Off", "15 minutes", "30 minutes", "45 minutes", "60 minutes", "90 minutes", "120 minutes"};
         int[] minutes = {0, 15, 30, 45, 60, 90, 120};
         long remaining = Math.max(0, sleepDeadline - android.os.SystemClock.elapsedRealtime());
-        new android.app.AlertDialog.Builder(this).setTitle(remaining == 0 ? "Sleep timer" :
+        TvTheme.dialog(this).setTitle(remaining == 0 ? "Sleep timer" :
             "Sleep timer  ·  " + ((remaining + 59999) / 60000) + " min remaining")
             .setItems(labels, (dialog, choice) -> {
                 progress.removeCallbacks(expireSleepTimer);
@@ -1393,7 +1393,7 @@ public final class MainActivity extends Activity {
             new String[]{"Original", "720p compatible", "1080p standard", "1080p high quality"} :
             new String[]{"Original", "720p compatible"};
         int selected = playingConverted ? Math.min(labels.length - 1, Math.max(0, compatibilityProfile) + 1) : 0;
-        new android.app.AlertDialog.Builder(this).setTitle("Playback quality")
+        TvTheme.dialog(this).setTitle("Playback quality")
             .setSingleChoiceItems(labels, selected, (quality, index) -> {
                 quality.dismiss();
                 if (player == null || playingProgramme == null || switching || revision != tuneRevision) return;
@@ -1412,7 +1412,7 @@ public final class MainActivity extends Activity {
 
     void plexConnectionDiagnostics(Runnable back) {
         String events = DirectProvider.plexDiagnostics();
-        android.app.AlertDialog.Builder dialog = new android.app.AlertDialog.Builder(this).setTitle("Plex connection diagnostics")
+        android.app.AlertDialog.Builder dialog = TvTheme.dialog(this).setTitle("Plex connection diagnostics")
             .setMessage(events.isEmpty() ? "No connection events in this session." : events)
             .setNeutralButton("Copy report", (popup, button) -> {
                 android.content.ClipboardManager clipboard = getSystemService(android.content.ClipboardManager.class);
@@ -1512,11 +1512,7 @@ public final class MainActivity extends Activity {
     }
 
     private GradientDrawable rounded(int color, int border) {
-        GradientDrawable shape = new GradientDrawable();
-        shape.setColor(color);
-        shape.setCornerRadius(dp(TvTheme.TILE_RADIUS));
-        if (border != 0) shape.setStroke(dp(2), border);
-        return shape;
+        return TvTheme.panel(this, color, border, TvTheme.TILE_RADIUS);
     }
 
     private StateListDrawable focusBackground(int normal) {
@@ -1980,9 +1976,8 @@ public final class MainActivity extends Activity {
         summaryPanel.addView(backdrop, new FrameLayout.LayoutParams(-1, -1));
         View textShade = new View(this);
         textShade.setBackground(new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
-            TvTheme.current() == TvTheme.Preset.ORIGINAL
-                ? new int[]{TvTheme.background(), 0xbc0b111c, 0x620b111c}
-                : new int[]{TvTheme.background(), TvTheme.tint(TvTheme.background(), 0xbc), TvTheme.tint(TvTheme.background(), 0x62)}));
+            new int[]{TvTheme.tint(TvTheme.background(), 0xfa), TvTheme.tint(TvTheme.background(), 0xbf),
+                TvTheme.tint(TvTheme.background(), 0x28)}));
         summaryPanel.addView(textShade, new FrameLayout.LayoutParams(-1, -1));
         View edgeShade = new View(this);
         edgeShade.setBackground(new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
@@ -2092,7 +2087,7 @@ public final class MainActivity extends Activity {
                     LinearLayout station = new LinearLayout(this);
                     station.setGravity(Gravity.CENTER_VERTICAL);
                     boolean playingChannel = player != null && channel.optString("id").equals(lastPlayingChannel);
-                    station.setBackground(rounded(TvTheme.surface(), playingChannel ? TvTheme.focus() : channel.optBoolean("seasonal") ? TvTheme.accent() : TvTheme.selection()));
+                    station.setBackground(rounded(TvTheme.surface(), playingChannel ? TvTheme.focus() : channel.optBoolean("seasonal") ? TvTheme.accent() : 0));
                     TextView numberLabel = guideLabel(String.format(java.util.Locale.ROOT, playingChannel ? "▶ %02d" : "%02d",
                         numbers == null ? 0 : numbers.optInt(channel.optString("id"))),
                         TvTheme.META, playingChannel ? TvTheme.focus() : TvTheme.secondary());
@@ -2980,7 +2975,7 @@ public final class MainActivity extends Activity {
 
     private void styleTransportFocus(View control) {
         StateListDrawable outline = new StateListDrawable();
-        outline.addState(new int[]{android.R.attr.state_focused}, rounded(0x335CB5FF, TvTheme.accent()));
+        outline.addState(new int[]{android.R.attr.state_focused}, TvTheme.panel(this, 0x30ffffff, 0xfff4f6f9, 16));
         outline.addState(new int[0], rounded(android.graphics.Color.TRANSPARENT, 0));
         control.setForeground(outline);
     }
@@ -2995,7 +2990,8 @@ public final class MainActivity extends Activity {
         icon.setLayerGravity(0, Gravity.CENTER);
         button.setImageDrawable(icon);
         button.setBackgroundTintList(null);
-        button.setBackground(focusBackground(android.graphics.Color.TRANSPARENT));
+        button.setBackground(rounded(android.graphics.Color.TRANSPARENT, 0));
+        styleTransportFocus(button);
         button.setStateListAnimator(null);
         button.setPadding(0, 0, 0, 0);
         button.setContentDescription(forward ? "Skip to next programme" : "Skip to previous programme");
@@ -3183,11 +3179,9 @@ public final class MainActivity extends Activity {
         playbackNotice.setVisibility(View.GONE);
         refreshPlayerPalette = () -> {
             int shadow = TvTheme.current().light() ? android.graphics.Color.WHITE : android.graphics.Color.BLACK;
-            overlay.setBackground(new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
-                TvTheme.current() == TvTheme.Preset.ORIGINAL
-                    ? new int[]{0xc0000000, 0x70000000, 0x00000000}
-                    : new int[]{TvTheme.tint(TvTheme.background(), 0xe0),
-                        TvTheme.tint(TvTheme.background(), 0x9c), TvTheme.transparent()}));
+            overlay.setBackground(new GradientDrawable(GradientDrawable.Orientation.BOTTOM_TOP,
+                new int[]{TvTheme.tint(TvTheme.background(), 0xf5), TvTheme.tint(TvTheme.background(), 0xac),
+                    TvTheme.tint(TvTheme.background(), 0x56), TvTheme.transparent()}));
             playerMode.setTextColor(TvTheme.accent());
             playerTitle.setTextColor(TvTheme.primary());
             playerTime.setTextColor(TvTheme.secondary());
@@ -3319,7 +3313,7 @@ public final class MainActivity extends Activity {
                 choices.add(supported ? new androidx.media3.common.TrackSelectionOverride(group.getMediaTrackGroup(), index) : null);
             }
         }
-        android.app.AlertDialog.Builder builder = new android.app.AlertDialog.Builder(this)
+        android.app.AlertDialog.Builder builder = TvTheme.dialog(this)
             .setTitle(captions ? "Subtitles" : "Audio tracks");
         if (labels.size() == (captions ? 1 : 0))
             builder.setMessage(captions ? "This stream has no available subtitles." : "This stream has no available audio tracks.");
@@ -3581,7 +3575,7 @@ public final class MainActivity extends Activity {
             if (mpvDialog != dialog || isFinishing() || isDestroyed()) return;
             diagnosticEvent(report);
             dialog.dismiss();
-            new android.app.AlertDialog.Builder(this).setTitle(programme.optString("title", "Playback stopped"))
+            TvTheme.dialog(this).setTitle(programme.optString("title", "Playback stopped"))
                 .setMessage(report).setPositiveButton("Back to guide", null).show();
         }, dialog::dismiss);
         mpvDialog = dialog;
@@ -4130,7 +4124,7 @@ public final class MainActivity extends Activity {
             channelManagementMessage("Channels are already sorted A–Z.");
             return;
         }
-        new android.app.AlertDialog.Builder(this).setTitle("Sort channels alphabetically?")
+        TvTheme.dialog(this).setTitle("Sort channels alphabetically?")
             .setMessage("This replaces your personalised channel order with the default A–Z order.")
             .setNegativeButton("Cancel", null).setPositiveButton("Sort A–Z", (dialog, which) -> {
                 prefs.remove("order");
@@ -4281,7 +4275,7 @@ public final class MainActivity extends Activity {
     }
 
     void showGuideRefreshFailure(Exception error, String kind, Runnable retry) {
-        new android.app.AlertDialog.Builder(this).setTitle("Guide refresh failed")
+        TvTheme.dialog(this).setTitle("Guide refresh failed")
             .setMessage(guideFailureMessage(error, kind) + "\n\nYou can keep using the last available guide.")
             .setNegativeButton("Continue", null).setPositiveButton("Retry", (popup, which) -> retry.run()).show();
     }
@@ -4422,11 +4416,11 @@ public final class MainActivity extends Activity {
         playerView.hideController();
         miniGuide = new LinearLayout(this);
         miniGuide.setOrientation(LinearLayout.HORIZONTAL);
-        miniGuide.setPadding(dp(26), dp(8), dp(26), dp(10));
-        miniGuide.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
-            TvTheme.current() == TvTheme.Preset.ORIGINAL
-                ? new int[]{0xD9111722, 0xF0090C12}
-                : new int[]{TvTheme.tint(TvTheme.surface(), 0xd9), TvTheme.tint(TvTheme.background(), 0xf0)}));
+        miniGuide.setPadding(dp(18), dp(12), dp(18), dp(12));
+        GradientDrawable panel = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+            new int[]{TvTheme.tint(TvTheme.surface(), 0xe9), TvTheme.tint(TvTheme.background(), 0xf8)});
+        panel.setCornerRadius(dp(TvTheme.ART_RADIUS));
+        miniGuide.setBackground(panel);
         LinearLayout header = new LinearLayout(this);
         miniLogo = new ImageView(this);
         miniLogo.setScaleType(ImageView.ScaleType.FIT_CENTER);
@@ -4455,7 +4449,9 @@ public final class MainActivity extends Activity {
         miniProgress.setProgressTintList(android.content.res.ColorStateList.valueOf(TvTheme.accent()));
         information.addView(miniProgress, -1, dp(5));
         information.addView(miniNext, -1, dp(22));
-        playbackRoot.addView(miniGuide, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
+        FrameLayout.LayoutParams bounds = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
+        bounds.setMargins(dp(TvTheme.SAFE_HORIZONTAL), 0, dp(TvTheme.SAFE_HORIZONTAL), dp(TvTheme.SAFE_VERTICAL));
+        playbackRoot.addView(miniGuide, bounds);
         long now = scheduleNow(), from = now - now % SLOT;
         JSONArray cached = guideWindows.get(from);
         miniRows = cached == null ? guideChannels : visibleChannels(cached);
@@ -5110,7 +5106,7 @@ public final class MainActivity extends Activity {
         for (int i = 0; i < labels.length; i++) {
             JSONObject entry = episodes.get(i);
             labels[i] = entry.optInt("episode") + "  ·  " + entry.optString("title");
-            actions.add(() -> new android.app.AlertDialog.Builder(this).setTitle(entry.optString("title"))
+            actions.add(() -> TvTheme.dialog(this).setTitle(entry.optString("title"))
                 .setMessage((entry.optLong("durationMs") / 60000) + " min\n" + entry.optString("summary"))
                 .setNegativeButton("Back", (dialog, back) -> browseSeason(show, season, episodes, station, previous))
                 .setPositiveButton("Play from start", (dialog, play) -> playLocalEpisode(entry, station)).show());
@@ -5155,7 +5151,7 @@ public final class MainActivity extends Activity {
     }
 
     private void showProgrammeInformation(String title, JSONObject entry, String summary) {
-        new android.app.AlertDialog.Builder(this).setTitle(title)
+        TvTheme.dialog(this).setTitle(title)
             .setMessage(timeRange(entry) + (summary.isEmpty() ? "" : "\n\n" + summary))
             .setPositiveButton("Close", null).show();
     }
@@ -5164,14 +5160,14 @@ public final class MainActivity extends Activity {
         closeMiniGuide();
         String[] choices = {"Programme information", "Audio tracks", "Subtitles", "Video scaling",
             "Channel management", "Go live", "Playback quality"};
-        new android.app.AlertDialog.Builder(this).setTitle("Playback options").setItems(choices, (dialog, choice) -> {
+        TvTheme.dialog(this).setTitle("Playback options").setItems(choices, (dialog, choice) -> {
             if (player == null) return;
             switch (choice) {
                 case 0: showProgrammeInformation(playingProgramme); break;
                 case 1: chooseAudio(playerView); break;
                 case 2: chooseTracks(playerView, C.TRACK_TYPE_TEXT); break;
                 case 3:
-                    new android.app.AlertDialog.Builder(this).setTitle("Video scaling")
+                    TvTheme.dialog(this).setTitle("Video scaling")
                         .setItems(new String[]{"Fit", "Zoom"}, (scaling, index) -> {
                             getPreferences(MODE_PRIVATE).edit().putBoolean("zoomVideo", index == 1).apply();
                             if (playerView != null) applyVideoScaling();

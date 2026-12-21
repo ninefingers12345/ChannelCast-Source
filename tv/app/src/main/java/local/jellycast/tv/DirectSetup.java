@@ -1,6 +1,5 @@
 package local.jellycast.tv;
 
-import android.app.AlertDialog;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.text.InputType;
@@ -60,7 +59,7 @@ final class DirectSetup {
                 String name = connection.optString("name", "Media server");
                 String provider = connection.optString("kind").equals("plex") ? "Plex" : "Jellyfin";
                 activity.button(name + "  ·  " + provider, () -> open(id));
-                activity.button("Remove " + name, () -> new AlertDialog.Builder(activity).setTitle("Remove " + name + "?")
+                activity.button("Remove " + name, () -> TvTheme.dialog(activity).setTitle("Remove " + name + "?")
                     .setMessage("Remove the saved sign-in and local channel guide for this connection.")
                     .setNegativeButton("Cancel", null).setPositiveButton("Remove", (dialog, chosen) -> {
                         remove(id);
@@ -219,7 +218,7 @@ final class DirectSetup {
         };
         activity.button("Retry automatic connection", automatic);
         if (!server.optBoolean("httpsRequired") && !preferences.getBoolean(lanKey, false)) {
-            activity.button("Allow HTTP on my local network", () -> new android.app.AlertDialog.Builder(activity)
+            activity.button("Allow HTTP on my local network", () -> TvTheme.dialog(activity)
                 .setTitle("Allow local HTTP for this Plex server?")
                 .setMessage("Use this on a trusted home network. Local HTTP is unencrypted. Remote connections still require HTTPS.")
                 .setNegativeButton("Cancel", null)

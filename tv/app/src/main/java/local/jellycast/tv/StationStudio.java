@@ -120,7 +120,7 @@ final class StationStudio extends Dialog {
     private GradientDrawable surface(int color, boolean focus) {
         GradientDrawable shape = new GradientDrawable();
         shape.setColor(color);
-        shape.setCornerRadius(dp(10));
+        shape.setCornerRadius(dp(TvTheme.TILE_RADIUS));
         shape.setStroke(dp(focus ? 3 : 1), focus ? TvTheme.accent() : TvTheme.selection());
         return shape;
     }
@@ -142,7 +142,7 @@ final class StationStudio extends Dialog {
         generation++;
         back = previous;
         LinearLayout root = column();
-        root.setBackgroundColor(TvTheme.background());
+        root.setBackground(TvTheme.canvas());
         root.setPadding(dp(34), dp(20), dp(34), dp(15));
         TextView brand = text("", 14, TvTheme.secondary());
         TvTheme.setWordmark(brand, "  /  " + section);
@@ -204,7 +204,7 @@ final class StationStudio extends Dialog {
         button.setText(name);
         button.setTextSize(14);
         button.setTextColor(TvTheme.primary());
-        button.setBackground(states(primary ? (TvTheme.current() == TvTheme.Preset.ORIGINAL ? 0xff164b80 : TvTheme.selection()) : TvTheme.tile()));
+        button.setBackground(states(primary ? TvTheme.selection() : TvTheme.tile()));
         button.setPadding(dp(12), 0, dp(12), 0);
         button.setOnClickListener(view -> { if (!saving) run.run(); });
         LinearLayout.LayoutParams size = new LinearLayout.LayoutParams(parent.getOrientation() == LinearLayout.HORIZONTAL ? -2 : -1, dp(38));
@@ -338,7 +338,7 @@ final class StationStudio extends Dialog {
                 java.util.List<String> genres = new java.util.ArrayList<>();
                 genres.add("All genres");
                 genres.addAll(entries.keySet());
-                new android.app.AlertDialog.Builder(getContext()).setTitle("Filter by genre")
+                TvTheme.dialog(getContext()).setTitle("Filter by genre")
                     .setItems(genres.toArray(new String[0]), (popup, position) -> {
                         genre = position == 0 ? "" : genres.get(position).toLowerCase(java.util.Locale.ROOT);
                         offset = 0;
@@ -372,7 +372,7 @@ final class StationStudio extends Dialog {
         button(filters, "Jump to letter", false, () -> {
             EditText letter = new EditText(getContext());
             letter.setSingleLine(true);
-            new android.app.AlertDialog.Builder(getContext()).setTitle("Jump to letter").setView(letter)
+            TvTheme.dialog(getContext()).setTitle("Jump to letter").setView(letter)
                 .setNegativeButton("Cancel", null).setPositiveButton("Go", (popup, choice) -> {
             String value = letter.getText().toString().trim();
             android.widget.ListAdapter adapter = grid.getAdapter();

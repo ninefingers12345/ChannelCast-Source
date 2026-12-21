@@ -20,7 +20,7 @@ final class ChannelOrderDialog {
         dialog.setTitle("Reorder channels");
         LinearLayout root = new LinearLayout(context);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(TvTheme.background());
+        root.setBackground(TvTheme.canvas());
         int padding = Math.round(16 * context.getResources().getDisplayMetrics().density);
         root.setPadding(padding, padding, padding, padding);
         TextView instructions = new TextView(context);
@@ -88,7 +88,7 @@ final class ChannelOrderDialog {
             EditText input = new EditText(context);
             input.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
             input.setHint("Position from 1 to " + rows.size());
-            new android.app.AlertDialog.Builder(context).setTitle("Move to position").setView(input)
+            TvTheme.dialog(context).setTitle("Move to position").setView(input)
                 .setNegativeButton("Cancel", null).setPositiveButton("Move", (popup, button) -> {
                     try { move.to(Integer.parseInt(input.getText().toString()) - 1); }
                     catch (NumberFormatException ignored) { }

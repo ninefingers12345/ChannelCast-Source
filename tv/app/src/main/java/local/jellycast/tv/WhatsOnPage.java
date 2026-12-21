@@ -153,10 +153,10 @@ final class WhatsOnPage extends Dialog {
 
     private void addFeature(LinearLayout page) {
         FrameLayout feature = new FrameLayout(getContext());
-        page.addView(feature, -1, dp(182));
+        page.addView(feature, -1, dp(210));
         backdrop = image();
         feature.addView(backdrop, new FrameLayout.LayoutParams(-1, -1));
-        shade(feature, GradientDrawable.Orientation.LEFT_RIGHT, TvTheme.background(), TvTheme.tint(TvTheme.background(), 0xc9), TvTheme.tint(TvTheme.background(), 0x31));
+        shade(feature, GradientDrawable.Orientation.LEFT_RIGHT, TvTheme.tint(TvTheme.background(), 0xfa), TvTheme.tint(TvTheme.background(), 0x9c), TvTheme.transparent());
         shade(feature, GradientDrawable.Orientation.TOP_BOTTOM, TvTheme.tint(TvTheme.background(), 0x10), TvTheme.tint(TvTheme.background(), 0x16), TvTheme.background());
 
         TextView brand = new TextView(getContext());
@@ -346,11 +346,7 @@ final class WhatsOnPage extends Dialog {
     }
 
     private GradientDrawable panel(int fill, int border) {
-        GradientDrawable background = new GradientDrawable();
-        background.setColor(fill);
-        background.setCornerRadius(dp(TvTheme.ART_RADIUS));
-        background.setStroke(dp(2), border);
-        return background;
+        return TvTheme.panel(getContext(), fill, fill == border ? 0 : border, TvTheme.ART_RADIUS);
     }
 
     private TextView text(String value, int size, int colour) {

@@ -25,7 +25,7 @@ final class ChannelManagementPage extends Dialog {
         requestWindowFeature(Window.FEATURE_NO_TITLE);
         LinearLayout root = column();
         root.setPadding(dp(32), dp(16), dp(32), dp(16));
-        root.setBackgroundColor(TvTheme.background());
+        root.setBackground(TvTheme.canvas());
         LinearLayout brand = new LinearLayout(owner);
         brand.setGravity(Gravity.CENTER_VERTICAL);
         ImageView mark = new ImageView(owner);
@@ -50,7 +50,7 @@ final class ChannelManagementPage extends Dialog {
         scroller.addView(menu);
         LinearLayout info = column();
         info.setPadding(dp(20), dp(18), dp(20), dp(18));
-        info.setBackground(panel(TvTheme.surface(), TvTheme.selection()));
+        info.setBackground(panel(TvTheme.surface(), 0));
         columns.addView(info, new LinearLayout.LayoutParams(0, -1, 5));
         title = text("", 23, TvTheme.primary());
         description = text("", 16, TvTheme.primary());
@@ -156,7 +156,7 @@ final class ChannelManagementPage extends Dialog {
     private GradientDrawable panel(int colour, int border) {
         GradientDrawable draw = new GradientDrawable();
         draw.setColor(colour);
-        draw.setCornerRadius(dp(8));
+        draw.setCornerRadius(dp(TvTheme.TILE_RADIUS));
         draw.setStroke(dp(border == TvTheme.focus() ? 2 : 1), border);
         return draw;
     }

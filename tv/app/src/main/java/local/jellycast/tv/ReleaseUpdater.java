@@ -1,7 +1,6 @@
 package local.jellycast.tv;
 
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
@@ -58,7 +57,7 @@ final class ReleaseUpdater {
                     if (manual) onScreen(() -> notifyUser("ChannelCast is up to date."));
                     return;
                 }
-                onScreen(() -> new AlertDialog.Builder(activity)
+                onScreen(() -> TvTheme.dialog(activity)
                     .setTitle("ChannelCast " + version + " is available")
                     .setMessage("Download the update and open the TV’s package installer?")
                     .setNegativeButton("Later", null)

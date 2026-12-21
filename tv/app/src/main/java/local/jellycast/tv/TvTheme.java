@@ -1,6 +1,9 @@
 package local.jellycast.tv;
 
+import android.app.AlertDialog;
+import android.content.Context;
 import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.text.Spannable;
 import android.text.SpannableString;
 import android.text.style.ForegroundColorSpan;
@@ -75,8 +78,8 @@ final class TvTheme {
     static final int SAFE_HORIZONTAL = 26;
     static final int SAFE_VERTICAL = 16;
     static final int GAP = 8;
-    static final int TILE_RADIUS = 5;
-    static final int ART_RADIUS = 8;
+    static final int TILE_RADIUS = 9;
+    static final int ART_RADIUS = 14;
     static final int FOCUS_MS = 150;
     static final int ROW_HEIGHT = 45;
     static final int TIMELINE_HEIGHT = 44;
@@ -103,6 +106,25 @@ final class TvTheme {
 
     static final Typeface REGULAR = Typeface.create("sans-serif", Typeface.NORMAL);
     static final Typeface MEDIUM = Typeface.create("sans-serif-medium", Typeface.NORMAL);
+
+    static GradientDrawable panel(Context context, int fill, int outline, int radius) {
+        float density = context.getResources().getDisplayMetrics().density;
+        GradientDrawable shape = new GradientDrawable();
+        shape.setColor(fill);
+        shape.setCornerRadius(radius * density);
+        if (outline != 0) shape.setStroke(Math.max(1, Math.round(2 * density)), outline);
+        return shape;
+    }
+
+    static GradientDrawable canvas() {
+        return new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+            new int[]{surface(), background(), background()});
+    }
+
+    static AlertDialog.Builder dialog(Context context) {
+        return new AlertDialog.Builder(context, selected.light() ? R.style.ChannelCastDialogLight
+            : R.style.ChannelCastDialogDark);
+    }
 
     private TvTheme() {}
 }

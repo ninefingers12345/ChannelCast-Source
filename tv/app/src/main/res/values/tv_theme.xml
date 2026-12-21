@@ -8,4 +8,14 @@
         <item name="android:statusBarColor">#080F1C</item>
         <item name="android:navigationBarColor">#080F1C</item>
     </style>
+    <style name="ChannelCastDialogDark" parent="@android:style/Theme.Material.Dialog.Alert">
+        <item name="android:colorBackground">#182336</item>
+        <item name="android:colorAccent">#E0C99E</item>
+        <item name="android:colorControlHighlight">#66E0C99E</item>
+    </style>
+    <style name="ChannelCastDialogLight" parent="@android:style/Theme.Material.Light.Dialog.Alert">
+        <item name="android:colorBackground">#F5F7FA</item>
+        <item name="android:colorAccent">#315786</item>
+        <item name="android:colorControlHighlight">#55315786</item>
+    </style>
 </resources>
