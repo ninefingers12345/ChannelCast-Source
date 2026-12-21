@@ -25,6 +25,7 @@ final class DirectSchedule {
         volatile String reviewScores = "";
         String resolution = "";
         String tmdbId = "";
+        final Set<String> libraryIds = new HashSet<>();
         Item(String id, String title, String series, String seriesTitle, String genres, String studio,
              String country, String rating, long duration, long added, int year, int season, int episode) {
             this.id = id; this.title = title; this.series = series; this.seriesTitle = seriesTitle;
@@ -354,6 +355,17 @@ final class DirectSchedule {
         if (items.isEmpty()) return items;
         Random random = new Random(seed);
         if (order.equals("source")) return items;
+        if (order.equals("unique")) {
+            Map<String, Item> distinct = new LinkedHashMap<>();
+            for (Item item : items) {
+                String key = item.tv() && item.episode > 0 && item.season >= 0
+                    ? "episode:" + item.series + ":" + item.season + ":" + item.episode : "item:" + item.id;
+                distinct.putIfAbsent(key, item);
+            }
+            List<Item> shuffled = new ArrayList<>(distinct.values());
+            Collections.shuffle(shuffled, random);
+            return shuffled;
+        }
         if (order.equals("chronological")) {
             Collections.sort(items, (left, right) -> {
                 int year = Integer.compare(left.year, right.year);

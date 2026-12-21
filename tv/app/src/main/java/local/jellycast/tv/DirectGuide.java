@@ -190,6 +190,8 @@ final class DirectGuide {
         media.summary = item.optString("summary");
         media.reviewScores = item.optString("reviewScores");
         media.resolution = item.optString("resolution");
+        JSONArray libraries = DirectProvider.array(item, "libraries");
+        for (int i = 0; i < libraries.length(); i++) media.libraryIds.add(libraries.optString(i));
         return media;
     }
 
@@ -197,7 +199,8 @@ final class DirectGuide {
         JSONObject data = DirectProvider.json("title",item.title,"series",item.series,"seriesTitle",item.seriesTitle,
             "genres",item.genres,"studio",item.studio,"country",item.country,"rating",item.rating,
             "duration",item.duration,"added",item.added,"year",item.year,"season",item.season,"episode",item.episode,
-            "summary",item.summary,"resolution",item.resolution);
+            "summary",item.summary,"resolution",item.resolution,
+            "libraries",new JSONArray(new java.util.TreeSet<>(item.libraryIds)));
         if (!item.reviewScores.isEmpty()) {
             try { data.put("reviewScores", item.reviewScores); }
             catch (org.json.JSONException impossible) { throw new IllegalStateException(impossible); }
@@ -452,7 +455,11 @@ final class DirectGuide {
         int currentYear = date.get(java.util.Calendar.YEAR);
         List<DirectSchedule.Item> lineup = new ArrayList<>();
         boolean television = false;
+        JSONArray selectedLibraries = DirectProvider.array(entry, "libraries");
+        Set<String> allowedLibraries = new HashSet<>();
+        for (int j = 0; j < selectedLibraries.length(); j++) allowedLibraries.add(selectedLibraries.optString(j));
         for (DirectSchedule.Item item : catalogue) {
+            if (!allowedLibraries.isEmpty() && java.util.Collections.disjoint(allowedLibraries, item.libraryIds)) continue;
             if (mode.equals("playlist")) {
                 if (!selections.contains(item.id)) continue;
             } else if (mode.equals("manual")) {
@@ -533,8 +540,26 @@ final class DirectGuide {
             cache.set("scheduleRefreshes", history.toString());
             db.setTransactionSuccessful();
         } finally { db.endTransaction(); }
+        fixedCycleChannels = fixedCycles(definitions);
         channels = updated;
     }
+    private volatile Set<String> fixedCycleChannels = java.util.Collections.emptySet();
+
+    private static Set<String> fixedCycles(JSONObject definitions) {
+        Set<String> ids = new HashSet<>();
+        java.util.Iterator<String> keys = definitions.keys();
+        while (keys.hasNext()) {
+            String id = keys.next();
+            JSONObject definition = definitions.optJSONObject(id);
+            if (definition != null && "unique".equals(definition.optString("order"))) ids.add(id);
+        }
+        return ids;
+    }
+
+    private int rotationShift(DirectSchedule.Channel channel, long cycle) {
+        return channel.shift(cycle, varyCycles && !fixedCycleChannels.contains(channel.key));
+    }
+
     private volatile boolean varyCycles;
     private DirectProvider.Playback playing;
 
@@ -546,6 +571,7 @@ final class DirectGuide {
         channels = cache.read();
         Map<String, DirectSchedule.Channel> visible = new LinkedHashMap<>(channels);
         JSONObject savedCustom = customChannels();
+        fixedCycleChannels = fixedCycles(savedCustom);
         for (String legacyKey : new String[]{"recent", "recent-tv"}) {
             String generatedId = UUID.nameUUIDFromBytes((connection + "/" + legacyKey).getBytes(StandardCharsets.UTF_8)).toString();
             if (!savedCustom.has(generatedId)) visible.remove(generatedId);
@@ -994,7 +1020,7 @@ final class DirectGuide {
             JSONArray history = new JSONArray();
             for (int i = 0; i < savedHistory.length(); i++) history.put(savedHistory.getJSONObject(i));
             DirectSchedule.Channel current = refreshedRotation(base, cycle, history);
-            int shift = current == base ? base.shift(cycle, varyCycles) : 0;
+            int shift = current == base ? rotationShift(base, cycle) : 0;
             int cut = current.at(elapsed % base.duration(), shift) + 1;
             if (size - cut < 2) { cycle++; cut = 0; }
             while (history.length() > 0) {
@@ -1022,7 +1048,7 @@ final class DirectGuide {
         if (first == 0 && (history.length() == 0 || history.optJSONObject(0).optLong("cycle") > cycle))
             return channel;
         int size = channel.lineup.size();
-        int shift = channel.shift(cycle, varyCycles);
+        int shift = rotationShift(channel, cycle);
         java.util.List<DirectSchedule.Item> items = new java.util.ArrayList<>(size);
         for (int i = 0; i < size; i++) items.add(channel.programme(i, shift));
         for (int i = Math.max(0, first - 1); i < history.length(); i++) {
@@ -1080,7 +1106,7 @@ final class DirectGuide {
         long position = Math.max(0, from - anchor);
         long cycle = position / channel.duration();
         DirectSchedule.Channel rotation = refreshedRotation(channel, cycle, history);
-        int shift = rotation == channel ? channel.shift(cycle, varyCycles) : 0;
+        int shift = rotation == channel ? rotationShift(channel, cycle) : 0;
         int index = rotation.at(position % channel.duration(), shift);
         while (true) {
             JSONObject entry = entry(id, rotation, cycle, index, now, shift);
@@ -1089,7 +1115,7 @@ final class DirectGuide {
             if (++index == channel.lineup.size()) {
                 index = 0;
                 rotation = refreshedRotation(channel, ++cycle, history);
-                shift = rotation == channel ? channel.shift(cycle, varyCycles) : 0;
+                shift = rotation == channel ? rotationShift(channel, cycle) : 0;
             }
         }
         return result;
@@ -1150,7 +1176,7 @@ final class DirectGuide {
                 throw new IllegalStateException("Programme unavailable.");
             long cycle = Long.parseLong(entry.group(2));
             DirectSchedule.Channel rotation = refreshedRotation(lineup, cycle, DirectProvider.array(scheduleRefreshes(), id));
-            int shift = rotation == lineup ? lineup.shift(cycle, varyCycles) : 0;
+            int shift = rotation == lineup ? rotationShift(lineup, cycle) : 0;
             lineup = rotation;
             if (index >= lineup.lineup.size()) throw new DirectProvider.Rejected(404);
             DirectSchedule.Item item = lineup.programme(index, shift);

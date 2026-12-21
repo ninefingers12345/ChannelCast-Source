@@ -203,6 +203,12 @@ try {
     assert.ok(await evaluate('document.documentElement.scrollWidth <= innerWidth'));
     await cdp('Emulation.setDeviceMetricsOverride',{width:1366,height:900,deviceScaleFactor:1,mobile:false},sessionId);
     await evaluate('document.querySelector("#channel-search").value=""; document.querySelector("#channel-search").dispatchEvent(new Event("input"))');
+    await evaluate('document.querySelector("#settings-tab").click(); document.querySelector("#portal-background").value="#182131"; document.querySelector("#portal-accent").value="#EABD61"; document.querySelector("#portal-colour-save").click()');
+    assert.equal(await evaluate('getComputedStyle(document.documentElement).getPropertyValue("--background").trim()'), '#182131');
+    assert.equal(await evaluate('getComputedStyle(document.documentElement).getPropertyValue("--primary").trim()'), '#EABD61');
+    assert.equal(await evaluate('JSON.parse(localStorage.getItem("channelcast-portal-colours")).accent'), '#EABD61');
+    await evaluate('document.querySelector("#portal-colour-reset").click()');
+    assert.equal(await evaluate('document.documentElement.style.getPropertyValue("--background")'), '');
     const screenshot = process.env.JELLYCAST_TEST_SCREENSHOT;
     if (screenshot) {
         const {data} = await cdp('Page.captureScreenshot',{format:'png'},sessionId);

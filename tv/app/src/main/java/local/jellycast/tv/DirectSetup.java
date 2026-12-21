@@ -642,17 +642,22 @@ final class DirectSetup {
 
     private void generatedChannels(MainActivity.SettingsPanels panel, DirectGuide guide) {
         JSONArray directory = guide.directory();
-        int matches = 0;
+        List<JSONObject> sorted = new ArrayList<>();
         for (int i = 0; i < directory.length(); i++) {
             JSONObject channel = directory.optJSONObject(i);
-            if (!channel.optBoolean("generated", true)) continue;
-            matches++;
+            if (channel != null) sorted.add(channel);
+        }
+        sorted.sort((left, right) -> {
+            int name = ChannelOrdering.compareNames(left.optString("name"), right.optString("name"));
+            return name != 0 ? name : left.optString("id").compareTo(right.optString("id"));
+        });
+        for (JSONObject channel : sorted) {
             String name = channel.optString("name");
             panel.row((channel.optBoolean("favourite") ? "★  " : "") + name +
                 (channel.optBoolean("enabled", true) ? "" : "  ·  Hidden"),
                 () -> panel.open(name, () -> editGeneratedChannel(panel, guide, channel)));
         }
-        if (matches == 0) panel.text("No generated channels available.");
+        if (sorted.isEmpty()) panel.text("No channels available.");
     }
 
     private void editGeneratedChannel(MainActivity.SettingsPanels panel, DirectGuide guide, JSONObject channel) {
@@ -865,11 +870,11 @@ final class DirectSetup {
         android.widget.CheckBox single = check(fields, "Single-series channels", saved.singleSeries);
         android.widget.CheckBox includePlaylists = check(fields, "Playlist channels", saved.playlists);
         android.widget.CheckBox includeCollections = check(fields, "Collection channels", saved.collections);
-        String[] modes = {"shuffle","sequential","chronological","random","source"};
+        String[] modes = {"shuffle","sequential","chronological","random","source","unique"};
         android.widget.Spinner order = new android.widget.Spinner(activity);
         order.setContentDescription("Programme order");
         order.setAdapter(new android.widget.ArrayAdapter<>(activity, android.R.layout.simple_spinner_dropdown_item,
-            new String[]{"Shuffle series and episodes","Shuffle series, sequential episodes","Chronological","Fully random","Source order"}));
+            new String[]{"Shuffle series and episodes","Shuffle series, sequential episodes","Chronological","Fully random","Source order","Shuffle without repeats"}));
         order.setSelection(Math.max(0, java.util.Arrays.asList(modes).indexOf(saved.order)));
         fields.addView(order);
         action.accept("Save and refresh", () -> {

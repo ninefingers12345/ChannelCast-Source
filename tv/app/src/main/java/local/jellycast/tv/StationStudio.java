@@ -485,6 +485,9 @@ final class StationStudio extends Dialog {
         LinearLayout results = column();
         columns.addView(filters, new LinearLayout.LayoutParams(0, -2, 1));
         columns.addView(results, new LinearLayout.LayoutParams(0, -2, 2));
+        int selectedCount = DirectProvider.array(definition, "libraries").length();
+        button(filters, selectedCount == 0 ? "Libraries · All" : "Libraries · " + selectedCount + " selected", false,
+            () -> chooseMetadataLibraries(id, definition));
         String[] keys = {"genre", "country", "decade", "studio", "rating"};
         String[] labels = {"Genre", "Country", "Decade", "Studio", "Age rating"};
         for (int i = 0; i < keys.length; i++) {
@@ -514,7 +517,37 @@ final class StationStudio extends Dialog {
         }
         load("Counting matches…", () -> guide.stationPreview(definition), summary -> {
             showSummary(results, summary);
+            if (summary.optLong("duration") == 0 && selectedCount > 0)
+                results.addView(text("If these libraries were scanned in an older version, refresh the catalogue in Settings.",
+                    15, TvTheme.secondary()));
             button(results, "Personalise station", true, () -> customise(id, definition, () -> metadata(id, definition)));
+        });
+    }
+
+    private void chooseMetadataLibraries(String id, JSONObject definition) {
+        load("Reading saved libraries…", () -> new JSONArray(guide.cache.value("libraries", "[]")), entries -> {
+            if (entries.length() == 0) {
+                notice("Select and scan libraries in Settings first.");
+                return;
+            }
+            JSONArray chosen = DirectProvider.array(definition, "libraries");
+            String[] names = new String[entries.length()];
+            boolean[] checked = new boolean[entries.length()];
+            for (int index = 0; index < entries.length(); index++) {
+                JSONObject library = entries.optJSONObject(index);
+                names[index] = library.optString("name");
+                checked[index] = chosen.length() == 0;
+                for (int j = 0; j < chosen.length(); j++)
+                    checked[index] |= library.optString("id").equals(chosen.optString(j));
+            }
+            TvSelection.show(getContext(), "Libraries", names, checked, "Apply", false, selection -> {
+                JSONArray next = new JSONArray();
+                for (int index = 0; index < selection.length; index++)
+                    if (selection[index]) next.put(entries.optJSONObject(index).optString("id"));
+                if (next.length() == 0) { notice("Select at least one library."); return; }
+                put(definition, "libraries", next.length() == entries.length() ? new JSONArray() : next);
+                metadata(id, definition);
+            }, null);
         });
     }
 
@@ -536,9 +569,9 @@ final class StationStudio extends Dialog {
     }
 
 
-    private static final String[] ORDERS = {"shuffle", "sequential", "chronological", "random", "source"};
+    private static final String[] ORDERS = {"shuffle", "sequential", "chronological", "random", "source", "unique"};
     private static final String[] LABELS = {"Shuffle series and episodes", "Shuffle series, sequential episodes",
-        "Chronological", "Fully random", "Source order"};
+        "Chronological", "Fully random", "Source order", "Shuffle without repeats"};
 
     private static String orderLabel(String order) {
         return LABELS[Math.max(0, java.util.Arrays.asList(ORDERS).indexOf(order))];

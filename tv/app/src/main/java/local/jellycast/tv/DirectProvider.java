@@ -631,7 +631,10 @@ final class DirectProvider {
             sections.add(id);
             List<DirectSchedule.Item> scanned = scanLibrary(library, id, 1, 1, progress);
             libraryCounts.put(id, scanned.size());
-            for (DirectSchedule.Item item : scanned) items.putIfAbsent(item.id, item);
+            for (DirectSchedule.Item item : scanned) {
+                DirectSchedule.Item previous = items.putIfAbsent(item.id, item);
+                if (previous != null) previous.libraryIds.addAll(item.libraryIds);
+            }
         } else {
             java.util.concurrent.ExecutorService workers = java.util.concurrent.Executors.newFixedThreadPool(2);
             try {
@@ -652,7 +655,10 @@ final class DirectProvider {
                             throw error;
                         }
                         libraryCounts.put(sections.get(start + index), scanned.size());
-                        for (DirectSchedule.Item item : scanned) items.putIfAbsent(item.id, item);
+                        for (DirectSchedule.Item item : scanned) {
+                            DirectSchedule.Item previous = items.putIfAbsent(item.id, item);
+                            if (previous != null) previous.libraryIds.addAll(item.libraryIds);
+                        }
                     }
                 }
             } finally { workers.shutdownNow(); }
@@ -722,6 +728,7 @@ final class DirectProvider {
         pages(plex() ? section + (tv ? "4" : BuildConfig.TRENDING_ORIGIN.isEmpty() ? "1" : "1&includeGuids=1") : jellyfinItems(id, tv ? "Episode" : "Movie"), plex(), row -> {
             DirectSchedule.Item item = item(row, series);
             if (item != null && item.playable()) {
+                item.libraryIds.add(id);
                 items.add(item);
             }
         }, progress, (tv ? "Episodes · " : "Films · ") + location);

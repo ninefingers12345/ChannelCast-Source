@@ -91,6 +91,18 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             runOnMainSync(() -> visible[1] = shortcut[0].hasFocus());
             require(!visible[0], "Application shortcuts must start below the opening viewport.");
             require(visible[1], "Moving down from On Now must focus the Application shortcut.");
+            int[] expanded = {0};
+            runOnMainSync(() -> {
+                page[0].setDetailsLoader((entry, full, callback) -> { if (full) expanded[0]++; });
+                page[0].dispatchKeyEvent(new android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN,
+                    android.view.KeyEvent.KEYCODE_DPAD_UP));
+            });
+            require(expanded[0] == 0, "First Up from Application must return to the banner.");
+            runOnMainSync(() -> page[0].dispatchKeyEvent(new android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN,
+                android.view.KeyEvent.KEYCODE_DPAD_UP)));
+            require(expanded[0] == 1, "Second Up must expand the banner details.");
+            runOnMainSync(() -> page[0].onBackPressed());
+            require(page[0].isShowing(), "Back must collapse the banner without leaving What's On.");
         } finally {
             runOnMainSync(() -> {
                 if (page[0] != null) page[0].dismiss();
@@ -172,6 +184,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             episodes.add(new DirectSchedule.Item(Integer.toString(i + 1), "Episode " + i,
                 series, "Show " + series, "|comedy|", "", "", "", 30000 + i * 1000, 0, 2020, 1, i + 1));
         }
+        for (int i = 0; i < episodes.size(); i++) episodes.get(i).libraryIds.add(i < 10 ? "library-a" : "library-b");
         Map<String, DirectSchedule.Channel> channels = new LinkedHashMap<>();
         channels.put(channel, new DirectSchedule.Channel(channel, "Mixed episodes", "TV genres", episodes));
         channels.put(other, new DirectSchedule.Channel(other, "Second channel", "TV genres", episodes));
@@ -196,6 +209,9 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             }
             DirectGuide guide = new DirectGuide(context, connection, provider);
             try (DirectGuide.Cache cache = guide.cache) {
+                JSONObject filtered = guide.stationPreview(DirectProvider.json("mode", "filter",
+                    "libraries", new JSONArray(List.of("library-a"))));
+                require(filtered.optInt("episodes") == 10, "Metadata filter must respect the selected library.");
                 JSONArray before = guide.discoveryWindow(anchor, anchor + cycleDuration);
                 DirectGuide.ScheduleRefresh all = guide.refreshSchedules(null, null, (stage, done, total) -> {});
                 require(all.updated() == 2 && all.failed() == 0, "All channels must regenerate.");

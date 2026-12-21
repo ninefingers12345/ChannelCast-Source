@@ -24,6 +24,19 @@ public final class DirectScheduleCheck {
         return ids;
     }
     public static void main(String[] args) {
+        List<DirectSchedule.Item> shufflePool = new ArrayList<>();
+        for (String series : Arrays.asList("large", "short-a", "short-b")) {
+            int count = series.equals("large") ? 400 : 100;
+            for (int i = 1; i <= count; i++) shufflePool.add(new DirectSchedule.Item(series + i,
+                series + i, series, series, "", "", "", "", 1800000, 0, 2020, 1, i));
+        }
+        shufflePool.add(new DirectSchedule.Item("duplicate-edition", "Duplicate", "large", "large",
+            "", "", "", "", 1800000, 0, 2020, 1, 1));
+        List<DirectSchedule.Item> shuffled = DirectSchedule.rotate(shufflePool, true, "unique", 42);
+        check(shuffled.size() == 600, "Unique shuffle keeps all distinct episodes and drops duplicate copies");
+        boolean consecutive = false;
+        for (int i = 1; i < shuffled.size(); i++) consecutive |= shuffled.get(i).series.equals(shuffled.get(i - 1).series);
+        check(consecutive, "Unique shuffle must not force a round-robin across shows");
         List<DirectSchedule.Item> unevenEpisodes = new ArrayList<>();
         for (int i = 0; i < 1100; i++) unevenEpisodes.add(item("long-" + i, "long", "", 1700000 + i));
         for (int i = 0; i < 4; i++) unevenEpisodes.add(item("short-" + i, "short", "", 1600000 + i));

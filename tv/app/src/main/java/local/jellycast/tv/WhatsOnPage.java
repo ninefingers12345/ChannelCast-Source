@@ -44,6 +44,10 @@ final class WhatsOnPage extends Dialog {
     private LinearLayout applicationRow;
     private View featured;
     private ImageView backdrop;
+    private ScrollView pageScroll, expanded;
+    private FrameLayout banner;
+    private LinearLayout spotlight;
+    private ProgrammeCard expandedCard;
     private TextView status, title, episodeTitle, timing, summary;
     private static final int INSET = 36;
 
@@ -63,6 +67,7 @@ final class WhatsOnPage extends Dialog {
                 super.onMeasure(widthSpec, heightSpec);
             }
         };
+        pageScroll = scroll;
         scroll.setFillViewport(true);
         scroll.setOnScrollChangeListener((view, x, y, previousX, previousY) -> loadVisibleArtwork());
         scroll.setFocusable(false);
@@ -204,9 +209,35 @@ final class WhatsOnPage extends Dialog {
 
     private void addFeature(LinearLayout page) {
         FrameLayout feature = new FrameLayout(getContext());
+        banner = feature;
         feature.setMinimumHeight(dp(210));
         page.addView(feature, new LinearLayout.LayoutParams(-1, 0, 1));
-        backdrop = image();
+        backdrop = new ImageView(getContext()) {
+            @Override protected boolean setFrame(int left, int top, int right, int bottom) {
+                boolean changed = super.setFrame(left, top, right, bottom);
+                updateCrop();
+                return changed;
+            }
+
+            @Override public void setImageBitmap(Bitmap image) {
+                super.setImageBitmap(image);
+                updateCrop();
+            }
+
+            private void updateCrop() {
+                android.graphics.drawable.Drawable image = getDrawable();
+                if (image == null || image.getIntrinsicWidth() < 1 || image.getIntrinsicHeight() < 1 ||
+                    getWidth() < 1 || getHeight() < 1) return;
+                float scale = Math.max(getWidth() / (float)image.getIntrinsicWidth(),
+                    getHeight() / (float)image.getIntrinsicHeight());
+                android.graphics.Matrix crop = new android.graphics.Matrix();
+                crop.setScale(scale, scale);
+                crop.postTranslate((getWidth() - image.getIntrinsicWidth() * scale) / 2, 0);
+                setImageMatrix(crop);
+            }
+        };
+        backdrop.setScaleType(ImageView.ScaleType.MATRIX);
+        backdrop.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         feature.addView(backdrop, new FrameLayout.LayoutParams(-1, -1));
         shade(feature, GradientDrawable.Orientation.LEFT_RIGHT, TvTheme.tint(TvTheme.background(), 0xfa), TvTheme.tint(TvTheme.background(), 0x9c), TvTheme.transparent());
         shade(feature, GradientDrawable.Orientation.TOP_BOTTOM, TvTheme.tint(TvTheme.background(), 0x10), TvTheme.tint(TvTheme.background(), 0x16), TvTheme.background());
@@ -233,6 +264,7 @@ final class WhatsOnPage extends Dialog {
 
         LinearLayout details = new LinearLayout(getContext());
         details.setOrientation(LinearLayout.VERTICAL);
+        spotlight = details;
         FrameLayout.LayoutParams detailBounds = new FrameLayout.LayoutParams(dp(455), -2, Gravity.BOTTOM | Gravity.START);
         detailBounds.setMargins(dp(INSET), 0, dp(INSET), dp(10));
         feature.addView(details, detailBounds);
@@ -273,14 +305,25 @@ final class WhatsOnPage extends Dialog {
             if (openingRow && applicationRow.getChildCount() > 0) {
                 View shortcut = applicationRow.getChildAt(Math.min(i, applicationRow.getChildCount() - 1));
                 card.setNextFocusDownId(shortcut.getId());
-                if (i < applicationRow.getChildCount()) shortcut.setNextFocusUpId(card.getId());
+                if (i < applicationRow.getChildCount()) {
+                    shortcut.setNextFocusUpId(card.getId());
+                    shortcut.setOnKeyListener((view, key, event) -> {
+                        if (key != android.view.KeyEvent.KEYCODE_DPAD_UP) return false;
+                        if (event.getAction() == android.view.KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+                            card.requestFocus();
+                            pageScroll.scrollTo(0, 0);
+                        }
+                        return true;
+                    });
+                }
             }
             if (openingRow) card.setOnKeyListener((view, key, event) -> {
                 boolean up = key == android.view.KeyEvent.KEYCODE_DPAD_UP;
                 boolean down = key == android.view.KeyEvent.KEYCODE_DPAD_DOWN && applicationRow.getChildCount() > 0;
                 if (!up && !down) return false;
                 if (event.getAction() == android.view.KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
-                    if (up) showProgrammeDetails(card);
+                    if (up && pageScroll.getScrollY() > 0) pageScroll.scrollTo(0, 0);
+                    else if (up) showProgrammeDetails(card);
                     else applicationRow.getChildAt(Math.min(row.indexOfChild(card), applicationRow.getChildCount() - 1)).requestFocus();
                 }
                 return true;
@@ -330,16 +373,28 @@ final class WhatsOnPage extends Dialog {
 
     private void showProgrammeDetails(ProgrammeCard card) {
         JSONObject entry = card.item.entry;
+        if (expanded != null) return;
         ScrollView scroll = new ScrollView(getContext());
+        expanded = scroll;
+        expandedCard = card;
+        scroll.setFocusableInTouchMode(true);
         LinearLayout content = new LinearLayout(getContext());
         content.setOrientation(LinearLayout.VERTICAL);
-        content.setPadding(dp(28), dp(6), dp(28), dp(20));
+        content.setPadding(0, 0, dp(22), dp(12));
         scroll.addView(content);
-        android.app.AlertDialog dialog = TvTheme.dialog(getContext())
-            .setTitle(programmeTitle(entry)).setView(scroll).setPositiveButton("Close", null).create();
+        FrameLayout.LayoutParams panel = new FrameLayout.LayoutParams(
+            Math.min(dp(540), Math.round(banner.getWidth() * 0.56f)), -1, Gravity.START);
+        panel.setMargins(dp(INSET), dp(51), 0, dp(8));
+        spotlight.setVisibility(View.INVISIBLE);
+        banner.addView(scroll, panel);
+        scroll.requestFocus();
+        pageScroll.scrollTo(0, 0);
         java.util.function.Consumer<JSONObject> display = details -> {
             content.removeAllViews();
             JSONObject data = details == null ? entry : details;
+            TextView heading = text(programmeTitle(data), 27, TvTheme.primary());
+            heading.setTypeface(TvTheme.MEDIUM);
+            content.addView(heading);
             String episode = episodeName(data);
             if (!episode.isEmpty()) content.addView(text(episode, 19, TvTheme.primary()));
             if (data.optInt("year", entry.optInt("year")) > 0 && !episode.isEmpty())
@@ -390,11 +445,41 @@ final class WhatsOnPage extends Dialog {
             }
         };
         display.accept(null);
-        dialog.setOnDismissListener(ignored -> card.requestFocus());
-        dialog.show();
         if (detailsLoader != null) detailsLoader.load(entry, true, detail -> {
-            if (dialog.isShowing() && detail != null) display.accept(detail);
+            if (expanded == scroll && detail != null) display.accept(detail);
         });
+    }
+
+    @Override public boolean dispatchKeyEvent(android.view.KeyEvent event) {
+        if (expanded != null) {
+            int key = event.getKeyCode();
+            if (key >= android.view.KeyEvent.KEYCODE_DPAD_UP && key <= android.view.KeyEvent.KEYCODE_DPAD_CENTER) {
+                if (event.getAction() == android.view.KeyEvent.ACTION_DOWN) {
+                    if (key == android.view.KeyEvent.KEYCODE_DPAD_UP) expanded.smoothScrollBy(0, -dp(64));
+                    else if (key == android.view.KeyEvent.KEYCODE_DPAD_DOWN) expanded.smoothScrollBy(0, dp(64));
+                }
+                return true;
+            }
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
+    @Override public void onBackPressed() {
+        if (expanded == null) {
+            super.onBackPressed();
+            return;
+        }
+        closeProgrammeDetails();
+    }
+
+    private void closeProgrammeDetails() {
+        banner.removeView(expanded);
+        expanded = null;
+        spotlight.setVisibility(View.VISIBLE);
+        ProgrammeCard card = expandedCard;
+        expandedCard = null;
+        card.requestFocus();
+        pageScroll.scrollTo(0, 0);
     }
 
     private final class ProgrammeCard extends FrameLayout {

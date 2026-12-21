@@ -1,5 +1,66 @@
 const find = id => document.getElementById(id);
 const themePicker = find('portal-theme');
+const customColoursKey = 'channelcast-portal-colours';
+const backgroundHex = find('portal-background');
+const accentHex = find('portal-accent');
+const colourStatus = find('portal-colour-status');
+const customProperties = ['background', 'surface', 'elevated', 'line', 'text', 'muted', 'accent', 'primary', 'on-primary'];
+
+function validHex(value) {
+    const hex = value.trim();
+    return /^#?[a-f\d]{6}$/i.test(hex) ? '#' + hex.replace(/^#/, '').toUpperCase() : '';
+}
+
+function contrastingInk(colour) {
+    const channels = colour.slice(1).match(/../g).map(pair => {
+        const value = parseInt(pair, 16) / 255;
+        return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+    });
+    return channels[0] * 0.2126 + channels[1] * 0.7152 + channels[2] * 0.0722 > 0.179 ? '#000000' : '#FFFFFF';
+}
+
+function applyColours(background, accent) {
+    const root = document.documentElement;
+    for (const property of customProperties) root.style.removeProperty('--' + property);
+    root.style.removeProperty('color-scheme');
+    if (background) {
+        const ink = contrastingInk(background);
+        const mix = amount => 'color-mix(in srgb, ' + background + ', ' + ink + ' ' + amount + '%)';
+        for (const [key, value] of Object.entries({ background, surface: mix(7), elevated: mix(13),
+            line: mix(25), text: ink, muted: mix(72) })) root.style.setProperty('--' + key, value);
+        root.style.colorScheme = ink === '#000000' ? 'light' : 'dark';
+    }
+    if (accent) {
+        root.style.setProperty('--accent', accent);
+        root.style.setProperty('--primary', accent);
+        root.style.setProperty('--on-primary', contrastingInk(accent));
+    }
+    backgroundHex.value = background;
+    accentHex.value = accent;
+}
+
+try {
+    const saved = JSON.parse(localStorage.getItem(customColoursKey) ?? '{}');
+    applyColours(validHex(saved.background ?? ''), validHex(saved.accent ?? ''));
+} catch { applyColours('', ''); }
+
+find('portal-colour-save').onclick = () => {
+    const background = validHex(backgroundHex.value), accent = validHex(accentHex.value);
+    if (!background && backgroundHex.value.trim() || !accent && accentHex.value.trim()) {
+        colourStatus.textContent = 'Enter a six-digit hex colour, such as #080F1C.';
+        return;
+    }
+    applyColours(background, accent);
+    try { localStorage.setItem(customColoursKey, JSON.stringify({ background, accent })); } catch {}
+    colourStatus.textContent = 'Colours applied.';
+};
+
+find('portal-colour-reset').onclick = () => {
+    applyColours('', '');
+    try { localStorage.removeItem(customColoursKey); } catch {}
+    colourStatus.textContent = 'Preset colours restored.';
+};
+
 function applyTheme(value) {
     if (![...themePicker.options].some(option => option.value === value)) value = 'original';
     document.documentElement.dataset.theme = value;

@@ -177,6 +177,11 @@
 <section id="settings-panel" aria-label="Settings" hidden>
   <fieldset class="appearance-settings"><legend>Appearance</legend>
     <label>Theme<select id="portal-theme"><option value="original">Original</option><option value="white">White</option><option value="grey">Grey</option><option value="light-blue">Light Blue</option><option value="dark-blue">Dark Blue</option><option value="dark-green">Dark Green</option><option value="purple">Purple</option><option value="black">Black</option></select></label>
+    <label>Background hex <input id="portal-background" type="text" maxlength="7" placeholder="#080F1C" autocomplete="off" spellcheck="false"></label>
+    <label>Accent hex <input id="portal-accent" type="text" maxlength="7" placeholder="#C5A46D" autocomplete="off" spellcheck="false"></label>
+    <button id="portal-colour-save" type="button">Apply colours</button>
+    <button id="portal-colour-reset" type="button">Reset colours</button>
+    <output id="portal-colour-status" aria-live="polite"></output>
   </fieldset>
   <h2>Runtime configuration</h2>
   <dl id="runtime-settings" class="key-values"></dl>
