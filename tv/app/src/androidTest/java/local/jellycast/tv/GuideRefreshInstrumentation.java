@@ -173,7 +173,15 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
         try {
             // There is no media server at this origin. Refresh must use the saved occurrences.
             try (DirectGuide.Cache cache = new DirectGuide.Cache(context, connection)) {
-                cache.replace(episodes, channels, anchor, false, "fixture", new JSONObject());
+                List<DirectSchedule.Item> catalogue = new ArrayList<>(episodes);
+                if ("jellyfin".equals(providerKind)) {
+                    // Restore sparse lineups through the indexed query as well as the dense Plex fixture.
+                    for (int i = 0; i < 300; i++) {
+                        catalogue.add(new DirectSchedule.Item("unused-" + i, "Unused title " + i,
+                            "", "", "", "", "", "", 60000, 0, 2020, 0, 0));
+                    }
+                }
+                cache.replace(catalogue, channels, anchor, false, "fixture", new JSONObject());
                 cache.set("order:" + channel, "sequential");
                 cache.set("channel:" + channel, new JSONObject().put("favourite", true).toString());
             }

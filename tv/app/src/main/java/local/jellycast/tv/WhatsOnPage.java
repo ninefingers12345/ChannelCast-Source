@@ -35,6 +35,7 @@ final class WhatsOnPage extends Dialog {
 
     private final LinearLayout body;
     private final String tunedChannel;
+    private final List<ProgrammeCard> artworkCandidates = new ArrayList<>();
     private View first;
     private LinearLayout applicationRow;
     private View featured;
@@ -59,6 +60,7 @@ final class WhatsOnPage extends Dialog {
             }
         };
         scroll.setFillViewport(true);
+        scroll.setOnScrollChangeListener((view, x, y, previousX, previousY) -> loadVisibleArtwork());
         scroll.setFocusable(false);
         body = new LinearLayout(activity);
         body.setOrientation(LinearLayout.VERTICAL);
@@ -119,6 +121,7 @@ final class WhatsOnPage extends Dialog {
             window.setBackgroundDrawableResource(android.R.color.transparent);
             window.setWindowAnimations(0);
             window.setLayout(-1, -1);
+            window.getDecorView().post(this::loadVisibleArtwork);
             if (first != null) window.getDecorView().post(first::requestFocusFromTouch);
             window.getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_FULLSCREEN |
                 View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
@@ -272,13 +275,24 @@ final class WhatsOnPage extends Dialog {
                 first = card;
                 card.showInFeature();
             }
-            if (i < 4) card.post(card::load);
+            if (i < 4) artworkCandidates.add(card);
             if (i == end - 1 && end < items.size()) {
                 View.OnFocusChangeListener details = card.getOnFocusChangeListener();
                 card.setOnFocusChangeListener((view, focused) -> {
                     details.onFocusChange(view, focused);
                     if (focused && row.getChildCount() == end) appendCards(row, items, live, now, artwork, action, openingRow);
                 });
+            }
+        }
+    }
+
+    private void loadVisibleArtwork() {
+        android.graphics.Rect visible = new android.graphics.Rect();
+        for (java.util.Iterator<ProgrammeCard> cards = artworkCandidates.iterator(); cards.hasNext();) {
+            ProgrammeCard card = cards.next();
+            if (card.getGlobalVisibleRect(visible)) {
+                cards.remove();
+                card.load();
             }
         }
     }

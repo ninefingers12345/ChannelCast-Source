@@ -287,7 +287,7 @@ public final class MainActivity extends Activity {
         else if (base.isEmpty()) directSetup.welcome();
         else restoreSession();
         updater = new ReleaseUpdater(this);
-        updater.check();
+        after(5000, () -> { if (!isFinishing() && !isDestroyed()) updater.check(); });
     }
 
     @Override protected void onResume() {
@@ -2238,16 +2238,20 @@ public final class MainActivity extends Activity {
             // Cached schedules remain usable while the optional live preview reconnects.
             showStartupHome();
             long cacheRevision = guideCacheRevision;
-            guideNetwork.execute(() -> {
-                for (long window : new long[]{to, from - GUIDE_SLOTS * SLOT, to + GUIDE_SLOTS * SLOT}) {
+            long windowRequest = guideWindowGeneration;
+            after(600, () -> {
+                if (generation != viewGeneration || cacheRevision != guideCacheRevision ||
+                    windowRequest != guideWindowGeneration ||
+                    guideWindows.get(to) != null || isFinishing() || isDestroyed()) return;
+                guideNetwork.execute(() -> {
                     try {
-                        JSONArray prefetched = loadGuideWindow(window, auth);
+                        JSONArray prefetched = loadGuideWindow(to, auth);
                         runOnUiThread(() -> {
                             if (cacheRevision == guideCacheRevision && java.util.Objects.equals(auth, token) && !isFinishing())
-                                guideWindows.put(window, prefetched);
+                                guideWindows.put(to, prefetched);
                         });
                     } catch (Exception ignored) { }
-                }
+                });
             });
         };
     }
@@ -4352,7 +4356,7 @@ public final class MainActivity extends Activity {
             catch (org.json.JSONException invalid) { throw new IllegalStateException(invalid); }
         }
         displayedNumbers = numbers;
-        return orderedChannels(source, preferences, false);
+        return directory == source ? ranking : orderedChannels(source, preferences, false);
     }
 
     private void rememberNewCustomChannels(JSONArray directory, JSONObject preferences) {

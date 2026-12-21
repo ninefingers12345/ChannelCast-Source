@@ -139,16 +139,21 @@ final class DirectGuide {
             if (needed.isEmpty()) return channels;
 
             Map<String,DirectSchedule.Item> items = new HashMap<>();
-            try (Cursor rows = db.rawQuery("SELECT id, body FROM media", null)) {
-                while (!needed.isEmpty() && rows.moveToNext()) {
-                    String id = rows.getString(0);
-                    if (!needed.remove(id)) continue;
-                    try {
-                        JSONObject item = new JSONObject(rows.getString(1));
-                        if (item.optLong("duration") > 0) items.put(id, readMedia(id, item));
-                    } catch (org.json.JSONException invalid) {
-                        android.util.Log.w("JellyCastGuide", "Skipped unreadable cached media");
+            long mediaCount = android.database.DatabaseUtils.queryNumEntries(db, "media");
+            if (needed.size() * 3L < mediaCount) {
+                // The primary-key index avoids loading unused media bodies on sparse lineups.
+                List<String> ids = new ArrayList<>(needed);
+                for (int first = 0; first < ids.size(); first += 256) {
+                    List<String> batch = ids.subList(first, Math.min(first + 256, ids.size()));
+                    String placeholders = android.text.TextUtils.join(",", java.util.Collections.nCopies(batch.size(), "?"));
+                    try (Cursor rows = db.rawQuery("SELECT id, body FROM media WHERE id IN (" + placeholders + ")",
+                            batch.toArray(new String[0]))) {
+                        readNeededMedia(rows, needed, items);
                     }
+                }
+            } else {
+                try (Cursor rows = db.rawQuery("SELECT id, body FROM media", null)) {
+                    readNeededMedia(rows, needed, items);
                 }
             }
             for (SavedChannel row : saved) {
@@ -161,6 +166,19 @@ final class DirectGuide {
                     channels.put(row.id, new DirectSchedule.Channel(row.id, row.title, row.category, lineup));
             }
             return channels;
+        }
+
+        private void readNeededMedia(Cursor rows, Set<String> needed, Map<String, DirectSchedule.Item> items) {
+            while (!needed.isEmpty() && rows.moveToNext()) {
+                String id = rows.getString(0);
+                if (!needed.remove(id)) continue;
+                try {
+                    JSONObject item = new JSONObject(rows.getString(1));
+                    if (item.optLong("duration") > 0) items.put(id, readMedia(id, item));
+                } catch (org.json.JSONException invalid) {
+                    android.util.Log.w("JellyCastGuide", "Skipped unreadable cached media");
+                }
+            }
         }
     }
 
