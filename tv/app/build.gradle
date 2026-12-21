@@ -53,6 +53,7 @@ android {
         }
         minSdk 25
         targetSdk 35
+        testInstrumentationRunner 'local.jellycast.tv.GuideRefreshInstrumentation'
         buildConfigField 'int', 'PLEX_WINDOW_MIB', plexWindowMiB.toString()
         versionCode releaseCode
         versionName releaseName

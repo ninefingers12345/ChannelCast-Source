@@ -1497,6 +1497,22 @@ public final class MainActivity extends Activity {
         return background;
     }
 
+    private StateListDrawable playbackActionBackground() {
+        int gold = TvTheme.Preset.ORIGINAL.focus;
+        GradientDrawable glow = rounded(android.graphics.Color.TRANSPARENT, 0);
+        glow.setStroke(dp(4), TvTheme.tint(gold, 0x45));
+        GradientDrawable outline = rounded(android.graphics.Color.TRANSPARENT, gold);
+        android.graphics.drawable.LayerDrawable focus = new android.graphics.drawable.LayerDrawable(
+            new android.graphics.drawable.Drawable[]{glow, outline});
+        focus.setLayerInset(1, dp(1), dp(1), dp(1), dp(1));
+        StateListDrawable states = new StateListDrawable();
+        states.addState(new int[]{android.R.attr.state_focused}, focus);
+        states.addState(new int[]{android.R.attr.state_hovered}, focus.getConstantState().newDrawable().mutate());
+        states.addState(new int[0], new android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT));
+        states.setEnterFadeDuration(100);
+        return states;
+    }
+
     private Button programmeTile(String label, int fill, boolean past, Runnable action) {
         Button control = new Button(this);
         control.setText(label);
@@ -3076,6 +3092,8 @@ public final class MainActivity extends Activity {
             String label = action.getText().toString();
             action.setContentDescription(label);
             action.setText("");
+            action.setBackgroundTintList(null);
+            action.setStateListAnimator(null);
             action.setCompoundDrawables(new PlayerActionIcon(icons[icon], dp(20)), null, null, null);
             action.setOnFocusChangeListener((control, focused) -> {
                 if (focused) actionHint.setText(label);
@@ -3151,7 +3169,7 @@ public final class MainActivity extends Activity {
                 bar.setPlayedColor(TvTheme.accent());
                 bar.setScrubberColor(bar.hasFocus() ? TvTheme.focus() : TvTheme.primary());
             }
-            for (Button action : playerActions) action.setBackground(focusBackground(TvTheme.surface()));
+            for (Button action : playerActions) action.setBackground(playbackActionBackground());
             previewLabel.setTextColor(TvTheme.primary());
             previewLabel.setBackgroundColor(TvTheme.overlay());
             playbackNotice.setTextColor(TvTheme.primary());
@@ -4029,15 +4047,16 @@ public final class MainActivity extends Activity {
         }
         page.group("Programme guide and library");
         page.option("↻", "Refresh entire guide", "Update future programme schedules for your channels.",
-            this::channelServerName, () -> refreshChannelSchedules(null));
+            this::guideRefreshDetails, () -> refreshChannelSchedules(null));
         page.option("↻", "Refresh current channel schedule", "Update the schedule for the selected channel.",
-            this::channelServerName, () -> {
+            this::guideRefreshDetails, () -> {
                 String station = playerChannel == null || guideVisible ? highlightedChannel : playerChannel;
                 if (station != null) refreshChannelSchedules(station);
                 else channelManagementMessage("Tune to a channel first.");
             });
         page.option("⇄", "Synchronise media library", "Check the media server for new or updated titles.",
-            () -> direct == null ? "Managed by your ChannelCast server administrator." : directSetup.syncSummary(direct),
+            () -> direct == null ? "Managed by your ChannelCast server administrator." :
+                guideRefreshProgress.isEmpty() ? directSetup.syncSummary(direct) : guideRefreshProgress,
             () -> {
                 if (direct != null) directSetup.update(direct, true);
                 else channelManagementMessage("Media library sync is managed by your server administrator.");
@@ -4094,6 +4113,20 @@ public final class MainActivity extends Activity {
                 channelManagementMessage("Channels sorted A–Z.");
             }).show();
     }
+    private boolean guideRefreshRunning;
+    private String guideRefreshProgress = "";
+
+    boolean guideRefreshRunning() { return guideRefreshRunning; }
+
+    void showGuideProgress(String progress) {
+        guideRefreshProgress = progress;
+        if (channelManagementPage != null) channelManagementPage.refreshDetails();
+    }
+
+    private String guideRefreshDetails() {
+        return guideRefreshProgress.isEmpty() ? channelServerName() : guideRefreshProgress;
+    }
+
     private void refreshChannelSchedules(String id) {
         refreshChannelSchedules(id, null);
     }
@@ -4108,15 +4141,32 @@ public final class MainActivity extends Activity {
 
     private void replaceGuideWindow(String id, String order, boolean manual) {
         DirectGuide connection = direct;
+        if (guideRefreshRunning || manual && connection != null && directSetup.isRefreshing()) {
+            if (manual) channelManagementMessage("A guide or library update is already running.");
+            return;
+        }
+        guideRefreshRunning = true;
+        if (manual) showGuideProgress(connection == null ? "Connecting to ChannelCast Server…" : "Reading saved schedules…");
         String origin = base, auth = token;
         long now = scheduleNow();
         long from = gridStart == 0 ? now - now % SLOT : gridStart;
-        long requestId = ++guideWindowGeneration;
+        long requestId = guideWindowGeneration;
+        long screen = viewGeneration;
         boolean hadPlayableGuide = GuideWindowCheck.hasPlayable(unfilteredRows);
         String kind = connection == null ? "managed" : connection.provider.kind;
         guideNetwork.execute(() -> {
+            long started = android.os.SystemClock.elapsedRealtime();
+            DirectGuide.ScheduleRefresh result = new DirectGuide.ScheduleRefresh(0, 0);
+            String operation = manual ? id == null ? "refresh-all" : "refresh-channel" : "reload-window";
+            String stage = "schedule-generation";
             try {
-                int updated = manual && connection != null ? connection.refreshSchedules(id, order) : 0;
+                if (manual && connection != null) result = connection.refreshSchedules(id, order, (message, done, total) -> {
+                    if (done == 1 || done == total || done % 10 == 0) runOnUiThread(() -> {
+                        if (!isFinishing() && direct == connection)
+                            showGuideProgress(message + (total > 0 ? " · " + done + "/" + total : ""));
+                    });
+                });
+                stage = "guide-window";
                 String path = "/channels/grid?from=" + from + "&to=" + (from + GUIDE_SLOTS * SLOT);
                 Object response = connection == null ? requestTo(origin, "GET", path, null, auth, false)
                     : connection.request("GET", path, null);
@@ -4124,8 +4174,13 @@ public final class MainActivity extends Activity {
                     (manual || connection == null) && hadPlayableGuide && !GuideWindowCheck.hasPlayable((JSONArray)response))
                     throw new IllegalStateException("The replacement guide contained no usable schedules. The previous guide was kept.");
                 JSONArray candidate = (JSONArray)response;
+                int updated = result.updated(), failed = result.failed();
+                if (manual) diagnosticEvent("Guide " + operation + " complete (" + kind + ") elapsedMs=" +
+                    (android.os.SystemClock.elapsedRealtime() - started) + " updated=" + updated + " failed=" + failed +
+                    " cachedMetadata=" + (connection != null) + " retainedSchedules=" + failed);
                 runOnUiThread(() -> {
-                    if (isFinishing() || requestId != guideWindowGeneration || direct != connection || !base.equals(origin)) return;
+                    guideRefreshRunning = false;
+                    if (isFinishing() || direct != connection || !java.util.Objects.equals(base, origin)) return;
                     ++guideCacheRevision;
                     guideWindows.evictAll();
                     guideWindows.put(from, candidate);
@@ -4134,16 +4189,26 @@ public final class MainActivity extends Activity {
                     nextProgramme = null;
                     if (player != null && playingLive && playingProgramme != null)
                         lookupNextProgramme(playingProgramme, tuneRevision);
-                    if (player == null || guideVisible) showGrid(from);
+                    if (guideVisible && screen == viewGeneration && requestId == guideWindowGeneration) showGrid(from);
                     else if (miniGuide != null) openMiniGuide();
-                    if (manual) channelManagementMessage(connection == null ? "Guide reloaded from ChannelCast Server."
-                        : updated == 0 ? "Guide is current. No alternate schedules were available." : "Future schedules updated.");
+                    if (manual) {
+                        String message = failed > 0 ? updated + " schedules updated. " + failed + " previous schedules kept."
+                            : connection == null ? "Guide reloaded from ChannelCast Server."
+                            : updated == 0 ? "Guide is current. No alternate schedules were available." : updated + " future schedules updated.";
+                        showGuideProgress(message);
+                        channelManagementMessage(message);
+                    }
                 });
             } catch (Exception error) {
-                logGuideFailure("refresh", kind, error);
+                logGuideFailure(operation + " stage=" + stage + " elapsedMs=" +
+                    (android.os.SystemClock.elapsedRealtime() - started) + " updated=" + result.updated() +
+                    " failed=" + result.failed() + " cachedMetadata=" + (connection != null) + " previousWindowRetained=true", kind, error);
                 runOnUiThread(() -> {
-                    if (manual && !isFinishing() && direct == connection && base.equals(origin) && requestId == guideWindowGeneration)
-                        showGuideRefreshFailure(error, kind, () -> replaceGuideWindow(id, order, true));
+                    guideRefreshRunning = false;
+                    if (manual && !isFinishing() && direct == connection && java.util.Objects.equals(base, origin)) {
+                        showGuideProgress(guideFailureMessage(error, kind));
+                        if (screen == viewGeneration) showGuideRefreshFailure(error, kind, () -> replaceGuideWindow(id, order, true));
+                    }
                 });
             }
         });
@@ -4174,12 +4239,16 @@ public final class MainActivity extends Activity {
         if (error instanceof DirectProvider.Rejected) {
             int code = ((DirectProvider.Rejected)error).status;
             if (code == 401 || code == 403) return name + " rejected access. Check the saved connection in Settings.";
+            return name + " returned HTTP " + code + " while reading library metadata.";
         }
         if (error instanceof GatewayRejected) return name + " returned HTTP " + ((GatewayRejected)error).status + ".";
         if (error instanceof java.net.SocketTimeoutException) return name + " took too long to respond.";
         if (error instanceof javax.net.ssl.SSLException) return name + " could not establish a trusted HTTPS connection.";
+        if (error instanceof android.database.sqlite.SQLiteException) return "The TV could not read or write its guide database.";
+        if (error instanceof org.json.JSONException) return "The guide or library metadata could not be read.";
+        if (error instanceof java.io.IOException) return "Could not connect to " + name + ". Check the saved address and network.";
         if (error instanceof IllegalStateException) return error.getMessage();
-        return "Could not load schedules from " + name + ". Check the saved connection and try again.";
+        return "ChannelCast could not generate the replacement guide. See Diagnostics for the failure stage.";
     }
 
     void showGuideRefreshFailure(Exception error, String kind, Runnable retry) {

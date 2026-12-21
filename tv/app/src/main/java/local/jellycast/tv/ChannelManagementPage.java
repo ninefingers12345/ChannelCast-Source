@@ -126,6 +126,10 @@ final class ChannelManagementPage extends Dialog {
         if (first != null) first.requestFocus();
     }
 
+    void refreshDetails() {
+        if (facts != null) context.setText(facts.get());
+    }
+
     @Override public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
         if (hasFocus && focused != null) {

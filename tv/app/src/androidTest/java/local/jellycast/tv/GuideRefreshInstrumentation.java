@@ -1,0 +1,177 @@
+package local.jellycast.tv;
+
+import android.app.Activity;
+import android.app.Instrumentation;
+import android.content.Context;
+import android.database.sqlite.SQLiteException;
+import android.os.Bundle;
+import org.json.JSONArray;
+import org.json.JSONObject;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+
+public final class GuideRefreshInstrumentation extends Instrumentation {
+    private String fixturePort;
+    @Override public void onCreate(Bundle arguments) {
+        super.onCreate(arguments);
+        fixturePort = arguments.getString("fixturePort", "");
+        start();
+    }
+
+    @Override public void onStart() {
+        Bundle report = new Bundle();
+        try {
+            verify("plex");
+            verify("jellyfin");
+            if (!fixturePort.isEmpty()) {
+                require(fixturePort.matches("3847[0-9]"), "Use a loopback fixture port.");
+                verifyCatalogue("plex");
+                verifyCatalogue("jellyfin");
+            }
+            report.putString("stream", "Guide refresh passed on Android for Plex and Jellyfin cached schedules" +
+                (fixturePort.isEmpty() ? "." : ", including failed catalogue authentication and empty catalogue responses."));
+            finish(Activity.RESULT_OK, report);
+        } catch (Exception | AssertionError failure) {
+            report.putString("stream", android.util.Log.getStackTraceString(failure));
+            finish(Activity.RESULT_CANCELED, report);
+        }
+    }
+
+    private void verify(String providerKind) throws Exception {
+        Context context = getTargetContext();
+        String connection = UUID.randomUUID().toString();
+        String channel = UUID.randomUUID().toString();
+        String other = UUID.randomUUID().toString();
+        List<DirectSchedule.Item> episodes = new ArrayList<>();
+        for (int i = 0; i < 23; i++) {
+            String series = i < 21 ? "100" : "200";
+            episodes.add(new DirectSchedule.Item(Integer.toString(i + 1), "Episode " + i,
+                series, "Show " + series, "|comedy|", "", "", "", 30000 + i * 1000, 0, 2020, 1, i + 1));
+        }
+        Map<String, DirectSchedule.Channel> channels = new LinkedHashMap<>();
+        channels.put(channel, new DirectSchedule.Channel(channel, "Mixed episodes", "TV genres", episodes));
+        channels.put(other, new DirectSchedule.Channel(other, "Second channel", "TV genres", episodes));
+        long now = System.currentTimeMillis();
+        long anchor = now - 1000;
+        long cycleDuration = channels.get(channel).duration();
+        DirectProvider provider = new DirectProvider(providerKind, "http://127.0.0.1:38479", "Fixture", "", "", "fixture", true);
+        try {
+            // There is no media server at this origin. Refresh must use the saved occurrences.
+            try (DirectGuide.Cache cache = new DirectGuide.Cache(context, connection)) {
+                cache.replace(episodes, channels, anchor, false, "fixture", new JSONObject());
+                cache.set("order:" + channel, "sequential");
+                cache.set("channel:" + channel, new JSONObject().put("favourite", true).toString());
+            }
+            DirectGuide guide = new DirectGuide(context, connection, provider);
+            try (DirectGuide.Cache cache = guide.cache) {
+                JSONArray before = guide.discoveryWindow(anchor, anchor + cycleDuration);
+                DirectGuide.ScheduleRefresh all = guide.refreshSchedules(null, null, (stage, done, total) -> {});
+                require(all.updated() == 2 && all.failed() == 0, "All channels must regenerate.");
+                JSONArray after = guide.discoveryWindow(anchor, anchor + cycleDuration);
+                verifyWindow(before, after, episodes.size(), anchor, cycleDuration);
+                require(guide.refreshSchedules(channel, "shuffle") == 1, "Single channel must regenerate.");
+                require(guide.refreshSchedules(channel, "sequential") == 1, "Repeated refresh must succeed.");
+                JSONArray saved = guide.discoveryWindow(anchor, anchor + cycleDuration);
+                verifyWindow(before, saved, episodes.size(), anchor, cycleDuration);
+                String history = cache.value("scheduleRefreshes", "");
+                cache.getWritableDatabase().execSQL("CREATE TRIGGER reject_refresh BEFORE INSERT ON settings " +
+                    "WHEN NEW.name = 'scheduleRefreshes' BEGIN SELECT RAISE(ABORT,'fixture failure'); END");
+                try {
+                    guide.refreshSchedules(channel, "shuffle");
+                    throw new AssertionError("Expected simulated SQLite write failure.");
+                } catch (SQLiteException expected) {
+                    require(history.equals(cache.value("scheduleRefreshes", "")), "Failed transaction changed saved rotations.");
+                    require("sequential".equals(guide.channelOrder(channel)), "Failed transaction changed channel rules.");
+                    verifyWindow(saved, guide.discoveryWindow(anchor, anchor + cycleDuration), episodes.size(), anchor, cycleDuration);
+                }
+            }
+            DirectGuide reopened = new DirectGuide(context, connection, provider);
+            try (DirectGuide.Cache cache = reopened.cache) {
+                require(reopened.ready(), "Saved guide must reopen.");
+                require(reopened.directory().getJSONObject(0).getBoolean("favourite"), "Favourite state must survive refresh.");
+                require("sequential".equals(reopened.channelOrder(channel)), "Channel order must survive refresh.");
+            }
+        } finally { context.deleteDatabase("jellycast-direct-" + connection + ".sqlite"); }
+    }
+
+    private void verifyCatalogue(String kind) throws Exception {
+        Context context = getTargetContext();
+        String connection = UUID.randomUUID().toString();
+        String origin = "http://127.0.0.1:" + fixturePort;
+        String user = "0000000000000000000000000000005a";
+        String token = kind.equals("plex") ? "fixture-plex-server" : "fixture-jellyfin-viewer-token";
+        DirectProvider provider = new DirectProvider(kind, origin, "Fixture", user, "guide-refresh-test", token, true);
+        JSONArray libraries = provider.libraries();
+        DirectSchedule.Settings settings = new DirectSchedule.Settings();
+        DirectGuide guide = new DirectGuide(context, connection, provider);
+        try (DirectGuide.Cache cache = guide.cache) {
+            setScanFault(origin, "temporary");
+            guide.refresh(libraries, settings);
+            require(guide.ready(), "Fixture catalogue did not generate schedules after a temporary HTTP failure.");
+            require(new JSONObject(cache.value("libraryCounts", "{}")).keys().hasNext(), "Expected scanned counts.");
+            JSONObject counts = new JSONObject(cache.value("libraryCounts", "{}"));
+            int largestLibrary = 0;
+            for (java.util.Iterator<String> ids = counts.keys(); ids.hasNext(); )
+                largestLibrary = Math.max(largestLibrary, counts.getInt(ids.next()));
+            require(largestLibrary >= 10, "Short upstream pages truncated the library.");
+            require(guide.refreshSchedules(null, null) > 0, "Generated schedules could not be refreshed.");
+            long now = System.currentTimeMillis();
+            String guideBefore = guide.discoveryWindow(now, now + 1).toString();
+            String signature = cache.value("catalogueSignature", "");
+            for (String mode : List.of("unauthorised", "empty")) {
+                setScanFault(origin, mode);
+                try {
+                    guide.refresh(libraries, settings);
+                    throw new AssertionError("Faulty fixture catalogue was accepted.");
+                } catch (DirectProvider.Rejected failure) {
+                    require(mode.equals("unauthorised") && failure.status == 401, "Expected an HTTP 401.");
+                } catch (IllegalStateException failure) {
+                    require(mode.equals("empty") && failure.getMessage().contains("no playable titles"), "Expected an empty catalogue failure.");
+                } finally { setScanFault(origin, ""); }
+                require(signature.equals(cache.value("catalogueSignature", "")) &&
+                    guideBefore.equals(guide.discoveryWindow(now, now + 1).toString()), "Failed sync replaced the saved guide.");
+            }
+            long nextWeek = now + 8 * DirectSchedule.DAY;
+            require(GuideWindowCheck.hasPlayable(guide.discoveryWindow(nextWeek, nextWeek + 1)),
+                "Guide stopped producing schedules after a week.");
+        } finally { context.deleteDatabase("jellycast-direct-" + connection + ".sqlite"); }
+    }
+
+    private static void setScanFault(String origin, String mode) throws Exception {
+        java.net.HttpURLConnection request = (java.net.HttpURLConnection)new java.net.URL(
+            origin + "/fixture-scan-fault?mode=" + mode).openConnection();
+        try {
+            request.setRequestMethod("POST");
+            request.setConnectTimeout(5000);
+            request.setReadTimeout(5000);
+            require(request.getResponseCode() == 200, "Could not configure the fixture.");
+        } finally { request.disconnect(); }
+    }
+
+    private static void verifyWindow(JSONArray before, JSONArray after, int expected, long start, long duration) throws Exception {
+        require(before.length() == 2 && after.length() == 2, "Expected two channels.");
+        for (int channel = 0; channel < after.length(); channel++) {
+            JSONArray oldLineup = before.getJSONObject(channel).getJSONArray("programmes");
+            JSONArray lineup = after.getJSONObject(channel).getJSONArray("programmes");
+            require(lineup.length() == expected, "Refresh changed the number of occurrences.");
+            require(lineup.getJSONObject(0).getString("itemId").equals(oldLineup.getJSONObject(0).getString("itemId")),
+                "Refresh changed the on-air programme.");
+            long previousEnd = start;
+            java.util.Set<String> items = new java.util.HashSet<>();
+            for (int i = 0; i < lineup.length(); i++) {
+                JSONObject airing = lineup.getJSONObject(i);
+                require(airing.getLong("startsAt") == previousEnd, "Refresh introduced a gap or overlap.");
+                previousEnd = airing.getLong("endsAt");
+                items.add(airing.getString("itemId"));
+            }
+            require(items.size() == expected && previousEnd == start + duration, "Refresh lost episodes or changed duration.");
+        }
+    }
+
+    private static void require(boolean condition, String message) {
+        if (!condition) throw new AssertionError(message);
+    }
+}

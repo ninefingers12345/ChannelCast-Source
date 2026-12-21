@@ -17,7 +17,9 @@ param(
     [switch]$CheckStartup,
     [switch]$CheckBackdrops,
     [switch]$CheckGuideRecovery,
-    [switch]$CheckInterruptedRefresh
+    [switch]$CheckInterruptedRefresh,
+    [ValidateSet('local.channelcast.tv','local.channelcast.tv.beta')]
+    [string]$Package = 'local.channelcast.tv'
 )
 $ErrorActionPreference = 'Stop'
 $adb = Join-Path $env:ANDROID_HOME 'platform-tools/adb.exe'
@@ -53,9 +55,9 @@ try {
     $initialScans = @((Invoke-RestMethod $eventsUrl) | Where-Object { $_ -eq 'plex-scan' }).Count
     if ($Baseline) { TV install -r -d $Apk }
     else { TV install -r $Apk }
-    TV shell am force-stop local.channelcast.tv
+    TV shell am force-stop $Package
     TV logcat -c
-    TV shell am start -W -n local.channelcast.tv/local.jellycast.tv.MainActivity --ez jellycast.preview false --ez jellycast.setup true --es jellycast.plexFixture "http://127.0.0.1:$FixturePort" | Out-Null
+    TV shell am start -W -n "$Package/local.jellycast.tv.MainActivity" --ez jellycast.preview false --ez jellycast.setup true --es jellycast.plexFixture "http://127.0.0.1:$FixturePort" | Out-Null
     $provider = if ($Plex) { 'Plex' } else { 'Jellyfin' }
     $connect = Find "//node[@text='Connect to $provider']"
     Screenshot 'JellyCast-direct-welcome.png'
@@ -202,9 +204,9 @@ try {
     if (@((Invoke-RestMethod $eventsUrl) | Where-Object { $_ -eq 'media' }).Count -ne $initialMedia) {
         throw 'Browsing initiated upstream playback.'
     }
-    TV shell am force-stop local.channelcast.tv
+    TV shell am force-stop $Package
     TV reverse --remove "tcp:$FixturePort" | Out-Null
-    TV shell am start -W -n local.channelcast.tv/local.jellycast.tv.MainActivity --ez jellycast.preview false | Out-Null
+    TV shell am start -W -n "$Package/local.jellycast.tv.MainActivity" --ez jellycast.preview false | Out-Null
     $null = Find "//node[@text='$guideChannel']"
     TV reverse "tcp:$FixturePort" "tcp:$FixturePort" | Out-Null
     TV shell input keyevent KEYCODE_DPAD_RIGHT KEYCODE_DPAD_CENTER
@@ -273,9 +275,9 @@ try {
     if (!$window.Success -or [long]$window.Groups[4].Value -le [long]$window.Groups[3].Value) {
         throw 'Guide Back did not retain the direct player and playback position.'
     }
-    TV shell am force-stop local.channelcast.tv
+    TV shell am force-stop $Package
     TV logcat -c
-    TV shell am start -W -n local.channelcast.tv/local.jellycast.tv.MainActivity --ez jellycast.preview false | Out-Null
+    TV shell am start -W -n "$Package/local.jellycast.tv.MainActivity" --ez jellycast.preview false | Out-Null
     $null = Find "//node[@text='ChannelCast']"
     $timer = [Diagnostics.Stopwatch]::StartNew()
     do {
@@ -301,8 +303,17 @@ try {
             }
             throw "Could not reach $name"
         }
+        $scanEvent = if ($Plex) { 'plex-scan' } else { 'scan' }
+        $scanCount = @((Invoke-RestMethod $eventsUrl) | Where-Object { $_ -eq $scanEvent }).Count
+        Invoke-RestMethod -Method Post "http://127.0.0.1:$FixturePort/fixture-scan-fault?mode=unauthorised" | Out-Null
         MenuAction 'Refresh entire guide'
-        Start-Sleep -Seconds 2
+        $null = Find "//node[contains(@text,'future schedules updated')]"
+        MenuAction 'Refresh current channel schedule'
+        $null = Find "//node[contains(@text,'1 future schedules updated')]"
+        if (@((Invoke-RestMethod $eventsUrl) | Where-Object { $_ -eq $scanEvent }).Count -ne $scanCount) {
+            throw 'Schedule-only refresh contacted the media library.'
+        }
+        TV shell input keyevent KEYCODE_DPAD_UP
         Invoke-RestMethod -Method Post "http://127.0.0.1:$FixturePort/fixture-scan-fault?mode=empty" | Out-Null
         MenuAction 'Synchronise media library'
         $null = Find "//node[contains(@text,'no playable titles')]"
@@ -336,16 +347,16 @@ try {
                 throw 'Could not interrupt a request that had entered the fixture.'
             }
         }
-        TV shell am force-stop local.channelcast.tv
+        TV shell am force-stop $Package
         if ($CheckInterruptedRefresh) { TV reverse --remove "tcp:$FixturePort" | Out-Null }
         Invoke-RestMethod -Method Post "http://127.0.0.1:$FixturePort/fixture-scan-fault?mode=" | Out-Null
-        TV shell am start -W -n local.channelcast.tv/local.jellycast.tv.MainActivity --ez jellycast.preview false | Out-Null
+        TV shell am start -W -n "$Package/local.jellycast.tv.MainActivity" --ez jellycast.preview false | Out-Null
         $null = Find "//node[@text='Action Movies']"
         if ($CheckInterruptedRefresh) { TV reverse "tcp:$FixturePort" "tcp:$FixturePort" | Out-Null }
         "$provider retained playback during refresh and kept the populated guide after an empty library sync and restart."
     }
     "$provider sign-in, library selection, automatic channels, offline guide restore, original streaming and guide Back passed."
 } finally {
-    TV shell am force-stop local.channelcast.tv
+    TV shell am force-stop $Package
     TV reverse --remove "tcp:$FixturePort"
 }

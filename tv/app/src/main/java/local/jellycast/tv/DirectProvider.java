@@ -574,21 +574,37 @@ final class DirectProvider {
         pages(path, plex, accept, null, "");
     }
 
+    private JSONObject cataloguePage(String path) throws Exception {
+        try {
+            return get(path);
+        } catch (Rejected failure) {
+            if (failure.status != 502 && failure.status != 503 && failure.status != 504) throw failure;
+        } catch (java.net.SocketTimeoutException temporary) {
+            // One retry is safe for this read-only metadata request.
+        }
+        Thread.sleep(250);
+        return get(path);
+    }
+
     private void pages(String path, boolean plex, Row accept, Progress progress, String stage) throws Exception {
-        for (int offset = 0; offset < MAX_ITEMS; offset += PAGE_SIZE) {
+        for (int offset = 0; offset < MAX_ITEMS; ) {
             String separator = path.contains("?") ? "&" : "?";
             String paging = plex ? "X-Plex-Container-Start=" + offset + "&X-Plex-Container-Size=" + PAGE_SIZE :
                 "startIndex=" + offset + "&limit=" + PAGE_SIZE;
-            JSONObject data = get(path + separator + paging);
+            JSONObject data = cataloguePage(path + separator + paging);
             JSONObject container = plex ? data.optJSONObject("MediaContainer") : data;
+            if (container == null) throw new org.json.JSONException("Missing media catalogue.");
             JSONArray rows = array(container, plex ? "Metadata" : "Items");
+            int total = container.optInt(plex ? "totalSize" : "TotalRecordCount", -1);
+            if (rows.length() == 0 && total > offset)
+                throw new IllegalStateException("The media server stopped partway through the catalogue. Saved schedules were kept.");
+            if (rows.length() > MAX_ITEMS - offset)
+                throw new IllegalStateException("The selected library exceeds the catalogue limit.");
             for (int i = 0; i < rows.length(); i++) accept.accept(rows.getJSONObject(i));
-            int total = container == null ? -1 : container.optInt(plex ? "totalSize" : "TotalRecordCount", -1);
-            if (progress != null) {
-                int done = offset + rows.length();
-                progress.update(total > 0 ? stage : stage + " · " + done + " retrieved", done, Math.max(0,total));
-            }
-            if (rows.length() < PAGE_SIZE || (total >= 0 && offset + rows.length() >= total)) return;
+            offset += rows.length();
+            if (progress != null)
+                progress.update(total > 0 ? stage : stage + " · " + offset + " retrieved", offset, Math.max(0,total));
+            if (total >= 0 ? offset >= total : rows.length() < PAGE_SIZE) return;
         }
         throw new IllegalStateException("The selected library exceeds the catalogue limit.");
     }

@@ -24,6 +24,23 @@ public final class DirectScheduleCheck {
         return ids;
     }
     public static void main(String[] args) {
+        List<DirectSchedule.Item> unevenEpisodes = new ArrayList<>();
+        for (int i = 0; i < 1100; i++) unevenEpisodes.add(item("long-" + i, "long", "", 1700000 + i));
+        for (int i = 0; i < 4; i++) unevenEpisodes.add(item("short-" + i, "short", "", 1600000 + i));
+        long duration = unevenEpisodes.stream().mapToLong(row -> row.duration).sum();
+        for (String order : Arrays.asList("shuffle", "sequential", "chronological", "source", "random")) {
+            List<DirectSchedule.Item> complete = DirectSchedule.rotateFullSchedule(new ArrayList<>(unevenEpisodes), true, order, 42);
+            check(complete.size() == unevenEpisodes.size() && new java.util.HashSet<>(complete).containsAll(unevenEpisodes) &&
+                complete.stream().mapToLong(row -> row.duration).sum() == duration,
+                "Refreshing a saved schedule must retain every occurrence and its duration for " + order);
+        }
+        check(DirectSchedule.rotate(new ArrayList<>(unevenEpisodes), true, "shuffle", 42).size() != unevenEpisodes.size(),
+            "Reproduce the old sampler changing the length of an uneven saved lineup.");
+        List<DirectSchedule.Item> expanded = List.of(unevenEpisodes.get(0), unevenEpisodes.get(1100), unevenEpisodes.get(1101));
+        check(DirectSchedule.rotate(new ArrayList<>(expanded), true, "shuffle", 42).size() > expanded.size(),
+            "Reproduce the old sampler expanding a suffix and overrunning its bounds.");
+        check(DirectSchedule.rotateFullSchedule(new ArrayList<>(expanded), true, "shuffle", 42).size() == expanded.size(),
+            "Refresh keeps the existing suffix length.");
         long now = 200 * DirectSchedule.DAY;
         DirectSchedule.Settings defaults = new DirectSchedule.Settings();
         List<DirectSchedule.Item> series = new ArrayList<>();

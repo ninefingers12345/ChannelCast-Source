@@ -966,18 +966,57 @@ final class DirectGuide {
         return saved.isEmpty() ? defaultOrder : saved;
     }
 
+    record ScheduleRefresh(int updated, int failed) {}
+
     synchronized int refreshSchedules(String onlyChannel, String order) throws org.json.JSONException {
+        ScheduleRefresh result = refreshSchedules(onlyChannel, order, (stage, completed, total) -> {});
+        if (result.failed() != 0 && result.updated() == 0)
+            throw new IllegalStateException("Replacement scheduling failed. The saved schedules were kept.");
+        return result.updated();
+    }
+
+    synchronized ScheduleRefresh refreshSchedules(String onlyChannel, String order, DirectProvider.Progress progress)
+            throws org.json.JSONException {
         if (!ready()) throw new IllegalStateException("No saved schedules are available. Use Recover programme guide.");
         JSONObject refreshes = scheduleRefreshes();
-        int updated = 0;
+        int updated = 0, failed = 0, processed = 0;
+        int total = onlyChannel == null ? channels.size() : 1;
         long elapsed = Math.max(0, System.currentTimeMillis() - anchor);
         for (Map.Entry<String, DirectSchedule.Channel> pair : channels.entrySet()) {
             String id = pair.getKey();
             DirectSchedule.Channel base = pair.getValue();
             int size = base.lineup.size();
-            if (size < 2 || onlyChannel != null && !onlyChannel.equals(id)) continue;
+            if (onlyChannel != null && !onlyChannel.equals(id)) continue;
+            progress.update("Generating channel schedules", ++processed, total);
+            if (size < 2) continue;
+            try {
+                refreshSchedule(id, base, elapsed, order, refreshes);
+                updated++;
+            } catch (org.json.JSONException | IllegalStateException | IndexOutOfBoundsException invalid) {
+                failed++;
+                android.util.Log.w("JellyCastGuide", "Retained channel schedule: " + invalid.getClass().getSimpleName());
+            }
+        }
+        if (updated != 0) {
+            progress.update("Saving channel schedules", processed, total);
+            SQLiteDatabase db = cache.getWritableDatabase();
+            db.beginTransaction();
+            try {
+                cache.set("scheduleRefreshes", refreshes.toString());
+                if (onlyChannel != null && order != null) cache.set("order:" + onlyChannel, order);
+                db.setTransactionSuccessful();
+            } finally { db.endTransaction(); }
+        }
+        return new ScheduleRefresh(updated, failed);
+    }
+
+    private void refreshSchedule(String id, DirectSchedule.Channel base, long elapsed, String order, JSONObject refreshes)
+            throws org.json.JSONException {
+            int size = base.lineup.size();
             long cycle = elapsed / base.duration();
-            JSONArray history = DirectProvider.array(refreshes, id);
+            JSONArray savedHistory = DirectProvider.array(refreshes, id);
+            JSONArray history = new JSONArray();
+            for (int i = 0; i < savedHistory.length(); i++) history.put(savedHistory.getJSONObject(i));
             DirectSchedule.Channel current = refreshedRotation(base, cycle, history);
             int shift = current == base ? base.shift(cycle, varyCycles) : 0;
             int cut = current.at(elapsed % base.duration(), shift) + 1;
@@ -988,7 +1027,8 @@ final class DirectGuide {
                 history.remove(history.length() - 1);
             }
             // Preserve the past occurrence mapping and replace the untouched suffix.
-            history.put(DirectProvider.json("cycle", cycle, "cut", cut, "order", order == null ? channelOrder(id) : order, "seed",
+            history.put(DirectProvider.json("cycle", cycle, "cut", cut, "complete", true,
+                "order", order == null ? channelOrder(id) : order, "seed",
                 java.util.concurrent.ThreadLocalRandom.current().nextLong()));
             DirectSchedule.Channel candidate = refreshedRotation(base, cycle, history);
             if (candidate.lineup.size() != size || candidate.duration() != base.duration())
@@ -998,18 +1038,6 @@ final class DirectGuide {
             while (keep + 1 < history.length() && history.optJSONObject(keep + 1).optLong("cycle") < oldestCycle) keep++;
             while (keep-- > 0) history.remove(0);
             refreshes.put(id, history);
-            updated++;
-        }
-        if (updated != 0) {
-            SQLiteDatabase db = cache.getWritableDatabase();
-            db.beginTransaction();
-            try {
-                cache.set("scheduleRefreshes", refreshes.toString());
-                if (onlyChannel != null && order != null) cache.set("order:" + onlyChannel, order);
-                db.setTransactionSuccessful();
-            } finally { db.endTransaction(); }
-        }
-        return updated;
     }
 
     private DirectSchedule.Channel refreshedRotation(DirectSchedule.Channel channel, long cycle, JSONArray history) {
@@ -1029,8 +1057,18 @@ final class DirectGuide {
             if (size - cut < 2) continue;
             java.util.List<DirectSchedule.Item> suffix = items.subList(cut, size);
             String order = event.optString("order", "shuffle");
-            java.util.List<DirectSchedule.Item> next = DirectSchedule.rotate(new java.util.ArrayList<>(suffix),
-                items.get(0).tv(), order, event.optLong("seed") ^ cycle);
+            long seed = event.optLong("seed") ^ cycle;
+            java.util.List<DirectSchedule.Item> next = event.optBoolean("complete") ?
+                DirectSchedule.rotateFullSchedule(new java.util.ArrayList<>(suffix), items.get(0).tv(), order, seed) :
+                DirectSchedule.rotate(new java.util.ArrayList<>(suffix), items.get(0).tv(), order, seed);
+            // Legacy rotations sampled episodes to form a channel and can change the suffix length or duration.
+            if (next.size() != suffix.size()) continue;
+            if (!event.optBoolean("complete")) {
+                long duration = 0;
+                for (int index = 0; index < next.size(); index++)
+                    duration += next.get(index).duration - suffix.get(index).duration;
+                if (duration != 0) continue;
+            }
             if ("source".equals(order) && "Playlist".equals(channel.category)) {
                 java.util.Map<String, Integer> sourceRank = new java.util.HashMap<>();
                 for (int index = 0; index < size; index++) sourceRank.put(channel.lineup.get(index).id, size + index);

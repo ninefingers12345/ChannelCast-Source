@@ -825,25 +825,41 @@ final class DirectSetup {
         });
     }
 
+    boolean isRefreshing() { return refreshing; }
+
     private void syncLibraries(DirectGuide guide, JSONArray choice, boolean manual) {
-        if (refreshing || !activity.usesDirect(guide)) return;
+        if (!activity.usesDirect(guide)) return;
+        if (refreshing || activity.guideRefreshRunning()) {
+            if (manual) notify("A guide or library update is already running.");
+            return;
+        }
         refreshing = true;
-        if (manual) notify("Synchronising media libraries…");
+        if (manual) activity.showGuideProgress("Checking for library updates…");
         sync.execute(() -> {
             try {
-                guide.refresh(choice == null ? libraries(guide) : choice, settings(guide));
+                guide.refresh(choice == null ? libraries(guide) : choice, settings(guide), (stage, complete, total) -> {
+                    if (manual && (complete == 0 || complete == total || complete % 100 == 0))
+                        activity.runOnUiThread(() -> {
+                            if (activity.usesDirect(guide)) activity.showGuideProgress(stage);
+                        });
+                });
                 if (choice != null) guide.cache.set("libraries", choice.toString());
                 activity.runOnUiThread(() -> {
                     refreshing = false;
                     activity.directUpdated(guide);
-                    if (manual) notify("Libraries synchronised.");
+                    if (manual && activity.usesDirect(guide)) {
+                        activity.showGuideProgress("Libraries synchronised.");
+                        notify("Libraries synchronised.");
+                    }
                 });
             } catch (Exception error) {
                 activity.runOnUiThread(() -> {
                     refreshing = false;
                     activity.logGuideFailure("sync", guide.provider.kind, error);
-                    if (manual && activity.usesDirect(guide)) activity.showGuideRefreshFailure(error, guide.provider.kind,
-                        () -> syncLibraries(guide, choice, true));
+                    if (manual && activity.usesDirect(guide)) {
+                        activity.showGuideProgress(activity.guideFailureMessage(error, guide.provider.kind));
+                        activity.showGuideRefreshFailure(error, guide.provider.kind, () -> syncLibraries(guide, choice, true));
+                    }
                 });
             }
         });
