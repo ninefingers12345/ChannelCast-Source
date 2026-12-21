@@ -1010,11 +1010,17 @@ final class DirectProvider {
         String parentArt = !item.tv() ? "" : plex() ? plexBackdrop(field(data, "grandparentArt")) :
             jellyfinBackdrop(field(data, "ParentBackdropItemId"), array(data, "ParentBackdropImageTags").optString(0));
         JSONArray cast = expanded ? principalCast(data) : new JSONArray();
-        if (expanded && cast.length() == 0 && item.tv()) {
+        String scores = plex() ? plexReviewScores(data) : "";
+        boolean seriesScores = false;
+        if (expanded && item.tv() && (cast.length() == 0 || plex() && scores.isEmpty())) {
             try {
                 JSONObject parent = plex() ? array(get("/library/metadata/" + item.series).optJSONObject("MediaContainer"),
                     "Metadata").optJSONObject(0) : get("/Items/" + item.series + "?userId=" + encode(user));
-                cast = principalCast(parent);
+                if (cast.length() == 0) cast = principalCast(parent);
+                if (plex() && scores.isEmpty()) {
+                    scores = plexReviewScores(parent);
+                    seriesScores = !scores.isEmpty();
+                }
             } catch (Exception ignored) { }
         }
         List<String> directors = new ArrayList<>();
@@ -1029,7 +1035,7 @@ final class DirectProvider {
         }
         return json("title",item.title,"series",item.seriesTitle,"season",item.season,"episode",item.episode,
             "rating",item.rating,"year",item.year,"summary",summary,"durationMs",item.duration,
-            "genres",item.genres.replaceAll("[|]+", " ").trim(),"cast",cast,"director",android.text.TextUtils.join(", ", directors),"reviewScores",plexReviewScores(plex() ? data : null),
+            "genres",item.genres.replaceAll("[|]+", " ").trim(),"cast",cast,"director",android.text.TextUtils.join(", ", directors),"reviewScores",scores,"seriesScores",seriesScores,
             "mediaType",item.tv() ? "episode" : "movie",
             "backdrop",art,"parentBackdrop",parentArt,"backdropSeries",item.tv() ? item.series : "",
             "resolution",item.tv() ? "" : movieResolution(data == null ? new JSONObject() : data));

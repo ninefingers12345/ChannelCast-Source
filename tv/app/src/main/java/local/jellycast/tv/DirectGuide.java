@@ -1186,9 +1186,9 @@ final class DirectGuide {
                 String scores = details.optString("reviewScores");
                 if (scores.isEmpty()) details.put("reviewScores", item.reviewScores);
                 if ((!summary.isEmpty() && !summary.equals(item.summary)) ||
-                        (!scores.isEmpty() && !scores.equals(item.reviewScores))) {
+                        (!scores.isEmpty() && !details.optBoolean("seriesScores") && !scores.equals(item.reviewScores))) {
                     if (!summary.isEmpty()) item.summary = summary;
-                    if (!scores.isEmpty()) item.reviewScores = scores;
+                    if (!scores.isEmpty() && !details.optBoolean("seriesScores")) item.reviewScores = scores;
                     ContentValues values = new ContentValues();
                     values.put("body", mediaBody(item));
                     cache.getWritableDatabase().update("media", values, "id = ?", new String[]{item.id});

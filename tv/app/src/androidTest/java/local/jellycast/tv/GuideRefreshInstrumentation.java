@@ -55,7 +55,8 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
     private void verifyWhatsOnViewport() throws Exception {
         long now = System.currentTimeMillis();
         JSONObject programme = new JSONObject().put("id", "programme").put("title", "Fixture programme")
-            .put("startsAt", now - 1000).put("endsAt", now + 60000);
+            .put("startsAt", now - 1000).put("endsAt", now + 60000)
+            .put("reviewScores", "IMDb 8.2/10 | Rotten Tomatoes 93%");
         JSONArray channels = new JSONArray().put(new JSONObject().put("id", "channel").put("name", "Fixture TV")
             .put("programmes", new JSONArray().put(programme)));
         android.content.Intent intent = new android.content.Intent(getTargetContext(), MainActivity.class)
@@ -101,6 +102,13 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             runOnMainSync(() -> page[0].dispatchKeyEvent(new android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN,
                 android.view.KeyEvent.KEYCODE_DPAD_UP)));
             require(expanded[0] == 1, "Second Up must expand the banner details.");
+            ArrayList<android.view.View> imdb = new ArrayList<>(), tomatoes = new ArrayList<>();
+            runOnMainSync(() -> {
+                android.view.View decor = page[0].getWindow().getDecorView();
+                decor.findViewsWithText(imdb, "IMDb 8.2/10", android.view.View.FIND_VIEWS_WITH_CONTENT_DESCRIPTION);
+                decor.findViewsWithText(tomatoes, "Rotten Tomatoes 93%", android.view.View.FIND_VIEWS_WITH_CONTENT_DESCRIPTION);
+            });
+            require(imdb.size() == 1 && tomatoes.size() == 1, "Show both attributed review badges.");
             runOnMainSync(() -> {
                 page[0].dispatchKeyEvent(new android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN,
                     android.view.KeyEvent.KEYCODE_DPAD_DOWN));

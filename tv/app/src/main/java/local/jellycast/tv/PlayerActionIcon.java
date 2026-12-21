@@ -12,6 +12,7 @@ final class PlayerActionIcon extends Drawable {
     static final int SERVER = 12;
     static final int FAVOURITE = 13;
     static final int DOWN = 14;
+    static final int TOMATO = 15;
 
     private final int icon;
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -101,6 +102,11 @@ final class PlayerActionIcon extends Drawable {
             case FAVOURITE:
                 line(canvas, 12, 3, 15, 9, 22, 10, 17, 15, 18, 22, 12, 19,
                     6, 22, 7, 15, 2, 10, 9, 9, 12, 3);
+                break;
+            case TOMATO:
+                canvas.drawOval(3, 8, 21, 21, paint);
+                line(canvas, 12, 11, 8, 6, 12, 8, 15, 4);
+                line(canvas, 12, 8, 17, 7, 14, 11);
                 break;
             case DOWN:
                 line(canvas, 5, 9, 12, 16, 19, 9);

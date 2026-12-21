@@ -116,6 +116,19 @@ async function imageData(source, path, limit) {
     }
 }
 
+function plexReviewScores(item) {
+    const imdb = 'imdb://image.rating';
+    const tomato = image => /^rottentomatoes:\/\/image\.rating\.(ripe|rotten)$/.test(image ?? '');
+    const valid = value => value != null && value !== '' && Number.isFinite(Number(value)) && Number(value) >= 0 && Number(value) <= 10;
+    const ratings = Array.isArray(item?.Rating) ? item.Rating : [];
+    const audience = ratings.find(row => row?.image === imdb && valid(row.value))?.value ??
+        (item?.audienceRatingImage === imdb ? item.audienceRating : item?.ratingImage === imdb ? item.rating : undefined);
+    const critics = ratings.find(row => row?.type === 'critic' && tomato(row.image) && valid(row.value))?.value ??
+        (tomato(item?.ratingImage) ? item.rating : undefined);
+    return [valid(audience) ? 'IMDb ' + Number(audience).toFixed(1) + '/10' : '',
+        valid(critics) ? 'Rotten Tomatoes ' + Math.round(Number(critics) * 10) + '%' : ''].filter(Boolean).join(' | ');
+}
+
 function principalCast(item) {
     return (item?.People ?? item?.Role ?? []).filter(person => (!person.Type || person.Type === 'Actor') &&
         typeof (person.Name ?? person.tag) === 'string').slice(0, 5);
@@ -1078,12 +1091,18 @@ export function gateway({ upstream, token, key, provider = 'plex', extraSources 
                     let summary = text(item.Overview ?? item.summary) || occurrence.summary;
                     const parentId = item.SeriesId ?? item.grandparentRatingKey;
                     let cast = programme[4].endsWith('=2') ? principalCast(item) : undefined;
-                    if ((!summary || cast?.length === 0) && typeof parentId === 'string' && source.id.test(parentId)) {
+                    let reviewScores = cast && !source.jellyfin ? plexReviewScores(item) : '';
+                    let seriesScores = false;
+                    if ((!summary || cast?.length === 0 || cast && !source.jellyfin && !reviewScores) && typeof parentId === 'string' && source.id.test(parentId)) {
                         try {
                             const parent = source.jellyfin ? await source.jellyfin.programmeDetails(parentId) :
                                 (await source.metadata('/library/metadata/' + parentId)).Metadata?.[0];
                             summary ||= text(parent?.Overview ?? parent?.summary);
                             if (cast?.length === 0) cast = principalCast(parent);
+                            if (cast && !source.jellyfin && !reviewScores) {
+                                reviewScores = plexReviewScores(parent);
+                                seriesScores = Boolean(reviewScores);
+                            }
                         } catch {}
                     }
                     return json(200, {
@@ -1094,7 +1113,7 @@ export function gateway({ upstream, token, key, provider = 'plex', extraSources 
                         year: item.ProductionYear ?? item.year,
                         rating: text(item.OfficialRating ?? item.contentRating),
                         summary,
-                        ...(cast ? { cast: await castDetails(source, cast), durationMs: occurrence.durationMs,
+                        ...(cast ? { cast: await castDetails(source, cast), durationMs: occurrence.durationMs, reviewScores, seriesScores,
                             director: /^movie$/i.test(item.Type ?? item.type ?? '') ? (item.Director?.map(person => person.tag) ??
                                 item.People?.filter(person => person.Type === 'Director').map(person => person.Name) ?? [])
                                 .filter(Boolean).join(', ') : undefined,

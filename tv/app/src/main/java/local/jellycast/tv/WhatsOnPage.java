@@ -46,6 +46,7 @@ final class WhatsOnPage extends Dialog {
     private ImageView backdrop;
     private ScrollView pageScroll;
     private LinearLayout expanded;
+    private View detailsShade;
     private boolean closingDetails, consumedDetailsDown;
     private FrameLayout banner;
     private LinearLayout spotlight;
@@ -381,7 +382,18 @@ final class WhatsOnPage extends Dialog {
         expandedCard = card;
         overlay.setOrientation(LinearLayout.HORIZONTAL);
         overlay.setFocusableInTouchMode(true);
-        overlay.setBackground(TvTheme.panel(getContext(), TvTheme.tint(TvTheme.background(), 0xe2), 0, 10));
+        View shade = new View(getContext());
+        detailsShade = shade;
+        int background = TvTheme.background();
+        shade.setBackground(new android.graphics.drawable.LayerDrawable(new android.graphics.drawable.Drawable[]{
+            new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
+                new int[]{TvTheme.tint(background, 0xf4), TvTheme.tint(background, 0x9c), TvTheme.tint(background, 0xa8)}),
+            new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{TvTheme.transparent(), TvTheme.tint(background, 0x16), background})
+        }));
+        shade.setAlpha(0f);
+        banner.addView(shade, banner.indexOfChild(spotlight) - 2, new FrameLayout.LayoutParams(-1, -1));
+        shade.animate().alpha(1f).setDuration(180).start();
         overlay.setPadding(dp(16), dp(10), dp(16), dp(10));
         LinearLayout content = new LinearLayout(getContext());
         content.setOrientation(LinearLayout.VERTICAL);
@@ -418,6 +430,8 @@ final class WhatsOnPage extends Dialog {
             if (!facts.isEmpty()) caption(android.text.TextUtils.join("  ·  ", facts), 14, TvTheme.secondary(), 1, content);
             String director = data.optString("director");
             if (!director.isEmpty() && episode.isEmpty()) caption("Directed by " + director, 15, TvTheme.primary(), 1, content);
+            String scores = data.optString("reviewScores", entry.optString("reviewScores"));
+            addReviewBadges(content, scores, data.optBoolean("seriesScores", entry.optBoolean("seriesScores")));
             String description = data.optString("summary", entry.optString("summary")).trim();
             if (!description.isEmpty()) {
                 TextView synopsis = text(description, 16, TvTheme.primary());
@@ -476,6 +490,48 @@ final class WhatsOnPage extends Dialog {
         });
     }
 
+    private static final java.util.regex.Pattern REVIEW_SCORE = java.util.regex.Pattern.compile(
+        "(IMDb) ([0-9]+(?:\\.[0-9]+)?)/10|(Rotten Tomatoes) ([0-9]+)%");
+
+    private void addReviewBadges(LinearLayout content, String scores, boolean seriesScores) {
+        java.util.regex.Matcher matcher = REVIEW_SCORE.matcher(scores);
+        LinearLayout badges = new LinearLayout(getContext());
+        badges.setGravity(Gravity.CENTER_VERTICAL);
+        badges.setPadding(0, dp(6), 0, dp(2));
+        while (matcher.find()) {
+            boolean imdb = matcher.group(1) != null;
+            String name = imdb ? "IMDb" : "Rotten Tomatoes";
+            String score = imdb ? matcher.group(2) + "/10" : matcher.group(4) + "%";
+            int color = imdb ? 0xfff5c518 : 0xffec4a43;
+            LinearLayout badge = new LinearLayout(getContext());
+            badge.setGravity(Gravity.CENTER_VERTICAL);
+            badge.setPadding(dp(7), dp(3), dp(9), dp(3));
+            badge.setBackground(TvTheme.panel(getContext(), TvTheme.surface(), TvTheme.tint(color, 0x95), 7));
+            TextView icon = text(imdb ? "★" : "", 13, color);
+            if (!imdb) icon.setCompoundDrawables(themedIcon(PlayerActionIcon.TOMATO, 15, color), null, null, null);
+            icon.setPadding(0, 0, dp(5), 0);
+            badge.addView(icon);
+            TextView label = text(name, 11, color);
+            label.setTypeface(TvTheme.MEDIUM);
+            badge.addView(label);
+            TextView value = text(score, 13, TvTheme.primary());
+            value.setTypeface(TvTheme.MEDIUM);
+            value.setPadding(dp(7), 0, 0, 0);
+            badge.addView(value);
+            badge.setContentDescription(name + " " + score + (seriesScores ? ", series score" : ""));
+            badge.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+            for (int index = 0; index < badge.getChildCount(); index++)
+                badge.getChildAt(index).setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            LinearLayout.LayoutParams bounds = new LinearLayout.LayoutParams(-2, -2);
+            bounds.setMarginEnd(dp(7));
+            badges.addView(badge, bounds);
+        }
+        if (badges.getChildCount() > 0) {
+            if (seriesScores) badges.addView(text("Series", 11, TvTheme.secondary()));
+            content.addView(badges);
+        }
+    }
+
     @Override public boolean dispatchKeyEvent(android.view.KeyEvent event) {
         int key = event.getKeyCode();
         if (key == android.view.KeyEvent.KEYCODE_DPAD_DOWN && consumedDetailsDown) {
@@ -506,8 +562,12 @@ final class WhatsOnPage extends Dialog {
         closingDetails = true;
         LinearLayout outgoing = expanded;
         spotlight.animate().alpha(1f).setDuration(160).start();
+        View outgoingShade = detailsShade;
+        outgoingShade.animate().alpha(0f).setDuration(160).start();
         outgoing.animate().alpha(0f).setDuration(160).withEndAction(() -> {
             banner.removeView(outgoing);
+            banner.removeView(outgoingShade);
+            detailsShade = null;
             expanded = null;
             closingDetails = false;
         }).start();
