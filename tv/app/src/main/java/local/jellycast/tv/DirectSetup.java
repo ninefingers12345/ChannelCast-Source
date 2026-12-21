@@ -695,6 +695,7 @@ final class DirectSetup {
             else activity.directUpdated(guide);
             panel.onBackPressed();
         });
+        if (!channel.optBoolean("generated", true)) return;
         panel.row("Edit programmes", () -> openGeneratedSelection(panel, guide, channel, null));
         panel.row("Add programmes from library", () -> panel.open("Find compatible programmes", () -> {
             EditText query = new EditText(activity);
