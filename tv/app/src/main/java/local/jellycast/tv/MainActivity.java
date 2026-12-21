@@ -2253,6 +2253,18 @@ public final class MainActivity extends Activity {
                         bounds.leftMargin = left;
                         bounds.topMargin = dp(1);
                         programmes.addView(tile, bounds);
+                        JSONObject following = entries.optJSONObject(j + 1);
+                        if (!television && following != null && !televisionProgramme(following) &&
+                            entry.optLong("endsAt") == following.optLong("startsAt") && right - left > dp(2) &&
+                            entry.optLong("endsAt") < to) {
+                            View divider = new View(this);
+                            divider.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+                            divider.setBackgroundColor(TvTheme.tint(TvTheme.primary(), 0x66));
+                            FrameLayout.LayoutParams line = new FrameLayout.LayoutParams(dp(1), dp(TvTheme.ROW_HEIGHT - 8));
+                            line.leftMargin = right - dp(1);
+                            line.topMargin = dp(4);
+                            programmes.addView(divider, line);
+                        }
                         if (first[0] == null) first[0] = tile;
                         if (firstLive[0] == null && live) firstLive[0] = tile;
                         if (live && channel.optString("id").equals(playerChannel == null ? channelId : playerChannel)) currentChannelLive[0] = tile;
