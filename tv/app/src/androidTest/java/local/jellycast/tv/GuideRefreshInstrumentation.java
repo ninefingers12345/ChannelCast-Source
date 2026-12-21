@@ -75,7 +75,8 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             require(initial[0] != null && initial[0].getContentDescription() != null &&
                 initial[0].getContentDescription().toString().contains("Fixture programme"),
                 "On Now card must have initial focus: " + initial[0]);
-            sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_DPAD_DOWN);
+            runOnMainSync(() -> page[0].dispatchKeyEvent(new android.view.KeyEvent(
+                android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_DPAD_DOWN)));
             waitForIdleSync();
             runOnMainSync(() -> visible[1] = shortcut[0].hasFocus());
             require(!visible[0], "Application shortcuts must start below the opening viewport.");
