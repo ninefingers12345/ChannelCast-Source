@@ -26,6 +26,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
         try {
             verifyRemoteControls();
             verifyWhatsOnViewport();
+            verifyMiniGuideBeforeEpg();
             verify("plex");
             verify("jellyfin");
             if (!fixturePort.isEmpty()) {
@@ -87,6 +88,50 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
                 host.finish();
             });
         }
+    }
+
+    private void verifyMiniGuideBeforeEpg() throws Exception {
+        android.content.Intent intent = new android.content.Intent(getTargetContext(), MainActivity.class)
+            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK).putExtra("jellycast.setup", true);
+        MainActivity host = (MainActivity) startActivitySync(intent);
+        java.lang.reflect.Method start = MainActivity.class.getDeclaredMethod("startPlayback", String.class,
+            long.class, JSONObject.class, boolean.class, boolean.class, long.class, long.class,
+            String.class, DirectProvider.class);
+        start.setAccessible(true);
+        java.lang.reflect.Field player = MainActivity.class.getDeclaredField("player");
+        java.lang.reflect.Field mini = MainActivity.class.getDeclaredField("miniGuide");
+        java.lang.reflect.Field channel = MainActivity.class.getDeclaredField("channelId");
+        player.setAccessible(true);
+        mini.setAccessible(true);
+        channel.setAccessible(true);
+        JSONObject programme = new JSONObject().put("title", "Mini guide fixture");
+        DirectProvider endpoint = new DirectProvider("jellyfin", "http://127.0.0.1:38479",
+            "Fixture", "", "", "fixture", true);
+        boolean[] outcome = new boolean[2];
+        Exception[] issue = new Exception[1];
+        try {
+            runOnMainSync(() -> {
+                try {
+                    channel.set(host, "fixture");
+                    start.invoke(host, "/fixture.mp4", 0L, programme, false, false, 0L,
+                        android.os.SystemClock.elapsedRealtime(), "fixture", endpoint);
+                    Object active = player.get(host);
+                    host.dispatchKeyEvent(new android.view.KeyEvent(
+                        android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_DPAD_DOWN));
+                    outcome[0] = mini.get(host) != null;
+                    host.dispatchKeyEvent(new android.view.KeyEvent(
+                        android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_DPAD_DOWN));
+                    host.dispatchKeyEvent(new android.view.KeyEvent(
+                        android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_BACK));
+                    host.dispatchKeyEvent(new android.view.KeyEvent(
+                        android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_BACK));
+                    outcome[1] = active != null && active == player.get(host) && mini.get(host) == null;
+                } catch (Exception error) { issue[0] = error; }
+            });
+            if (issue[0] != null) throw issue[0];
+            require(outcome[0], "Opening the mini guide must work before visiting the full EPG.");
+            require(outcome[1], "Closing the mini guide must retain the same player.");
+        } finally { runOnMainSync(host::finish); }
     }
 
     private void verifyRemoteControls() {

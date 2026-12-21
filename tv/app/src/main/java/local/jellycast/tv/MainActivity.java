@@ -3844,7 +3844,6 @@ public final class MainActivity extends Activity {
         player.prepare();
         player.play();
         if (channelChanged && !guideVisible) openMiniGuide();
-        if (initial) playerView.showController();
         if (progressId != null) progress.postDelayed(saveProgress, 15000);
         progress.postDelayed(keepPlayback, 20000);
         ExoPlayer playing = player;
@@ -4454,12 +4453,44 @@ public final class MainActivity extends Activity {
         long now = scheduleNow(), from = now - now % SLOT;
         JSONArray cached = guideWindows.get(from);
         miniRows = cached == null ? guideChannels : visibleChannels(cached);
-        miniIndex = Math.max(0,indexOfChannel(miniRows, playerChannel));
+        if (miniRows == null || miniRows.length() == 0) {
+            if (direct != null) miniRows = visibleChannels(direct.directory());
+            if (miniRows == null || miniRows.length() == 0) {
+                miniRows = new JSONArray();
+                if (playerChannel != null && !playerChannel.isEmpty()) {
+                    java.util.Map<String, String> tuned = new java.util.HashMap<>();
+                    tuned.put("id", playerChannel);
+                    tuned.put("name", channelName);
+                    miniRows.put(new JSONObject(tuned));
+                    if (direct == null) loadMiniChannels(from);
+                }
+            }
+        }
+        miniIndex = Math.max(0, indexOfChannel(miniRows, playerChannel));
         tickMini.run();
         refreshMiniTimeout();
         logGuidePlayback("mini_open");
         if (BuildConfig.DEBUG) android.util.Log.d("JellyCastPlayback", "mini_open_ms=" +
             (android.os.SystemClock.elapsedRealtime() - measure) + " revision=" + tuneRevision);
+    }
+
+    private void loadMiniChannels(long from) {
+        long revision = miniRevision;
+        String auth = token;
+        guideNetwork.execute(() -> {
+            try {
+                JSONArray rows = loadGuideWindow(from, auth);
+                runOnUiThread(() -> {
+                    if (revision != miniRevision || miniGuide == null) return;
+                    JSONArray channels = visibleChannels(rows);
+                    if (channels.length() == 0) return;
+                    guideWindows.put(from, rows);
+                    miniRows = channels;
+                    miniIndex = Math.max(0, indexOfChannel(miniRows, playerChannel));
+                    renderMiniGuide();
+                });
+            } catch (Exception ignored) { }
+        });
     }
 
     private void fetchMiniSchedule(String id, long now) {
@@ -4566,6 +4597,10 @@ public final class MainActivity extends Activity {
                 JSONObject item = programmes.optJSONObject(i);
                 if (item.optLong("startsAt") <= now && now < item.optLong("endsAt")) current = item;
                 else if (item.optLong("startsAt") > now) { next = item; break; }
+            }
+            if (current == null && playingLive && id.equals(playerChannel) && playingProgramme != null &&
+                playingProgramme.optLong("startsAt") <= now && now < playingProgramme.optLong("endsAt")) {
+                current = playingProgramme;
             }
             if (current == null || next == null) fetchMiniSchedule(id, now);
         }
