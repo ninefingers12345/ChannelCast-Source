@@ -2,6 +2,8 @@
 
 ChannelCast turns Plex and Jellyfin libraries into scheduled TV channels. The project includes an Android TV and Fire TV app, a self-hosted streaming gateway, a browser administration portal, a Windows playback lab and a standalone Android playback diagnostic lab.
 
+Start with the [ChannelCast downloads and project overview](https://github.com/ninefingers12345/ChannelCast) for TV installation, direct and managed modes, and comparisons with QuasiTV, dizqueTV and Tunarr. This repository contains the source and build instructions. The public v1.0 backend download is in preparation.
+
 ## Install on Fire TV
 
 Enter your existing ChannelCast code in Downloader, or enter the permanent APK URL below. Install over the main ChannelCast app to retain its saved connections and settings. Playback Lab is a separate app.
