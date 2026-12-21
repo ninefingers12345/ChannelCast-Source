@@ -98,7 +98,10 @@ final class WhatsOnPage extends Dialog {
             down.setImageDrawable(themedIcon(PlayerActionIcon.DOWN, 18, TvTheme.secondary()));
             down.setScaleType(ImageView.ScaleType.CENTER);
             down.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-            opening.addView(down, new LinearLayout.LayoutParams(-1, dp(23)));
+            LinearLayout.LayoutParams cue = new LinearLayout.LayoutParams(dp(18), dp(18));
+            cue.gravity = Gravity.CENTER_HORIZONTAL;
+            cue.bottomMargin = dp(5);
+            opening.addView(down, cue);
         }
         if (first == null) first = applicationRow.getChildAt(0);
         addRow(body, "Starting Soon", upcoming, false, now, artwork, item -> { dismiss(); openGuide.run(); });
