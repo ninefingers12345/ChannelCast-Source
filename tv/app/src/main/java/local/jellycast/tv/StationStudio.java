@@ -75,8 +75,7 @@ final class StationStudio extends Dialog {
             art.shutdownNow();
             posters.evictAll();
         });
-        if (entryPage == 1) recommend();
-        else if (entryPage == 2) manage();
+        if (entryPage == 2) manage();
         else landing();
     }
 
@@ -275,12 +274,11 @@ final class StationStudio extends Dialog {
             button(body, "Return to TV", false, this::dismiss).requestFocus();
             return;
         }
-        String[] titles = {"Choose your content", "Recommended Channels", "Filter by metadata", "Public lists", "Import a playlist", DirectSchedule.SMART_CHANNELS_LABEL, "Manage Generated Channels"};
-        String[] details = {"Handpick your movies and shows", "Discover ideas inspired by your library",
-            "Build around genres, countries and decades", "No public-list provider configured",
-            "Use a Plex or Jellyfin video playlist", "Keep dynamic channels in sync with your library.", "Edit the channels generated from your library."};
-        Runnable[] actions = {this::newManual, this::recommend, () -> metadata(null, DirectProvider.json("mode","filter")),
-            () -> unavailable("Public lists", "There are no authorised public-list providers configured."), this::playlists, this::dynamic, () -> activity.manageGeneratedChannels(guide)};
+        String[] titles = {"Choose your content", "Filter by metadata", "Import a playlist", "Manage Generated Channels"};
+        String[] details = {"Handpick your movies and shows", "Build around genres, countries and decades",
+            "Use a Plex or Jellyfin video playlist", "Edit the channels generated from your library."};
+        Runnable[] actions = {this::newManual, () -> metadata(null, DirectProvider.json("mode", "filter")),
+            this::playlists, () -> activity.manageGeneratedChannels(guide)};
         for (int i = 0; i < titles.length;) {
             LinearLayout cards = row(body);
             for (int col = 0; col < 3 && i < titles.length; col++, i++) {
@@ -480,35 +478,6 @@ final class StationStudio extends Dialog {
         });
     }
 
-    private void recommend() {
-        Runnable previous = entryPage == 1 ? this::dismiss : this::landing;
-        screen("Choose content  ·  1 of 3", "Recommended Channels", "Based on titles available in your selected libraries.", previous);
-        load("Checking your library…", guide::recommendations, choices -> {
-            LinearLayout cards = null;
-            String group = "";
-            int column = 0;
-            for (int i = 0; i < choices.length(); i++) {
-                JSONObject item = choices.optJSONObject(i);
-                if (!group.equals(item.optString("group"))) {
-                    group = item.optString("group");
-                    body.addView(text(group, 19, TvTheme.focus()));
-                    column = 0;
-                }
-                if (column++ % 2 == 0) cards = row(body);
-                long minutes = item.optLong("duration") / 60000;
-                String summary = item.optInt("movies") + " films · " + item.optInt("series") + " series · " +
-                    item.optInt("episodes") + " episodes · " + minutes / 60 + " h " + minutes % 60 + " min";
-                String details = item.optString("reason") + "\n" + summary + "\n" +
-                    (item.optBoolean("automatic") ? "Updates with your library" : "Uses the current source lineup");
-                View tile = card(cards, "✦", item.optString("name"), details,
-                    PALETTES[i % 6], 175, item.optString("artId"), () -> preview(null, item, this::recommend, true));
-                if (i == 0) tile.requestFocus();
-            }
-            if (choices.length() == 0) notice("No recommendations have enough matching titles yet.");
-            button(body, entryPage == 1 ? "Back to Channel management" : "Back to Channel Builder", false, previous);
-        });
-    }
-
     private void metadata(String id, JSONObject definition) {
         screen("Choose content  ·  1 of 3", "Filter by metadata", "Review the matches before creating your station.", this::landing);
         LinearLayout columns = row(body);
@@ -566,29 +535,12 @@ final class StationStudio extends Dialog {
         });
     }
 
-    private void dynamic() {
-        screen("Choose content  ·  1 of 3", DirectSchedule.SMART_CHANNELS_LABEL, "Schedule programmes recently added to your library.", this::landing);
-        button(body, "Recently added movies", true, () -> period(false)).requestFocus();
-        button(body, "Recently added TV", false, () -> period(true));
-        button(body, "Recent movie releases", false, () -> customise(null,
-            DirectProvider.json("name","Recent movie releases","mode","recentReleases"), this::dynamic));
-        button(body, "Seasonal and existing smart channels", false, () -> activity.showGeneratedSmartChannels(guide));
-    }
-
-    private void period(boolean television) {
-        input("Days to include", "30", value -> {
-            if (!value.matches("[1-9][0-9]{0,2}") || Integer.parseInt(value) > 365) {
-                notice("Enter a number between 1 and 365."); return;
-            }
-            customise(null, DirectProvider.json("name",television ? "Recently added TV" : "Recently added movies",
-                "mode",television ? "recentTV" : "recentFilms","days",Integer.parseInt(value)), this::dynamic);
-        }, this::dynamic);
-    }
 
     private static final String[] ORDERS = {"shuffle", "sequential", "chronological", "random", "source"};
-    private static final String[] LABELS = {"Shuffle series and episodes", "Shuffle series, sequential episodes", "Chronological", "Fully random", "Source order"};
+    private static final String[] LABELS = {"Shuffle series and episodes", "Shuffle series, sequential episodes",
+        "Chronological", "Fully random", "Source order"};
 
-    private String orderLabel(String order) {
+    private static String orderLabel(String order) {
         return LABELS[Math.max(0, java.util.Arrays.asList(ORDERS).indexOf(order))];
     }
 
@@ -616,14 +568,14 @@ final class StationStudio extends Dialog {
             put(definition, "name", title);
             put(definition, "order", ORDERS[order[0]]);
             put(definition, "artStyle", style[0]);
-            preview(id, definition, previous, false);
+            preview(id, definition, previous);
         }).requestFocus();
     }
 
-    private void preview(String id, JSONObject definition, Runnable previous, boolean recommendation) {
+    private void preview(String id, JSONObject definition, Runnable previous) {
         Runnable personalise = () -> customise(id, definition, previous);
         screen("Preview  ·  3 of 3", definition.optString("name"), orderLabel(definition.optString("order", "shuffle")),
-            recommendation ? previous : personalise, recommendation);
+            personalise);
         load("Preparing your station preview…", () -> guide.stationPreview(definition), summary -> {
             LinearLayout columns = row(body);
             LinearLayout hero = new LinearLayout(getContext());
@@ -634,16 +586,12 @@ final class StationStudio extends Dialog {
             LinearLayout details = column();
             columns.addView(details, new LinearLayout.LayoutParams(0, -2, 2));
             showSummary(details, summary);
-            LinearLayout choices = recommendation ? actionPanel : row(body);
+            LinearLayout choices = row(body);
             if (summary.optLong("duration") > 0) button(choices, id == null ? "Create Station" : "Save Station",
                 true, () -> save(id, definition)).requestFocus();
             else notice("There are no playable programmes for this selection.");
             button(choices, "Personalise station", false, personalise);
-            if (recommendation) button(choices, "Dismiss recommendation", false, () ->
-                load("Saving your preference…", () -> {
-                    guide.dismissRecommendation(definition.optString("recommendationId"));
-                    return null;
-                }, ignored -> previous.run()));
+
         });
     }
 
@@ -724,7 +672,7 @@ final class StationStudio extends Dialog {
             button(body, "Reload playlist contents", false, () ->
             load("Reloading playlist…", () -> guide.provider.videoPlaylistItems(definition.optString("playlist")), ids -> {
                 put(definition, "selected", new JSONArray(ids));
-                preview(id, definition, () -> manageOne(id, definition), false);
+                preview(id, definition, () -> manageOne(id, definition));
             }));
         button(body, "Refresh schedule", false, () -> {
             saving = true;

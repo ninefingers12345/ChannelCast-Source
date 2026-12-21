@@ -49,6 +49,10 @@ export function scheduleStore(filename, validItem, sourceIdentities = []) {
             duration INTEGER NOT NULL, effective INTEGER NOT NULL, retired INTEGER, lineup TEXT NOT NULL
         ) STRICT;
         CREATE INDEX IF NOT EXISTS channel_weekly_lookup ON channel_weekly(channel, effective);
+        CREATE TABLE IF NOT EXISTS channel_series_reset (
+            channel TEXT NOT NULL, slot TEXT NOT NULL, effective INTEGER NOT NULL,
+            PRIMARY KEY (channel, slot, effective)
+        ) STRICT;
         CREATE TABLE IF NOT EXISTS channel_revision (
             channel TEXT NOT NULL, anchor INTEGER NOT NULL, cycle INTEGER NOT NULL,
             lineup TEXT NOT NULL, original TEXT NOT NULL, repeat INTEGER NOT NULL,
@@ -72,6 +76,17 @@ export function scheduleStore(filename, validItem, sourceIdentities = []) {
         db.close();
         throw error;
     }
+    db.exec('CREATE TABLE IF NOT EXISTS media_track_preferences (item TEXT PRIMARY KEY, preferences TEXT NOT NULL)');
+    const getMediaTracks = db.prepare('SELECT preferences FROM media_track_preferences WHERE item = ?');
+    const saveMediaTracks = db.prepare('INSERT OR REPLACE INTO media_track_preferences VALUES (?, ?)');
+    const clearMediaTracks = db.prepare('DELETE FROM media_track_preferences WHERE item = ?');
+    const listSummaries = db.prepare(`
+        SELECT c.id, c.name, c.anchor, COALESCE(o.enabled, 1) AS enabled, COALESCE(o.rules, '{}') AS rules,
+            o.genre_key, a.channel IS NOT NULL AS artwork, json_array_length(COALESCE((
+                SELECT r.original FROM channel_revision r WHERE r.channel = c.id ORDER BY r.anchor DESC LIMIT 1
+            ), c.lineup)) AS programmes
+        FROM channel c LEFT JOIN channel_options o ON c.id = o.channel
+        LEFT JOIN channel_art a ON c.id = a.channel ORDER BY c.name, c.id`);
     const add = db.prepare('INSERT INTO channel (id, name, anchor, lineup) VALUES (?, ?, ?, ?)');
     const list = db.prepare(`SELECT id, name, anchor, COALESCE(enabled, 1) AS enabled, COALESCE(rules, '{}') AS rules
         FROM channel LEFT JOIN channel_options ON channel.id = channel_options.channel ORDER BY name, id`);
@@ -88,7 +103,7 @@ export function scheduleStore(filename, validItem, sourceIdentities = []) {
     const removeArt = db.prepare('DELETE FROM channel_art WHERE channel = ?');
     const renameChannel = db.prepare('UPDATE channel SET name = ? WHERE id = ?');
     const deleteChannel = db.prepare('DELETE FROM channel WHERE id = ?');
-    const deleteRelated = ['channel_options', 'channel_order', 'channel_revision', 'channel_art', 'channel_weekly']
+    const deleteRelated = ['channel_options', 'channel_order', 'channel_revision', 'channel_art', 'channel_weekly', 'channel_series_reset']
         .map(table => db.prepare('DELETE FROM ' + table + ' WHERE channel = ?'));
     const entriesAt = (channel, cycle) => JSON.parse(findOrder.get(channel.id, cycle)?.lineup ?? channel.lineup);
     const revisions = db.prepare('SELECT * FROM channel_revision WHERE channel = ? ORDER BY anchor');
@@ -100,17 +115,47 @@ export function scheduleStore(filename, validItem, sourceIdentities = []) {
     const insertWeekly = db.prepare('INSERT INTO channel_weekly VALUES (?, ?, ?, ?, ?, ?, NULL, ?)');
     const retireWeekly = db.prepare('UPDATE channel_weekly SET retired = ? WHERE channel = ? AND id = ? AND retired IS NULL');
 
+    const seriesReset = db.prepare('SELECT MAX(effective) AS effective FROM channel_series_reset WHERE channel = ? AND slot = ? AND effective <= ?');
+    const latestSeriesReset = db.prepare('SELECT MAX(effective) AS effective FROM channel_series_reset WHERE channel = ? AND slot = ?');
+    const saveSeriesReset = db.prepare('INSERT OR IGNORE INTO channel_series_reset VALUES (?, ?, ?)');
+    const premiereIndex = episodes => Math.max(0, episodes.findIndex(item => item.season === 1 && item.episode === 1));
+
+    function slotDays(weekday, cadence) {
+        if (cadence === 'daily') return [0, 1, 2, 3, 4, 5, 6];
+        if (cadence === 'weekdays') return [1, 2, 3, 4, 5];
+        return [weekday];
+    }
+
+    function episodesAired(firstDay, date, days) {
+        const elapsed = Math.round((date - firstDay) / day);
+        const weeks = Math.floor(elapsed / 7);
+        const weekday = new Date(firstDay).getUTCDay();
+        return weeks * days.length + days.filter(value => (value - weekday + 7) % 7 < elapsed % 7).length;
+    }
+
     function weeklyWindows(channel, from, to) {
         const matches = [];
         const firstDay = Math.max(0, Math.floor((from - day) / day) * day);
         for (const slot of weeklyHistory.all(channel, to, from - day)) {
-            const lineup = JSON.parse(slot.lineup);
-            for (let date = firstDay; date < to; date += day) {
-                if (new Date(date).getUTCDay() !== slot.weekday) continue;
-                const start = date + slot.minute * minute;
-                if (start < slot.effective || start >= (slot.retired ?? Infinity) ||
-                    start >= to || start + slot.duration <= from) continue;
-                matches.push({ start, end: start + slot.duration, lineup, cycle: weeklyCycle + start / minute });
+            const saved = JSON.parse(slot.lineup);
+            const days = slotDays(slot.weekday, saved.cadence);
+            const at = slot.minute * minute;
+            const firstEligibleDay = Math.ceil((slot.effective - at) / day) * day;
+            const reset = Array.isArray(saved) ? null : seriesReset.get(channel, slot.id, to - 1).effective;
+            for (let date = Math.max(firstDay, firstEligibleDay); date < to; date += day) {
+                if (!days.includes(new Date(date).getUTCDay())) continue;
+                const start = date + at;
+                if (start >= (slot.retired ?? Infinity) || start >= to || start + slot.duration <= from) continue;
+                let lineup = saved;
+                if (!Array.isArray(saved)) {
+                    const activeReset = reset !== null && reset <= start ? reset :
+                        reset === null ? null : seriesReset.get(channel, slot.id, start).effective;
+                    const first = activeReset === null ? firstEligibleDay : Math.ceil((activeReset - at) / day) * day;
+                    const index = activeReset === null ? saved.startIndex : premiereIndex(saved.episodes);
+                    lineup = [saved.episodes[(index + episodesAired(first, date, days)) % saved.episodes.length]];
+                }
+                const end = start + durationOf(lineup);
+                if (end > from) matches.push({ start, end, lineup, cycle: weeklyCycle + start / minute });
             }
         }
         return matches.sort((a, b) => a.start - b.start);
@@ -273,6 +318,12 @@ export function scheduleStore(filename, validItem, sourceIdentities = []) {
     }
     return {
         create,
+        preview({ lineup, rules }) {
+            const entries = validateLineup(lineup);
+            if (!rules || typeof rules.randomEpisodes !== 'boolean' || !Number.isInteger(rules.episodesPerRun) ||
+                    rules.episodesPerRun < 1 || rules.episodesPerRun > 20) throw new TypeError('Choose 1 to 20 episodes per run.');
+            return rules.preserveOrder ? entries : arrange(entries, rules);
+        },
         setupLibraries: () => setupLibraries.all().map(row => row.library),
         createFromLibraries(libraries, candidates, anchor) {
             db.exec('BEGIN IMMEDIATE');
@@ -291,12 +342,19 @@ export function scheduleStore(filename, validItem, sourceIdentities = []) {
             }
         },
         list: () => list.all().map(row => ({ ...row, enabled: Boolean(row.enabled), rules: JSON.parse(row.rules) })),
+        mediaTracks(item) {
+            const row = getMediaTracks.get(item);
+            return row ? JSON.parse(row.preferences) : undefined;
+        },
+        setMediaTracks(item, preferences) {
+            if (Object.values(preferences).some(Boolean)) saveMediaTracks.run(item, JSON.stringify(preferences));
+            else clearMediaTracks.run(item);
+        },
         summaries(now) {
-            return this.list().map((row, index) => {
-                const editor = this.editor(row.id);
-                const item = row.enabled ? this.guide(row.id, now, now + 1, now)?.find(entry => entry.live) : undefined;
-                return { ...row, number: index + 1, programmes: editor.lineup.length, source: editor.source,
-                    hasArtwork: Boolean(hasArt.get(row.id)), current: item?.title ?? null };
+            return listSummaries.all().map(({ genre_key, artwork, enabled, rules, ...channel }, index) => {
+                const item = enabled ? this.guide(channel.id, now, now + 1, now)?.find(entry => entry.live) : undefined;
+                return { ...channel, enabled: Boolean(enabled), rules: JSON.parse(rules), number: index + 1,
+                    source: genre_key ? JSON.parse(genre_key) : null, hasArtwork: Boolean(artwork), current: item?.title ?? null };
             });
         },
         duplicate(id, now) {
@@ -317,12 +375,12 @@ export function scheduleStore(filename, validItem, sourceIdentities = []) {
             const versions = eras(channel);
             const era = versions.at(-1);
             const config = options.get(id);
-            return { lineup: JSON.parse(era.original), repeat: Boolean(era.repeat), startsAt: era.anchor,
+            return { lineup: JSON.parse(era.original), scheduledLineup: era.legacy ? entriesAt(channel, Math.max(0, Math.floor((Date.now() - era.anchor) / era.duration))) : era.lineup, repeat: Boolean(era.repeat), startsAt: era.anchor,
                 source: config?.genre_key ? JSON.parse(config.genre_key) : null,
                 rules: JSON.parse(config?.rules ?? '{}'), planned: versions.filter(next => !next.legacy && next.anchor > Date.now())
                     .map(next => ({ startsAt: next.anchor, programmes: next.lineup.length, repeat: Boolean(next.repeat) })) };
         },
-        revise(id, { lineup, repeat, startsAt, rules, startMode = 'boundary' }, now) {
+        revise(id, { lineup, repeat, startsAt, rules, startMode = 'boundary', reshuffleNextWeek = false }, now) {
             const channel = find.get(id);
             if (!channel) return undefined;
             const entries = validateLineup(lineup);
@@ -361,6 +419,9 @@ export function scheduleStore(filename, validItem, sourceIdentities = []) {
                 anchor = Math.max(anchor, channel.anchor);
                 cycle = 1;
             }
+            if (typeof reshuffleNextWeek !== 'boolean' || (reshuffleNextWeek && (!repeat || !rules.preserveOrder))) {
+                throw new TypeError('Next-week shuffle requires a repeating lineup in saved order.');
+            }
             const current = options.get(id);
             db.exec('BEGIN IMMEDIATE');
             try {
@@ -368,6 +429,31 @@ export function scheduleStore(filename, validItem, sourceIdentities = []) {
                 else if (replaceLatest) clearFuture.run(id, requested - 1);
                 addRevision.run(id, anchor, cycle, JSON.stringify(rules.preserveOrder ? entries : arrange(entries, rules)),
                     JSON.stringify(entries), Number(repeat));
+                if (reshuffleNextWeek) {
+                    const sunday = new Date(anchor);
+                    sunday.setUTCHours(3, 0, 0, 0);
+                    sunday.setUTCDate(sunday.getUTCDate() - sunday.getUTCDay());
+                    if (+sunday <= anchor) sunday.setUTCDate(sunday.getUTCDate() + 7);
+                    const duration = durationOf(entries);
+                    const cycles = Math.floor((+sunday - anchor) / duration);
+                    const cycleStart = anchor + cycles * duration;
+                    let next = cycleStart;
+                    for (const item of entries) {
+                        if (next >= +sunday) break;
+                        next += item.durationMs;
+                    }
+                    const shuffled = [...entries];
+                    for (let i = shuffled.length - 1; i > 0; i--) {
+                        const j = randomInt(i + 1);
+                        [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+                    }
+                    if (shuffled.every((item, index) => item.itemId === entries[index].itemId)) {
+                        const different = shuffled.findIndex(item => item.itemId !== shuffled[0].itemId);
+                        if (different > 0) [shuffled[0], shuffled[different]] = [shuffled[different], shuffled[0]];
+                    }
+                    addRevision.run(id, next, cycle + cycles + Number(next > cycleStart),
+                        JSON.stringify(shuffled), JSON.stringify(entries), 1);
+                }
                 saveOptions.run(id, current?.enabled ?? 1, current?.genre_key ?? null, JSON.stringify(rules));
                 db.exec('COMMIT');
             } catch (error) {
@@ -408,26 +494,63 @@ export function scheduleStore(filename, validItem, sourceIdentities = []) {
         },
         weekly(id) {
             if (!find.get(id)) return undefined;
-            return currentWeekly.all(id).map(({ id, weekday, minute, duration, lineup }) => ({
-                id, weekday, minute, duration, programmes: JSON.parse(lineup).length,
-            }));
+            return currentWeekly.all(id).map(({ id: slotId, weekday, minute, duration, lineup }) => {
+                const saved = JSON.parse(lineup);
+                const resetAt = saved.cadence ? latestSeriesReset.get(id, slotId).effective : undefined;
+                const index = resetAt != null && resetAt <= Date.now() ? premiereIndex(saved.episodes) : saved.startIndex;
+                return { id: slotId, weekday, minute, duration, programmes: saved.episodes?.length ?? saved.length,
+                    cadence: saved.cadence, firstEpisode: saved.episodes?.[index]?.title, resetAt };
+            });
         },
-        addWeekly(id, { weekday, minute: at, lineup }, now) {
+        resetRecurringSeries(id, now) {
+            if (!find.get(id)) return undefined;
+            const today = Math.floor(now / day) * day;
+            const daysUntilMonday = (8 - new Date(today).getUTCDay()) % 7 || 7;
+            const startsAt = today + daysUntilMonday * day;
+            db.exec('BEGIN IMMEDIATE');
+            try {
+                const series = currentWeekly.all(id).filter(slot => JSON.parse(slot.lineup).cadence);
+                for (const slot of series) saveSeriesReset.run(id, slot.id, startsAt);
+                db.exec('COMMIT');
+                return { count: series.length, startsAt };
+            } catch (error) {
+                db.exec('ROLLBACK');
+                throw error;
+            }
+        },
+        addWeekly(id, { weekday, minute: at, lineup, cadence, firstEpisode }, now) {
             if (!find.get(id)) return undefined;
             const entries = validateLineup(lineup);
-            const duration = durationOf(entries);
+            let saved = entries;
+            let duration = durationOf(entries);
+            if (cadence !== undefined) {
+                if (!['weekly', 'daily', 'weekdays'].includes(cadence) || !entries[0].showId ||
+                    entries.some(item => item.showId !== entries[0].showId)) {
+                    throw new TypeError('Choose one TV show and a daily, weekday or weekly airtime.');
+                }
+                const episodes = [...new Map(entries.map(item => [item.itemId, item])).values()]
+                    .sort((a, b) => a.season - b.season || a.episode - b.episode);
+                const startIndex = episodes.findIndex(item => item.itemId === firstEpisode);
+                if (startIndex < 0) throw new TypeError('Choose the episode that should air first.');
+                duration = Math.max(...episodes.map(item => item.durationMs));
+                saved = { cadence, episodes, startIndex };
+            }
             if (!Number.isInteger(weekday) || weekday < 0 || weekday > 6 || !Number.isInteger(at) || at < 0 || at >= 1440 || duration > day) {
                 throw new TypeError('Choose a UTC weekday, start time and a lineup of up to 24 hours.');
             }
             const rows = currentWeekly.all(id);
             if (rows.length >= 32) throw new TypeError('A channel can have up to 32 weekly slots.');
-            const start = weekday * day + at * minute;
-            if (rows.some(row => [-7 * day, 0, 7 * day].some(shift => {
-                const other = row.weekday * day + row.minute * minute + shift;
-                return start < other + row.duration && other < start + duration;
-            }))) throw new TypeError('This weekly slot overlaps an existing slot.');
+            const starts = slotDays(weekday, cadence).map(value => value * day + at * minute);
+            for (const row of rows) {
+                const others = slotDays(row.weekday, JSON.parse(row.lineup).cadence);
+                const overlaps = others.some(value => [-7 * day, 0, 7 * day].some(shift => {
+                    const other = value * day + row.minute * minute + shift;
+                    return starts.some(start => start < other + row.duration && other < start + duration);
+                }));
+                if (overlaps) throw new TypeError('This airtime overlaps an existing slot.');
+            }
             const slot = randomUUID();
-            insertWeekly.run(slot, id, weekday, at, duration, now, JSON.stringify(entries));
+            insertWeekly.run(slot, id, weekday, at, duration, now, JSON.stringify(saved));
             return { id: slot };
         },
         removeWeekly: (id, slot, now) => retireWeekly.run(now, id, slot).changes > 0,

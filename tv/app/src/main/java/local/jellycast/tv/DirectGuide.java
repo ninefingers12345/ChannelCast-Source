@@ -22,7 +22,7 @@ import org.json.JSONObject;
 final class DirectGuide {
     private static final Pattern GRID = Pattern.compile("/channels/grid\\?from=(\\d+)&to=(\\d+)");
     private static final Pattern CHANNEL = Pattern.compile("/channels/([a-f0-9-]{36})/guide\\?from=(\\d+)&to=(\\d+)");
-    private static final Pattern ENTRY = Pattern.compile("/channels/([a-f0-9-]{36})/programmes/(\\d+)/(\\d+)/(details|play(?:/720p)?)");
+    private static final Pattern ENTRY = Pattern.compile("/channels/([a-f0-9-]{36})/programmes/(\\d+)/(\\d+)/(details(?:\\?text=2)?|play(?:/720p)?)");
     private static final Pattern LOCAL_EPISODE = Pattern.compile("/local/episodes/([a-fA-F0-9-]{1,36})/play(?:/720p)?");
 
     static final class Cache extends SQLiteOpenHelper {
@@ -397,50 +397,6 @@ final class DirectGuide {
         return catalogue;
     }
 
-    private static final class CachedRecommendations {
-        final String key;
-        final long expires;
-        final String payload;
-        CachedRecommendations(String key, long expires, String payload) {
-            this.key = key; this.expires = expires; this.payload = payload;
-        }
-    }
-
-    private volatile CachedRecommendations cachedRecommendations;
-
-    JSONArray recommendations() throws Exception {
-        Map<String,DirectSchedule.Channel> snapshot = channels;
-        Map<String,JSONObject> preferences = cache.channelSettings();
-        boolean starter = Boolean.parseBoolean(cache.value("starterChannels", "false"));
-        java.util.Set<String> enabledIds = new java.util.TreeSet<>();
-        for (Map.Entry<String,DirectSchedule.Channel> pair : snapshot.entrySet()) {
-            JSONObject rule = preferences.get(pair.getKey());
-            if (enabled(pair.getValue(), rule == null ? new JSONObject() : rule, starter))
-                enabledIds.add(pair.getKey());
-        }
-        String dismissed = cache.value("dismissedRecommendations", "[]");
-        String key = cache.value("catalogueSignature", "") + ":" + System.identityHashCode(snapshot) +
-            ":" + enabledIds + ":" + dismissed;
-        long now = System.currentTimeMillis();
-        CachedRecommendations existing = cachedRecommendations;
-        if (existing != null && existing.key.equals(key) && existing.expires > now) return new JSONArray(existing.payload);
-        java.util.Set<String> excluded = new java.util.HashSet<>();
-        JSONArray stored = new JSONArray(dismissed);
-        for (int i = 0; i < stored.length(); i++) excluded.add(stored.optString(i));
-        JSONArray result = StationRecommendations.build(stationCatalogue(), snapshot, enabledIds, excluded, now);
-        cachedRecommendations = new CachedRecommendations(key, now + 20 * 60000, result.toString());
-        return result;
-    }
-
-    void dismissRecommendation(String id) throws org.json.JSONException {
-        if (id.isEmpty()) return;
-        JSONArray stored = new JSONArray(cache.value("dismissedRecommendations", "[]"));
-        for (int i = 0; i < stored.length(); i++) if (id.equals(stored.optString(i))) return;
-        if (stored.length() >= 150) stored.remove(0);
-        stored.put(id);
-        cache.set("dismissedRecommendations", stored.toString());
-        cachedRecommendations = null;
-    }
     List<JSONObject> seriesEpisodes(String series) throws Exception {
         if (!series.matches("[a-fA-F0-9-]{1,36}")) return java.util.Collections.emptyList();
         java.util.Map<Long, JSONObject> episodes = new java.util.TreeMap<>();
@@ -641,12 +597,6 @@ final class DirectGuide {
         }
         DirectProvider.timing("catalogue", started);
         long now = System.currentTimeMillis();
-        List<String> trending = BuildConfig.TRENDING_ORIGIN.isEmpty() || !hasTmdbMovies(snapshot.items) ?
-            java.util.Collections.emptyList() : TrendingFilms.refresh(cache, now);
-        if (!trending.isEmpty()) {
-            DirectSchedule.Group matches = DirectSchedule.trendingFilms(snapshot.items, trending);
-            if (!matches.items.isEmpty()) snapshot.groups.add(matches);
-        }
         progress.phase(1, "Checking for library changes");
         String signature = signature(snapshot, settings);
         if (ready() && signature.equals(cache.value("catalogueSignature", ""))) {
@@ -685,6 +635,18 @@ final class DirectGuide {
                 cache.set("sourceGenerated:" + id, source.toString());
                 entry.setValue(applyGeneratedExclusions(id,
                     new DirectSchedule.Channel(channel.key, channel.name, channel.category, merged)));
+            }
+            // Keep existing public-list channels playable without contacting a list provider.
+            for (Map.Entry<String, DirectSchedule.Channel> existing : channels.entrySet()) {
+                DirectSchedule.Channel previous = existing.getValue();
+                if (next.containsKey(existing.getKey()) || !DirectSchedule.LIVE_CHANNELS.equals(previous.category)) continue;
+                List<DirectSchedule.Item> retained = new ArrayList<>();
+                for (DirectSchedule.Item original : previous.lineup) {
+                    DirectSchedule.Item item = available.get(original.id);
+                    if (item != null) retained.add(item);
+                }
+                if (!retained.isEmpty())
+                    next.put(existing.getKey(), new DirectSchedule.Channel(previous.key, previous.name, previous.category, retained));
             }
             JSONObject definitions = customChannels();
             java.util.Iterator<String> ids = definitions.keys();
@@ -871,10 +833,6 @@ final class DirectGuide {
         }
     }
 
-    private static boolean hasTmdbMovies(List<DirectSchedule.Item> items) {
-        for (DirectSchedule.Item item : items) if (!item.tmdbId.isEmpty()) return true;
-        return false;
-    }
 
     private JSONObject preference(String id) {
         try { return new JSONObject(cache.value("channel:" + id, "{}")); }
@@ -1196,8 +1154,8 @@ final class DirectGuide {
             lineup = rotation;
             if (index >= lineup.lineup.size()) throw new DirectProvider.Rejected(404);
             DirectSchedule.Item item = lineup.programme(index, shift);
-            if (entry.group(4).equals("details")) {
-                JSONObject details = provider.details(item);
+            if (entry.group(4).startsWith("details")) {
+                JSONObject details = provider.details(item, entry.group(4).endsWith("=2"));
                 String summary = details.optString("summary");
                 String scores = details.optString("reviewScores");
                 if (scores.isEmpty()) details.put("reviewScores", item.reviewScores);

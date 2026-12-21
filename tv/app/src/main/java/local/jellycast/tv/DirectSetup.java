@@ -465,8 +465,8 @@ final class DirectSetup {
         activity.heading("Choose which channels appear in your guide. You can change these later in Manage Channels.",
             TvTheme.DESCRIPTION, TvTheme.secondary());
         java.util.Map<String,List<JSONObject>> groups = new java.util.LinkedHashMap<>();
-        String[] categories = {DirectSchedule.LIVE_CHANNELS, "Movie genres", "TV genres", "Playlist", "Collection", "Networks", "Seasonal", "Categories", "Series"};
-        String[] labels = {DirectSchedule.SMART_CHANNELS_LABEL, "Movie genres", "TV genres", "Playlists", "Collections", "Networks", "Seasonal", "Categories", "Series"};
+        String[] categories = {"Movie genres", "TV genres", "Playlist", "Collection", "Networks", "Seasonal", "Categories", "Series"};
+        String[] labels = {"Movie genres", "TV genres", "Playlists", "Collections", "Networks", "Seasonal", "Categories", "Series"};
         for (String category : categories) groups.put(category, new ArrayList<>());
         java.util.Set<String> selected = new java.util.HashSet<>();
         JSONArray directory = guide.directory();
@@ -587,19 +587,15 @@ final class DirectSetup {
     }
 
     static final String[] GENERATED_SETTINGS = {"Channel names and visibility", "Guide filters",
-        "Generation and scheduling", "Refresh catalogue", DirectSchedule.SMART_CHANNELS_LABEL};
+        "Generation and scheduling", "Refresh catalogue"};
 
     void manage(DirectGuide guide) {
         if (guide != null) activity.new SettingsPanels(guide, 0).show();
     }
 
-    void chooseChannel(DirectGuide guide, boolean liveOnly) {
-        if (guide != null) activity.new SettingsPanels(guide, liveOnly ? 4 : 0).show();
-    }
-
     void generatedSettings(MainActivity.SettingsPanels panel, DirectGuide guide, int category) {
         switch (category) {
-            case 0 -> generatedChannels(panel, guide, false);
+            case 0 -> generatedChannels(panel, guide);
             case 1 -> filters(panel, guide);
             case 2 -> showRuleFields(guide, panel.fields(), panel::row, () -> panel.redraw(true));
             case 3 -> {
@@ -609,7 +605,6 @@ final class DirectSetup {
                     panel.redraw(true);
                 });
             }
-            case 4 -> generatedChannels(panel, guide, true);
         }
     }
 
@@ -628,7 +623,7 @@ final class DirectSetup {
         for (int i = 0; i < choices.size(); i++) {
             int index = i;
             String choice = choices.get(i);
-            String label = choice.equals(DirectSchedule.LIVE_CHANNELS) ? DirectSchedule.SMART_CHANNELS_LABEL : choice;
+            String label = choice;
             panel.row(panel.choice(label, index == current), () -> {
                 guide.cache.set("guideFavourites", Boolean.toString(index == 1));
                 guide.cache.set("guideCategory", index <= 1 ? "" : choice);
@@ -645,22 +640,19 @@ final class DirectSetup {
             (refreshing ? "\nSynchronising now" : "\nNo sync in progress");
     }
 
-    private void generatedChannels(MainActivity.SettingsPanels panel, DirectGuide guide, boolean liveOnly) {
+    private void generatedChannels(MainActivity.SettingsPanels panel, DirectGuide guide) {
         JSONArray directory = guide.directory();
         int matches = 0;
         for (int i = 0; i < directory.length(); i++) {
             JSONObject channel = directory.optJSONObject(i);
-            String category = channel.optString("category");
-            boolean listed = liveOnly ? category.equals(DirectSchedule.LIVE_CHANNELS) || category.equals("Dynamic") ||
-                channel.optBoolean("seasonal") : channel.optBoolean("generated", true);
-            if (!listed) continue;
+            if (!channel.optBoolean("generated", true)) continue;
             matches++;
             String name = channel.optString("name");
             panel.row((channel.optBoolean("favourite") ? "★  " : "") + name +
                 (channel.optBoolean("enabled", true) ? "" : "  ·  Hidden"),
                 () -> panel.open(name, () -> editGeneratedChannel(panel, guide, channel)));
         }
-        if (matches == 0) panel.text(liveOnly ? "No Smart Channels match your library yet." : "No generated channels available.");
+        if (matches == 0) panel.text("No generated channels available.");
     }
 
     private void editGeneratedChannel(MainActivity.SettingsPanels panel, DirectGuide guide, JSONObject channel) {

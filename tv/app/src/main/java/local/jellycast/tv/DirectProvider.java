@@ -978,7 +978,7 @@ final class DirectProvider {
             "rottentomatoes://image.rating.rotten".equals(source);
     }
 
-    JSONObject details(DirectSchedule.Item item) throws Exception {
+    JSONObject details(DirectSchedule.Item item, boolean expanded) throws Exception {
         JSONObject data;
         if (plex()) {
             data = array(get("/library/metadata/" + item.id).optJSONObject("MediaContainer"), "Metadata").optJSONObject(0);
@@ -1002,11 +1002,50 @@ final class DirectProvider {
             jellyfinBackdrop(item.id, array(data, "BackdropImageTags").optString(0));
         String parentArt = !item.tv() ? "" : plex() ? plexBackdrop(field(data, "grandparentArt")) :
             jellyfinBackdrop(field(data, "ParentBackdropItemId"), array(data, "ParentBackdropImageTags").optString(0));
+        JSONArray cast = expanded ? principalCast(data) : new JSONArray();
+        if (expanded && cast.length() == 0 && item.tv()) {
+            try {
+                JSONObject parent = plex() ? array(get("/library/metadata/" + item.series).optJSONObject("MediaContainer"),
+                    "Metadata").optJSONObject(0) : get("/Items/" + item.series + "?userId=" + encode(user));
+                cast = principalCast(parent);
+            } catch (Exception ignored) { }
+        }
         return json("title",item.title,"series",item.seriesTitle,"season",item.season,"episode",item.episode,
-            "rating",item.rating,"year",item.year,"summary",summary,"durationMs",item.duration,"reviewScores",plexReviewScores(plex() ? data : null),
+            "rating",item.rating,"year",item.year,"summary",summary,"durationMs",item.duration,
+            "genres",item.genres.replaceAll("[|]+", " ").trim(),"cast",cast,"reviewScores",plexReviewScores(plex() ? data : null),
             "mediaType",item.tv() ? "episode" : "movie",
             "backdrop",art,"parentBackdrop",parentArt,"backdropSeries",item.tv() ? item.series : "",
             "resolution",item.tv() ? "" : movieResolution(data == null ? new JSONObject() : data));
+    }
+
+    private JSONArray principalCast(JSONObject data) {
+        JSONArray people = array(data, plex() ? "Role" : "People"), cast = new JSONArray();
+        for (int i = 0; i < people.length() && cast.length() < 5; i++) {
+            JSONObject person = people.optJSONObject(i);
+            if (!plex() && !"Actor".equalsIgnoreCase(field(person, "Type"))) continue;
+            String name = field(person, plex() ? "tag" : "Name");
+            if (name.isEmpty()) continue;
+            JSONObject actor = json("name", name, "role", field(person, plex() ? "role" : "Role"));
+            try {
+                String thumb = field(person, "thumb");
+                String id = field(person, "Id");
+                android.graphics.Bitmap bitmap = null;
+                if (plex() && thumb.matches("/library/metadata/[0-9]+/thumb(?:/[0-9]+)?")) {
+                    bitmap = providerImage("/photo/:/transcode?width=96&height=96&minSize=0&url=" + encode(thumb), false);
+                } else if (!plex() && !field(person, "PrimaryImageTag").isEmpty()) {
+                    bitmap = stationPoster(id, 96, 96);
+                }
+                if (bitmap != null) {
+                    ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+                    try { bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 72, bytes); }
+                    finally { bitmap.recycle(); }
+                    if (bytes.size() <= 49152) actor.put("image", "data:image/jpeg;base64," +
+                        android.util.Base64.encodeToString(bytes.toByteArray(), android.util.Base64.NO_WRAP));
+                }
+            } catch (Exception ignored) { }
+            cast.put(actor);
+        }
+        return cast;
     }
 
     String seriesBackdrop(String id) throws Exception {

@@ -262,13 +262,191 @@ function channelRules() {
     form.elements.order.value = rules.randomEpisodes ? 'shuffle' : rules.preserveOrder === false ? 'sequence' : 'manual';
 }
 
+let selectedProgramme = -1;
+let draggedProgramme = null;
+let guideDrag = null;
+
+function changeProgramme(from, to) {
+    if (!draft[from] || (to !== null && (!draft[to] || from === to))) return;
+    const [item] = draft.splice(from, 1);
+    if (to !== null) draft.splice(to, 0, item);
+    selectedProgramme = to ?? Math.min(from, draft.length - 1);
+    draftModified = true;
+    renderLineup();
+}
+
+function episodeNumber({ season, episode }) {
+    return Number.isInteger(season) && season >= 0 && Number.isInteger(episode) && episode > 0 ?
+        'S' + season + 'E' + episode : '';
+}
+
+function programmeLabel(item) {
+    return [item.title, episodeNumber(item)].filter(Boolean).join(' · ');
+}
+
+async function editMediaTracks(item) {
+    const route = '/lab/media/' + encodeURIComponent(item.itemId) + '/tracks';
+    const { tracks, preferences = {} } = await api(route);
+    const dialog = document.createElement('dialog');
+    dialog.className = 'media-track-dialog';
+    const form = document.createElement('form');
+    const field = (label, control) => {
+        const wrapper = node('label', label);
+        wrapper.append(control);
+        form.append(wrapper);
+        return control;
+    };
+    form.append(node('h3', programmeLabel(item)));
+    const fields = {};
+    for (const [type, label] of [['audio', 'Audio'], ['subtitle', 'Subtitle']]) {
+        const language = field(label + ' language code', document.createElement('input'));
+        language.placeholder = 'Inherit defaults';
+        language.pattern = '[A-Za-z]{2,3}';
+        language.maxLength = 3;
+        language.value = preferences[type + 'Language'] ?? '';
+        fields[type + 'Language'] = language;
+        const track = field('Preferred ' + type + ' track', document.createElement('select'));
+        track.append(new Option('Use language preference', ''));
+        for (const options of tracks.filter(candidate => candidate.type === type))
+            track.append(new Option(options.display || options.id, options.id));
+        track.value = preferences[type + 'Track']?.id ?? '';
+        fields[type + 'Track'] = track;
+    }
+    const mode = field('Subtitle behaviour', document.createElement('select'));
+    for (const [value, label] of [['inherit','Inherit defaults'], ['off','Always off'], ['on','Always on'],
+        ['automatic','Automatic for foreign-language audio']]) mode.append(new Option(label, value));
+    mode.value = preferences.subtitleMode ?? 'inherit';
+    fields.subtitleMode = mode;
+    const message = node('p', '');
+    message.setAttribute('role', 'status');
+    const save = node('button', 'Save media preferences', 'primary');
+    save.type = 'submit';
+    const close = node('button', 'Cancel');
+    close.type = 'button';
+    close.onclick = () => dialog.close();
+    form.append(message, close, save);
+    form.onsubmit = async event => {
+        event.preventDefault();
+        save.disabled = true;
+        try {
+            await api(route, Object.fromEntries(Object.entries(fields).map(([key, control]) => [key, control.value.trim()])));
+            dialog.close();
+            status('Media preferences saved.');
+        } catch (error) { message.textContent = error.message; }
+        finally { save.disabled = false; }
+    };
+    dialog.addEventListener('close', () => dialog.remove(), { once: true });
+    dialog.append(form);
+    document.body.append(dialog);
+    dialog.showModal();
+}
+
+function renderLineupTimeline() {
+    const timeline = find('lineup-timeline');
+    const actions = find('lineup-timeline-actions');
+    const form = find('channel-rules');
+    let elapsed = 0;
+    const start = new Date(form.elements.startsAt.value).getTime();
+    timeline.replaceChildren(...draft.map((item, index) => {
+        const minute = Math.floor(elapsed / 60000);
+        const time = Number.isFinite(start) ? new Date(start + elapsed).toLocaleString() :
+            '+' + Math.floor(minute / 60) + 'h ' + minute % 60 + 'm';
+        elapsed += item.durationMs;
+        const tile = node('button', '', 'lineup-timeline-tile');
+        tile.type = 'button';
+        tile.draggable = true;
+        tile.style.flexBasis = Math.min(28, 8 + item.durationMs / 600000) + 'rem';
+        tile.title = programmeLabel(item) + ' · ' + time;
+        tile.append(node('small', time), node('span', item.title));
+        tile.setAttribute('aria-pressed', String(index === selectedProgramme));
+        function select() {
+            selectedProgramme = index;
+            renderLineupTimeline();
+            timeline.children[index]?.focus();
+        }
+        tile.onclick = select;
+        tile.oncontextmenu = event => { event.preventDefault(); select(); actions.querySelector('button:not(:disabled)')?.focus(); };
+        tile.ondragstart = event => { draggedProgramme = index; event.dataTransfer.setData('text/plain', 'programme'); };
+        tile.ondragend = () => { draggedProgramme = null; };
+        tile.ondragover = event => { if (draggedProgramme !== null) event.preventDefault(); };
+        tile.ondrop = event => {
+            event.preventDefault();
+            if (draggedProgramme !== null) changeProgramme(draggedProgramme, index);
+            draggedProgramme = null;
+        };
+        return tile;
+    }));
+    actions.replaceChildren();
+    const item = draft[selectedProgramme];
+    actions.hidden = !item;
+    if (!item) return;
+    actions.append(node('span', programmeLabel(item)));
+    if (draftId) {
+        const audio = node('button', 'Audio and subtitles');
+        audio.type = 'button';
+        audio.onclick = () => editMediaTracks(item).catch(error => status(error.message, 'error'));
+        actions.append(audio);
+    }
+    for (const [label, to] of [['Move left', selectedProgramme - 1], ['Move right', selectedProgramme + 1], ['Remove from lineup', null]]) {
+        const button = node('button', label);
+        button.type = 'button';
+        button.disabled = to === null ? draft.length === 1 : !draft[to];
+        button.onclick = () => {
+            changeProgramme(selectedProgramme, to);
+            timeline.children[selectedProgramme]?.focus();
+        };
+        actions.append(button);
+    }
+    if (item.showId) {
+        const remaining = draft.filter(programme => programme.showId !== item.showId);
+        const removeShow = node('button', 'Remove show from lineup');
+        removeShow.type = 'button';
+        removeShow.disabled = !remaining.length;
+        removeShow.title = remaining.length ? 'Remove all ' + (draft.length - remaining.length) + ' episodes of this show from the draft' :
+            'Keep at least one programme in the lineup';
+        removeShow.onclick = () => {
+            draft = remaining;
+            selectedProgramme = Math.min(selectedProgramme, draft.length - 1);
+            draftModified = true;
+            renderLineup();
+            timeline.children[selectedProgramme]?.focus();
+        };
+        actions.append(removeShow);
+    }
+}
+
+find('channel-rules').elements.startsAt.addEventListener('input', renderLineupTimeline);
+find('regenerate-schedule').onclick = action(async event => {
+    const id = draftId;
+    const lineup = draft;
+    const form = find('channel-rules');
+    const button = event.currentTarget;
+    button.disabled = true;
+    try {
+        const ordered = await api('/lab/lineup-preview', { lineup, rules: {
+            randomEpisodes: form.elements.order.value === 'shuffle',
+            preserveOrder: form.elements.order.value === 'manual',
+            episodesPerRun: Number(form.elements.episodesPerRun.value),
+        } });
+        if (draft === lineup && draftId === id) {
+            draft = ordered;
+            selectedProgramme = -1;
+            draftModified = true;
+            renderLineup();
+        }
+    } finally { button.disabled = false; }
+});
+
 function renderLineup() {
+    renderLineupTimeline();
+    renderRecurringFields();
     const list = find('lineup-editor');
     find('lineup-count').textContent = draft.length + (draft.length === 1 ? ' title' : ' titles');
     list.replaceChildren(...draft.map((item, index) => {
         const row = document.createElement('li');
         const label = document.createElement('span');
-        label.textContent = item.title;
+        label.textContent = programmeLabel(item);
+        label.title = label.textContent;
         row.append(label);
         for (const [name, delta] of [['Move up', -1], ['Move down', 1], ['Remove', 0]]) {
             const control = document.createElement('button');
@@ -276,12 +454,9 @@ function renderLineup() {
             control.textContent = delta === -1 ? '↑' : delta === 1 ? '↓' : 'Remove';
             control.title = name;
             control.setAttribute('aria-label', name + ' ' + item.title);
-            control.disabled = delta !== 0 && (index + delta < 0 || index + delta >= draft.length);
+            control.disabled = delta === 0 ? draft.length === 1 : (index + delta < 0 || index + delta >= draft.length);
             control.addEventListener('click', () => {
-                if (delta === 0) draft.splice(index, 1);
-                else [draft[index], draft[index + delta]] = [draft[index + delta], draft[index]];
-                draftModified = true;
-                renderLineup();
+                changeProgramme(index, delta === 0 ? null : index + delta);
                 list.children[Math.min(Math.max(0, index + delta), draft.length - 1)]?.querySelector('button:not(:disabled)')?.focus();
             });
             row.append(control);
@@ -301,6 +476,7 @@ async function refreshChannelView() {
     draftId = null;
     draftModified = false;
     draft = [];
+    selectedProgramme = -1;
     find('lineup-start').textContent = '';
     find('planned-lineups').replaceChildren();
     find('refresh-lineup-source').hidden = true;
@@ -314,7 +490,7 @@ async function refreshChannelView() {
             thumbnail.hidden = false;
         }
         draftId = id;
-        draft = lineup.lineup;
+        draft = lineup.scheduledLineup ?? lineup.lineup;
         const refresh = find('refresh-lineup-source');
         refresh.hidden = !lineup.source;
         refresh.textContent = lineup.source?.[0] === 'plex-playlist' ? 'Refresh from Plex playlist' :
@@ -322,6 +498,7 @@ async function refreshChannelView() {
             lineup.source?.[3] === 'collection' ? 'Refresh from collection' : 'Refresh from genre';
         const form = find('channel-rules');
         form.elements.repeat.value = lineup.repeat ? 'repeat' : 'once';
+        form.elements.nextWeek.value = 'keep';
         form.elements.startsAt.value = '';
         form.elements.startMode.value = 'boundary';
         form.elements.startsAt.required = false;
@@ -401,6 +578,7 @@ async function refreshSchedule() {
                 for (const item of channel.programmes) programmes.set(item.id, item);
             }
         }
+        const now = Date.now();
         const filter = find('schedule-filter').value.trim().toLowerCase();
         const category = find('schedule-category').value;
         const directory = new Map(channelRows.map(row => [row.id, row]));
@@ -452,10 +630,11 @@ async function refreshSchedule() {
             for (const item of channel.programmes.values()) {
                 const tile = document.createElement('button');
                 tile.type = 'button';
-                tile.className = item.startsAt <= Date.now() && item.endsAt > Date.now() ? 'programme on-air' : 'programme';
+                tile.className = item.startsAt <= now && item.endsAt > now ? 'programme on-air' : 'programme';
                 tile.style.left = ((Math.max(from, item.startsAt) - from) / duration * 100) + '%';
                 tile.style.width = ((Math.min(to, item.endsAt) - Math.max(from, item.startsAt)) / duration * 100) + '%';
-                tile.title = item.title + ' · ' + clock.format(item.startsAt) + '–' + clock.format(item.endsAt);
+                const airtime = clock.format(item.startsAt) + '–' + clock.format(item.endsAt);
+                tile.title = programmeLabel(item) + ' · ' + airtime;
                 tile.textContent = item.title;
                 tile.onclick = async () => {
                     const selection = ++guideSelection;
@@ -466,12 +645,49 @@ async function refreshSchedule() {
                     if (!occurrence) return;
                     try {
                         const details = await api('/channels/' + channel.id + '/programmes/' + occurrence[1] + '/' + occurrence[2] + '/details');
-                        if (selection === guideSelection) find('guide-selection').textContent = [label, details.summary].filter(Boolean).join(' · ');
+                        if (!episodeNumber(item) && episodeNumber(details)) {
+                            tile.title = programmeLabel({ ...item, season: details.season, episode: details.episode }) + ' · ' + airtime;
+                        }
+                        if (selection === guideSelection) {
+                            find('guide-selection').textContent = [channel.name, tile.title, details.summary].filter(Boolean).join(' · ');
+                        }
                     } catch { /* The guide retains the scheduled title and time. */ }
+                };
+                async function editGuideProgramme(target) {
+                    if (!await selectChannel(channel.id) || draftId !== channel.id) return;
+                    const lookup = media => {
+                        const matches = draft.map((row, index) => row.itemId === media.itemId ? index : -1).filter(index => index >= 0);
+                        return matches.length === 1 ? matches[0] : -1;
+                    };
+                    selectedProgramme = lookup(item);
+                    if (target) changeProgramme(lookup(target), selectedProgramme);
+                    selectDetail('scheduling');
+                    switchTab(true, true);
+                    renderLineupTimeline();
+                    find('lineup-timeline').children[selectedProgramme]?.focus();
+                    if (selectedProgramme < 0) status('Select the programme in the lineup preview to edit it.');
+                }
+                tile.draggable = true;
+                tile.ondragstart = event => {
+                    guideDrag = { channel: channel.id, item };
+                    event.dataTransfer.setData('text/plain', 'programme');
+                };
+                tile.ondragend = () => { guideDrag = null; };
+                tile.ondragover = event => { if (guideDrag?.channel === channel.id) event.preventDefault(); };
+                tile.ondrop = event => {
+                    event.preventDefault();
+                    if (guideDrag?.channel === channel.id && guideDrag.item.id !== item.id) {
+                        // Resolve the source before async navigation clears the drag state.
+                        const source = guideDrag.item;
+                        editGuideProgramme(source).catch(error => status(error.message, 'error'));
+                    }
+                };
+                tile.oncontextmenu = event => {
+                    event.preventDefault();
+                    editGuideProgramme().catch(error => status(error.message, 'error'));
                 };
                 timeline.append(tile);
             }
-            const now = Date.now();
             if (now >= from && now < to) {
                 const marker = node('span', '', 'schedule-now-marker');
                 marker.style.left = ((now - from) / duration * 100) + '%';
@@ -639,6 +855,23 @@ function switchTab(view, keepDraft = false) {
     }
 }
 
+let playlistLoad;
+function loadPlaylistChoices() {
+    if (playlistLoad) return playlistLoad;
+    const select = find('plex-playlists');
+    find('import-playlist').disabled = true;
+    select.replaceChildren(new Option('Loading playlists…', ''));
+    playlistLoad = api('/plex/playlists').then(rows => {
+        options(select, rows, 'label');
+        if (!rows.length) select.add(new Option('No Plex video playlists available', ''));
+        find('import-playlist').disabled = !rows.length;
+    }).catch(() => {
+        select.replaceChildren(new Option('Could not load Plex playlists', ''));
+        playlistLoad = undefined;
+    });
+    return playlistLoad;
+}
+
 async function selectCreateMethod(method) {
     createMethod = method;
     for (const [mode, form] of [['manual','channel'],['genre','genre-channel'],['playlist','playlist-channel']]) {
@@ -658,6 +891,7 @@ async function selectCreateMethod(method) {
     renderWizard();
     if (method === 'manual' && (wizardStep === 1 || addingToLineup)) await catalogue();
     else catalogueRevision++;
+    if (method === 'playlist') await loadPlaylistChoices();
     if (method === 'genre') await loadGenres();
     else genreRevision++;
 }
@@ -768,6 +1002,8 @@ function bulkChoice(details, label, load) {
             const episodes = await load();
             if (!row.isConnected || selectionRevision !== revision || find('channel').hidden
                 || find('create-panel').hidden || find('workspace').hidden) return;
+            if (new Set([...selected.keys(), ...episodes.map(item => item.itemId)]).size > 1000)
+                throw new Error('A channel can contain up to 1,000 programmes. Choose seasons or episodes instead.');
             for (const item of episodes) selected.set(item.itemId, item);
             selectionCount();
             if (!episodes.length) status('No playable episodes.');
@@ -780,15 +1016,19 @@ function bulkChoice(details, label, load) {
     return row;
 }
 
-function showChoice(library, entry) {
-    async function loadShow() {
-        if (!tvCache.has(library)) {
-            const loading = api('/libraries/' + library + '/tv-tree');
-            tvCache.set(library, loading);
-            loading.catch(() => tvCache.delete(library));
-        }
-        return (await tvCache.get(library)).find(item => item.id === entry.id);
+function showEpisodes(library, id) {
+    const key = library + '/' + id;
+    if (!tvCache.has(key)) {
+        const loading = api('/libraries/' + encodeURIComponent(library) + '/shows/' + encodeURIComponent(id) + '/episodes');
+        tvCache.set(key, loading);
+        loading.catch(() => tvCache.delete(key));
+        if (tvCache.size > 100) tvCache.delete(tvCache.keys().next().value);
     }
+    return tvCache.get(key);
+}
+
+function showChoice(library, entry) {
+    const loadShow = () => showEpisodes(library, entry.id);
     const showDetails = expandable(entry.label, async details => {
         const show = await loadShow();
         if (!details.isConnected) return [];
@@ -1089,6 +1329,8 @@ find('empty-library-setup').addEventListener('click', () => find('open-library-s
 find('view-tab').addEventListener('click', () => switchTab(true));
 find('create-tab').addEventListener('click', action(async () => {
     wizardStep = 0;
+    builderDraft = null;
+    find('wizard-lineup-mode').value = 'auto';
     addingToLineup = false;
     switchTab(false);
     await selectCreateMethod('manual');
@@ -1188,16 +1430,64 @@ find('remove-thumbnail').addEventListener('click', action(async () => {
     status('Thumbnail removed.');
 }));
 const weekdays = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+function recurringEpisodes() {
+    const show = find('weekly-show').value;
+    return [...new Map(draft.filter(item => item.showId && item.showId === show)
+        .map(item => [item.itemId, item])).values()]
+        .sort((a, b) => a.season - b.season || a.episode - b.episode);
+}
+
+function renderRecurringFields() {
+    const series = find('weekly-mode').value === 'series';
+    const cadence = find('weekly-cadence').value;
+    for (const field of ['weekly-cadence-field', 'weekly-show-field', 'weekly-episode-field']) find(field).hidden = !series;
+    find('weekly-day').disabled = series && cadence !== 'weekly';
+    const show = find('weekly-show');
+    const episode = find('weekly-episode');
+    const previousShow = show.value;
+    const previousEpisode = episode.value;
+    const shows = new Map();
+    if (series) for (const item of draft) {
+        if (item.showId && !shows.has(item.showId)) {
+            shows.set(item.showId, item.seriesTitle || item.title.replace(/ - .*$/, ''));
+        }
+    }
+    show.replaceChildren(...[...shows].sort((a, b) => a[1].localeCompare(b[1])).map(([id, title]) => new Option(title, id)));
+    if (shows.has(previousShow)) show.value = previousShow;
+    const episodes = recurringEpisodes();
+    episode.replaceChildren(...episodes.map(item => new Option(
+        'S' + item.season + ' E' + item.episode + ' · ' + (item.episodeTitle || item.title), item.itemId)));
+    if (episodes.some(item => item.itemId === previousEpisode)) episode.value = previousEpisode;
+    const button = find('weekly-add');
+    button.disabled = !draftId || (series && !episodes.length);
+    button.textContent = series ? 'Add recurring show' : 'Add current draft as weekly slot';
+    find('weekly-description').textContent = series ?
+        (episodes.length ? 'One episode airs per slot, in season and episode order. After the last episode, the show starts again from the first available episode.' :
+            'Add episodes to the channel lineup to schedule a recurring show.') :
+        'The slot plays this lineup once each week in lineup order. The regular schedule resumes afterward.';
+}
+
+for (const id of ['weekly-mode', 'weekly-cadence', 'weekly-show']) {
+    find(id).addEventListener('change', renderRecurringFields);
+}
+
 async function showWeekly() {
     const id = find('channels').value;
     const list = find('weekly-slots');
+    const reset = find('weekly-reset-series');
+    reset.disabled = true;
     list.replaceChildren();
     if (!id) return;
     const slots = await api('/channels/' + id + '/weekly');
     if (find('channels').value !== id) return;
+    reset.disabled = !slots.some(slot => slot.cadence);
     list.replaceChildren(...slots.map(slot => {
         const time = new Date(slot.minute * 60000).toISOString().slice(11,16);
-        const label = weekdays[slot.weekday] + ' ' + time + ' UTC · ' + slot.programmes + ' programmes';
+        const days = slot.cadence === 'daily' ? 'Every day' : slot.cadence === 'weekdays' ? 'Monday to Friday' : weekdays[slot.weekday];
+        const label = days + ' ' + time + ' UTC · ' + (slot.cadence ?
+            'One episode per airing · Starts with ' + slot.firstEpisode +
+                (slot.resetAt > Date.now() ? ' · Restart scheduled for ' + new Date(slot.resetAt).toISOString().slice(0, 10) + ' UTC' : '') :
+            slot.programmes + ' programmes');
         const row = node('li', '', 'weekly-slot');
         const remove = node('button', 'Remove');
         remove.type = 'button';
@@ -1212,16 +1502,34 @@ async function showWeekly() {
     }));
     if (!slots.length) list.append(node('li', 'No weekly slots.'));
 }
+find('weekly-reset-series').addEventListener('click', action(async event => {
+    const id = find('channels').value;
+    const button = event.currentTarget;
+    button.disabled = true;
+    try {
+        const result = await api('/channels/' + id + '/weekly/reset-series', {});
+        if (find('channels').value !== id) return;
+        await showWeekly();
+        status(result.count + (result.count === 1 ? ' show restarts' : ' shows restart') +
+            ' from the beginning starting ' + new Date(result.startsAt).toISOString().slice(0, 10) + ' UTC.');
+    } catch (error) {
+        if (find('channels').value === id) button.disabled = false;
+        throw error;
+    }
+}));
 find('weekly-add').addEventListener('click', action(async () => {
     const id = draftId;
     if (!id || id !== find('channels').value || !draft.length) throw new Error('Choose a channel with a lineup.');
     const time = find('weekly-time').value;
     if (!/^\d{2}:\d{2}$/.test(time)) throw new Error('Enter a weekly start time in UTC.');
     const [hours, minutes] = time.split(':').map(Number);
+    const series = find('weekly-mode').value === 'series';
     await api('/channels/' + id + '/weekly', { weekday: Number(find('weekly-day').value),
-        minute: hours * 60 + minutes, lineup: draft });
+        minute: hours * 60 + minutes, lineup: series ? recurringEpisodes() : draft,
+        ...(series ? { cadence: find('weekly-cadence').value, firstEpisode: find('weekly-episode').value } : {}),
+    });
     await showWeekly();
-    status('Weekly slot added.');
+    status(series ? 'Recurring show added.' : 'Weekly slot added.');
 }));
 
 find('rename-channel').addEventListener('submit', action(async event => {
@@ -1240,13 +1548,14 @@ find('channel-rules').addEventListener('submit', action(async event => {
     if (!id || id !== find('channels').value) throw new Error('Select a channel to edit.');
     const form = new FormData(event.currentTarget);
     const starts = form.get('startsAt');
-    const order = form.get('order');
+    const reshuffleNextWeek = form.get('nextWeek') === 'shuffle';
+    if (reshuffleNextWeek && form.get('repeat') !== 'repeat') throw new Error('Choose Repeat lineup to shuffle next week.');
     if (form.get('startMode') === 'boundary' && find('planned-lineups').childElementCount &&
         !window.confirm('Replace the upcoming lineup changes with this schedule?')) return;
     const result = await api('/channels/' + id + '/lineup', { lineup: draft, repeat: form.get('repeat') === 'repeat',
-        startsAt: starts ? new Date(starts).getTime() : undefined, startMode: form.get('startMode'),
+        startsAt: starts ? new Date(starts).getTime() : undefined, startMode: form.get('startMode'), reshuffleNextWeek,
         rules: { episodesPerRun: Number(form.get('episodesPerRun')),
-            randomEpisodes: order === 'shuffle', preserveOrder: order === 'manual' },
+            randomEpisodes: false, preserveOrder: true },
     });
     draftModified = false;
     await channels();
@@ -1274,48 +1583,7 @@ find('access').addEventListener('submit', action(async event => {
     });
     status('Channel access saved.');
 }));
-find('channel').onsubmit = action(async event => {
-    if (wizardStep !== 3 || addingToLineup) return;
-    const form = new FormData(event.currentTarget);
-    const lineup = [...selected.values()];
-    if (!lineup.length) throw new Error('Select at least one programme with a known duration.');
-    const channel = await api('/channels', { name: form.get('name'), ...creationSchedule(), lineup, thumbnail: await creationLogo() });
-    find('new-channel-logo').value = '';
-    find('channel').elements.namedItem('name').value = '';
-    selected.clear();
-    selectionCount();
-    for (const input of find('items').querySelectorAll('input')) input.checked = false;
-    await channels();
-    if (await selectChannel(channel.id)) {
-        selectDetail('lineup');
-        switchTab(true, true);
-    }
-    status('Channel created.');
-});
-
-find('genre-channel').onsubmit = action(async event => {
-    if (wizardStep !== 3) return;
-    const library = find('libraries').selectedOptions[0];
-    if (!library) throw new Error('Select a media library to build a genre channel.');
-    const genre = new FormData(event.currentTarget).get('genre').trim();
-    const name = find('channel').elements.namedItem('name').value.trim();
-    const submit = find('build-genre');
-    submit.disabled = true;
-    status('Building the genre channel…');
-    try {
-        const channel = await api('/channels/from-genre', { library: library.value, genre, name, ...creationSchedule(), thumbnail: await creationLogo() });
-        if (channel.created !== false) find('new-channel-logo').value = '';
-        await channels();
-        if (await selectChannel(channel.id)) {
-            selectDetail('lineup');
-            switchTab(true, true);
-        }
-        status(channel.created === false ? 'This genre already has a channel.' :
-            'Created ' + channel.name + ' with ' + channel.count + (library.dataset.kind === 'show' ? ' episodes.' : ' films.'));
-    } finally {
-        submit.disabled = !find('library-genres').value;
-    }
-});
+for (const form of ['channel', 'genre-channel', 'playlist-channel']) find(form).onsubmit = event => event.preventDefault();
 find('build-all-genres').addEventListener('click', action(async event => {
     const library = find('libraries').selectedOptions[0];
     if (!library) throw new Error('Select a media library.');
@@ -1331,27 +1599,6 @@ find('build-all-genres').addEventListener('click', action(async event => {
         status('Created ' + result.created + ' genre channels. ' + result.existing + ' already existed.');
     } finally { button.disabled = false; }
 }));
-find('playlist-channel').onsubmit = action(async () => {
-    if (wizardStep !== 3) return;
-    const playlist = find('plex-playlists').value;
-    if (!playlist) throw new Error('Choose a Plex playlist.');
-    const button = find('import-playlist');
-    button.disabled = true;
-    try {
-        const name = find('channel').elements.namedItem('name').value.trim();
-        const channel = await api('/channels/from-playlist', { playlist, name, ...creationSchedule(), thumbnail: await creationLogo() });
-        if (channel.created !== false) find('new-channel-logo').value = '';
-        await channels();
-        if (await selectChannel(channel.id)) {
-            selectDetail('lineup');
-            switchTab(true, true);
-        }
-
-        status(channel.created === false ? 'This playlist already has a channel.' : 'Playlist channel created.');
-    } finally {
-        button.disabled = false;
-    }
-});
 
 let libraries = [];
 let configuredLibraries = [];
@@ -1459,6 +1706,141 @@ function creationSchedule() {
             episodesPerRun: Number(find('wizard-run').value) } };
 }
 
+let builderDraft;
+
+async function prepareBuilderDraft() {
+    const name = find('channel').elements.namedItem('name').value.trim();
+    const genre = find('library-genres').value;
+    const library = find('libraries').value;
+    const playlist = find('plex-playlists').value;
+    const key = JSON.stringify([name, createMethod, library, genre, playlist, [...selected.keys()]]);
+    if (key === builderDraft?.key) return;
+    const source = createMethod === 'manual' ? { name, lineup: [...selected.values()] } :
+        await api(createMethod === 'genre' ? '/channels/from-genre' : '/channels/from-playlist',
+            createMethod === 'genre' ? { library, genre, name, preview: true } : { playlist, name, preview: true });
+    if (!source.lineup.length || source.lineup.length > 1000) throw new Error('Choose between 1 and 1,000 programmes.');
+    builderDraft = { ...source, key, order: [...source.lineup], generatedWith: null, edited: false };
+}
+
+async function generateBuilderLineup(force = false) {
+    const draft = builderDraft;
+    const mode = find('wizard-lineup-mode').value;
+    if (!draft) return;
+    const rules = creationSchedule().rules;
+    const key = JSON.stringify(rules);
+    if (mode === 'manual') {
+        if (force) draft.order = [...draft.lineup];
+    } else if (force || !draft.generatedWith || mode === 'auto' && (key !== draft.generatedWith || draft.edited)) {
+        const ordered = await api('/lab/lineup-preview', { lineup: draft.lineup, rules });
+        if (builderDraft !== draft || find('wizard-lineup-mode').value !== mode) return;
+        draft.order = ordered;
+        draft.generatedWith = key;
+        draft.edited = false;
+    }
+    renderBuilderLineup();
+}
+
+function renderBuilderLineup() {
+    const mode = find('wizard-lineup-mode').value;
+    const auto = mode === 'auto';
+    find('wizard-regenerate').hidden = mode === 'manual';
+    find('wizard-order').disabled = find('wizard-run').disabled = mode === 'manual';
+    const draft = builderDraft;
+    find('wizard-lineup-count').textContent = draft ? draft.order.length + ' programmes' : '';
+    let startsAt = creationSchedule().anchor;
+    find('wizard-lineup-items').replaceChildren(...(draft?.order ?? []).map((item, index) => {
+        const row = node('li', '', 'builder-line');
+        const time = new Date(startsAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+        startsAt += item.durationMs;
+        row.title = programmeLabel(item) + ' · ' + time;
+        row.append(node('span', (index + 1) + '. ' + time + ' · ' + programmeLabel(item)));
+        if (auto) return row;
+        for (const [delta, label] of [[-1, 'Up'], [1, 'Down']]) {
+            const button = node('button', label);
+            button.type = 'button';
+            button.disabled = !draft.order[index + delta];
+            button.setAttribute('aria-label', 'Move ' + item.title + ' ' + label.toLowerCase());
+            button.onclick = () => {
+                [draft.order[index], draft.order[index + delta]] = [draft.order[index + delta], draft.order[index]];
+                draft.edited = true;
+                renderBuilderLineup();
+                const buttons = find('wizard-lineup-items').children[index + delta].querySelectorAll('button:not(:disabled)');
+                [...buttons].find(control => control.textContent === label)?.focus();
+                if (!find('wizard-lineup-items').contains(document.activeElement)) buttons[0]?.focus();
+            };
+            row.append(button);
+        }
+        return row;
+    }));
+}
+
+find('wizard-start').addEventListener('change', renderBuilderLineup);
+find('wizard-lineup-mode').addEventListener('change', action(async () => {
+    if (builderDraft && find('wizard-lineup-mode').value === 'manual') {
+        builderDraft.order = [...builderDraft.lineup];
+        builderDraft.generatedWith = null;
+    }
+    renderBuilderLineup();
+    if (find('wizard-lineup-mode').value !== 'manual') await generateBuilderLineup(true);
+}));
+find('wizard-regenerate').addEventListener('click', action(async event => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    try { await generateBuilderLineup(true); }
+    finally { button.disabled = false; }
+}));
+
+function renderLaunchGuide() {
+    const { anchor, repeat } = creationSchedule();
+    const { order, name } = builderDraft;
+    const windowMs = 3 * 3600000;
+    const duration = order.reduce((total, item) => total + item.durationMs, 0);
+    const clock = at => new Date(at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+    const preview = find('wizard-preview');
+    preview.replaceChildren(node('p', order.length + ' programmes · ' + Math.round(duration / 60000) + ' min per cycle'),
+        node('p', (find('wizard-start').value ? new Date(anchor).toLocaleString() : 'Starts on creation · times are approximate') +
+            ' · ' + (repeat ? 'Repeats' : 'Plays once'), 'muted'));
+    const guide = node('div', '', 'launch-guide');
+    guide.setAttribute('aria-label', 'Three-hour TV guide at channel launch');
+    const header = node('div', '', 'launch-guide-row');
+    header.append(node('strong', 'Channel'));
+    const times = node('div', '', 'launch-guide-times');
+    for (let offset = 0; offset < windowMs; offset += halfHour) times.append(node('span', clock(anchor + offset)));
+    header.append(times);
+    const body = node('div', '', 'launch-guide-row');
+    body.append(node('strong', name));
+    const track = node('div', '', 'launch-guide-track');
+    body.append(track);
+    guide.append(header, body);
+    let elapsed = 0, index = 0;
+    const details = node('p', '', 'muted');
+    details.hidden = true;
+    details.setAttribute('aria-live', 'polite');
+    while (elapsed < windowMs && (repeat || index < order.length)) {
+        const item = order[index++ % order.length];
+        const end = Math.min(elapsed + item.durationMs, windowMs);
+        const tile = node('button', item.title, 'programme' + (elapsed === 0 ? ' on-air' : ''));
+        tile.type = 'button';
+        tile.style.left = (elapsed * 100 / windowMs) + '%';
+        tile.style.width = ((end - elapsed) * 100 / windowMs) + '%';
+        tile.title = clock(anchor + elapsed) + ' · ' + programmeLabel(item);
+        tile.setAttribute('aria-label', tile.title);
+        tile.onclick = () => {
+            details.textContent = tile.title;
+            details.hidden = false;
+        };
+        track.append(tile);
+        elapsed = end;
+    }
+    if (elapsed < windowMs) {
+        const idle = node('span','Off air','programme');
+        idle.style.left = elapsed * 100 / windowMs + '%';
+        idle.style.right = '0';
+        track.append(idle);
+    }
+    preview.append(guide, details);
+}
+
 function renderWizard() {
     const standard = !addingToLineup;
     find('wizard-steps').hidden = find('wizard-controls').hidden = !standard;
@@ -1478,18 +1860,9 @@ function renderWizard() {
     find('wizard-review').hidden = !standard || wizardStep !== 3;
     find('wizard-back').hidden = wizardStep === 0;
     find('wizard-next').textContent = wizardStep === 3 ? 'Create channel' : 'Continue';
-    if (standard && wizardStep === 3) {
-        const schedule = creationSchedule();
-        const duration = [...selected.values()].reduce((total, item) => total + item.durationMs, 0);
-        const source = find(createMethod === 'genre' ? 'library-genres' : 'plex-playlists').selectedOptions[0]?.textContent;
-        find('wizard-preview').replaceChildren(
-            node('p', createMethod === 'manual' ? selected.size + ' programmes · ' + Math.round(duration / 60000) + ' min per cycle' :
-                'Source · ' + (source ?? 'Unavailable')),
-            node('p', (find('wizard-start').value ? new Date(schedule.anchor).toLocaleString('en-GB') : 'Starts on creation') +
-                ' · ' + find('wizard-order').selectedOptions[0].textContent + ' · ' + find('wizard-repeat').selectedOptions[0].textContent),
-            ...(createMethod === 'manual' ? [...selected.values()].slice(0, 6).map(item => node('div', item.title)) : [])
-        );
-    }
+    find('wizard-lineup').hidden = !standard || wizardStep !== 2;
+    if (standard && wizardStep === 2) renderBuilderLineup();
+    if (standard && wizardStep === 3 && builderDraft) renderLaunchGuide();
 }
 
 find('wizard-back').onclick = () => { wizardStep--; renderWizard(); };
@@ -1502,16 +1875,34 @@ find('wizard-next').onclick = action(async event => {
     if (wizardStep === 1 && !({ manual: selected.size, genre: find('library-genres').value,
         playlist: find('plex-playlists').value })[createMethod]) throw new Error('Choose content for the channel first.');
     if (wizardStep === 2 && !find('wizard-run').reportValidity()) return;
-    if (wizardStep === 3) {
-        const form = find({ manual: 'channel', genre: 'genre-channel', playlist: 'playlist-channel' }[createMethod]);
-        event.currentTarget.disabled = true;
-        try { await form.onsubmit({ currentTarget: form, preventDefault() {} }); }
-        finally { find('wizard-next').disabled = false; }
-        return;
-    }
-    wizardStep++;
-    if (wizardStep === 1) await selectCreateMethod(createMethod);
-    else renderWizard();
+    const button = event.currentTarget;
+    button.disabled = true;
+    try {
+        if (wizardStep === 1) {
+            await prepareBuilderDraft();
+            if (find('wizard-lineup-mode').value !== 'manual' && !builderDraft.generatedWith) await generateBuilderLineup();
+        }
+        if (wizardStep === 2) await generateBuilderLineup();
+        if (wizardStep === 3) {
+            const schedule = creationSchedule();
+            const channel = await api('/channels', { name: builderDraft.name, genreKey: builderDraft.genreKey,
+                ...schedule, lineup: builderDraft.order, rules: { ...schedule.rules, preserveOrder: true }, thumbnail: await creationLogo() });
+            if (channel.created !== false) {
+                find('new-channel-logo').value = '';
+                name.value = '';
+                selected.clear();
+                selectionCount();
+                builderDraft = null;
+            }
+            await channels();
+            if (await selectChannel(channel.id)) { selectDetail('lineup'); switchTab(true, true); }
+            status(channel.created === false ? 'This source already has a channel.' : 'Channel created.');
+            return;
+        }
+        wizardStep++;
+        if (wizardStep === 1) await selectCreateMethod(createMethod);
+        else renderWizard();
+    } finally { button.disabled = false; }
 });
 
 for (const page of ['dashboard','media','servers','settings']) find(page + '-tab').onclick = () => switchTab(page);
@@ -1585,9 +1976,13 @@ find('select-matches').onclick = action(async event => {
         }
         if (kind === 'series') {
             const ids = new Set(entries.map(row => row.id));
-            const tree = await (tvCache.get(library) ?? api('/libraries/' + library + '/tv-tree'));
-            for (const show of tree) if (ids.has(show.id)) {
-                for (const season of show.seasons) for (const episode of season.episodes) matches.set(episode.itemId, episode);
+            const shows = [...ids];
+            for (let index = 0; index < shows.length; index += 4) {
+                const results = await Promise.all(shows.slice(index,index + 4).map(id => showEpisodes(library, id)));
+                if (state.revision !== catalogueRevision || revision !== selectionRevision) return;
+                for (const show of results) for (const season of show.seasons) {
+                    for (const episode of season.episodes) matches.set(episode.itemId, episode);
+                }
             }
         } else {
             for (const row of entries) if (row.durationMs >= 10000 && row.durationMs <= 86400000) {
@@ -1605,6 +2000,43 @@ const setupForm = find('library-setup-form');
 const selectedLibraries = () => [...find('setup-libraries').querySelectorAll('input:checked')].map(input => input.value);
 let setupPlan;
 
+function showSetupProgress(label, completed = 0, total = 0, count = 0) {
+    const caption = find('setup-progress-label');
+    const progress = find('setup-progress');
+    if (caption.textContent !== label) caption.textContent = label;
+    if (total > 0) { progress.max = total; progress.value = completed; }
+    else progress.removeAttribute('value');
+    find('setup-progress-detail').textContent = [total > 0 ? completed + ' of ' + total + ' steps complete' : '',
+        count > 0 ? count.toLocaleString() + ' read in this step' : ''].filter(Boolean).join(' · ');
+}
+
+async function setupRequest(payload, initial, done) {
+    const progressId = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
+    find('setup-progress-panel').hidden = false;
+    showSetupProgress(initial);
+    let finished = false;
+    let timer;
+    async function poll() {
+        try {
+            const result = await api('/setup/channels/progress/' + progressId);
+            if (!finished) showSetupProgress(result.label, result.completed, result.total, result.count);
+        } catch { /* The main request reports scan and build errors. */ }
+        if (!finished) timer = setTimeout(poll, 300);
+    }
+    timer = setTimeout(poll, 150);
+    try {
+        const result = await api('/setup/channels', { ...payload, progressId });
+        showSetupProgress(done, 1, 1);
+        return result;
+    } catch (error) {
+        find('setup-progress-panel').hidden = true;
+        throw error;
+    } finally {
+        finished = true;
+        clearTimeout(timer);
+    }
+}
+
 function updateSetupCount() {
     const count = selectedLibraries().length;
     find('setup-count').textContent = count + (count === 1 ? ' library selected' : ' libraries selected');
@@ -1614,6 +2046,8 @@ function updateSetupCount() {
 
 function showLibrarySetup(open) {
     find('library-setup').hidden = !open;
+    find('setup-progress-panel').hidden = true;
+    find('create-tab').hidden = open;
     find('workspace').hidden = open;
     find('channel-tabs').hidden = open;
     find('auto-build-tab').hidden = open;
@@ -1651,6 +2085,7 @@ function showLibrarySetup(open) {
 setupForm.addEventListener('change', event => {
     if (find('setup-libraries').contains(event.target)) {
         setupPlan = null;
+        find('setup-progress-panel').hidden = true;
         find('setup-plan').hidden = true;
         find('scan-libraries-again').hidden = true;
         find('confirm-library-setup').textContent = 'Scan libraries';
@@ -1679,11 +2114,13 @@ setupForm.addEventListener('submit', action(async () => {
     const submit = find('confirm-library-setup');
     const choices = find('setup-choices');
     const close = find('close-library-setup');
-    submit.disabled = choices.disabled = close.disabled = true;
-    status('Reading library metadata and building channels…');
+    const scanAgain = find('scan-libraries-again');
+    submit.disabled = choices.disabled = close.disabled = scanAgain.disabled = true;
+    status('');
     try {
         if (!setupPlan) {
-            const plan = await api('/setup/channels', { libraries: selection, preview: true });
+            const plan = await setupRequest({ libraries: selection, preview: true },
+                'Connecting to media servers', 'Channel suggestions ready');
             setupPlan = plan;
             const list = find('setup-candidates');
             list.replaceChildren();
@@ -1712,7 +2149,8 @@ setupForm.addEventListener('submit', action(async () => {
             return;
         }
         const keys = [...find('setup-candidates').querySelectorAll('input:checked')].map(input => input.value);
-        const result = await api('/setup/channels', { plan: setupPlan.id, keys });
+        const result = await setupRequest({ plan: setupPlan.id, keys },
+            'Building channels and schedules', 'Channels and schedules saved');
         configuredLibraries = [...new Set([...configuredLibraries, ...selection])];
         find('libraries').value = selection[0];
         showLibrarySetup(false);
@@ -1722,7 +2160,7 @@ setupForm.addEventListener('submit', action(async () => {
         status('Created ' + result.created + ' channels and started their schedules. ' +
             result.existing + ' channels already existed.' + empty);
     } finally {
-        choices.disabled = close.disabled = false;
+        choices.disabled = close.disabled = scanAgain.disabled = false;
         updateSetupCount();
     }
 }));
@@ -1741,12 +2179,6 @@ try {
         refreshPlayback();
     }, 5000);
     status('');
-    find('import-playlist').disabled = true;
-    api('/plex/playlists').then(rows => {
-        options(find('plex-playlists'), rows, 'label');
-        if (!rows.length) find('plex-playlists').add(new Option('No Plex video playlists available', ''));
-        find('import-playlist').disabled = !rows.length;
-    }).catch(() => find('plex-playlists').add(new Option('Could not load Plex playlists', '')));
     const [setup, libraryRows] = await Promise.all([api('/setup/channels'), api('/libraries')]);
     configuredLibraries = setup.libraries;
     setLibraries(libraryRows);

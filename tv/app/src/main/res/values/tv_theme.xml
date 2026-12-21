@@ -18,4 +18,9 @@
         <item name="android:colorAccent">#315786</item>
         <item name="android:colorControlHighlight">#55315786</item>
     </style>
+    <style name="ChannelCastDialogGreen" parent="ChannelCastDialogDark">
+        <item name="android:colorBackground">#102019</item>
+        <item name="android:colorAccent">#B0F3BA</item>
+        <item name="android:colorControlHighlight">#66397B59</item>
+    </style>
 </resources>

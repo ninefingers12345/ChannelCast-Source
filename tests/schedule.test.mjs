@@ -220,3 +220,74 @@ test('weekly lineups recur, split the regular programme, and resolve playback ID
         assert.equal(store.guide(channel.id, start, start + 1, start)[0].itemId, '2');
     } finally { store.close(); }
 });
+
+test('saved order stays on air until the next-week shuffle starts at a programme boundary', () => {
+    const store = scheduleStore(':memory:', /^\d+$/);
+    try {
+        const sunday = Date.UTC(2026, 11, 20, 3);
+        const anchor = sunday - 3600001;
+        const lineup = ['1', '2', '3'].map(itemId => ({ itemId, title: itemId, durationMs: 60000 }));
+        const channel = store.create({ name: 'TV', anchor, lineup });
+        const saved = [lineup[2], lineup[0], lineup[1]];
+        const update = store.revise(channel.id, { lineup: saved, repeat: true, reshuffleNextWeek: true,
+            rules: { preserveOrder: true, randomEpisodes: false, episodesPerRun: 1 },
+        }, anchor + 1);
+        const first = store.guide(channel.id, update.appliesAt, update.appliesAt + 180000, anchor);
+        assert.deepEqual(first.map(row => row.itemId), ['3', '1', '2']);
+        const around = store.guide(channel.id, sunday - 60000, sunday + 240000, sunday);
+        for (const [index, entry] of around.entries()) {
+            if (index) assert.equal(entry.startsAt, around[index - 1].endsAt);
+            const [, cycle, slot] = entry.id.split('/');
+            assert.equal(store.occurrence(channel.id, +cycle, +slot)?.itemId, entry.itemId);
+        }
+        const shuffled = around.filter(entry => entry.startsAt >= sunday).slice(0, 3).map(row => row.itemId);
+        assert.deepEqual([...shuffled].sort(), ['1', '2', '3']);
+        assert.notDeepEqual(shuffled, ['3', '1', '2']);
+    } finally { store.close(); }
+});
+
+test('recurring series advance one episode per airtime across seasons and weekends', () => {
+    const store = scheduleStore(':memory:', /^\d+$/);
+    try {
+        const monday = Date.UTC(2026, 11, 21);
+        const day = 86400000;
+        const episode = (itemId, season, number) => ({
+            itemId, title: 'Episode ' + itemId, showId: '10', season, episode: number, durationMs: 60000,
+        });
+        const lineup = [episode('3', 5, 1), episode('1', 4, 3), episode('2', 4, 4), episode('4', 5, 2)];
+        const { id } = store.create({ name: 'TV', anchor: monday, lineup });
+        store.addWeekly(id, { weekday: 1, minute: 1080, lineup, cadence: 'weekdays', firstEpisode: '1' }, monday);
+        store.addWeekly(id, { weekday: 1, minute: 1200, lineup, cadence: 'weekly', firstEpisode: '2' }, monday);
+        assert.throws(() => store.addWeekly(id, { weekday: 2, minute: 1080, lineup }, monday), /overlaps/);
+        function airing(days, hours) {
+            const when = monday + days * day + hours * 3600000;
+            const result = store.guide(id, when, when + 1, when)[0];
+            const [, cycle, index] = result.id.split('/');
+            assert.equal(store.occurrence(id, Number(cycle), Number(index)).itemId, result.itemId);
+            return { item: result.itemId, recurring: Number(cycle) >= 1000000000 };
+        }
+        for (const [day, item] of [[0, '1'], [1, '2'], [2, '3'], [3, '4'], [4, '1'], [7, '2']]) {
+            assert.deepEqual(airing(day, 18), { item, recurring: true });
+        }
+        assert.equal(airing(5, 18).recurring, false);
+        assert.equal(airing(0, 20).item, '2');
+        assert.equal(airing(7, 20).item, '3');
+        const otherShow = [
+            { ...episode('5', 1, 0), showId: '11' },
+            { ...episode('6', 1, 1), showId: '11' },
+            { ...episode('7', 1, 2), showId: '11' },
+        ];
+        store.addWeekly(id, { weekday: 1, minute: 1140, lineup: otherShow, cadence: 'daily', firstEpisode: '7' }, monday);
+        store.addWeekly(id, { weekday: 1, minute: 1260, lineup: [lineup[0]] }, monday);
+        const reset = store.resetRecurringSeries(id, monday + day);
+        assert.deepEqual(reset, { count: 3, startsAt: monday + 7 * day });
+        assert.deepEqual(store.resetRecurringSeries(id, monday + 2 * day), reset);
+        assert.equal(airing(4, 18).item, '1');
+        assert.equal(airing(7, 18).item, '1'); // Earliest available when S1 E1 is missing.
+        assert.equal(airing(8, 18).item, '2');
+        assert.equal(airing(7, 19).item, '6'); // S1 E1, even with a special before it.
+        assert.equal(airing(8, 19).item, '7');
+        assert.equal(airing(7, 20).item, '1');
+        assert.equal(airing(7, 21).item, '3');
+    } finally { store.close(); }
+});

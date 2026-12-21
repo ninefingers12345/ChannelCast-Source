@@ -22,8 +22,8 @@ final class TvTheme {
             0xff142c43, 0xff375469, 0xff185987, 0xff123f70, 0xff9c2840),
         DARK_BLUE("Dark Blue", 0xff071b32, 0xff0e2846, 0xff163a61, 0xff244d77,
             0xfff0f7ff, 0xffb5cce4, 0xff77c6ff, 0xff9bd8ff, 0xffff737b),
-        DARK_GREEN("Dark Green", 0xff0b2019, 0xff142d24, 0xff1d4032, 0xff305848,
-            0xffeffaf2, 0xffb4d3c0, 0xff8ce1a7, 0xffb0f3ba, 0xffff777c),
+        DARK_GREEN("Dark Green", 0xff07110d, 0xff0b1812, 0xff102019, 0xff193328,
+            0xfff2f5f3, 0xffa3b5aa, 0xff78bd96, 0xffb0f3ba, 0xffff777c),
         PURPLE("Purple", 0xff1e132c, 0xff2d1c42, 0xff402858, 0xff53386f,
             0xfff7efff, 0xffd3bde8, 0xffd3a2ff, 0xffeac7ff, 0xffff859d),
         BLACK("Black", 0xff000000, 0xff111111, 0xff202020, 0xff373737,
@@ -122,8 +122,9 @@ final class TvTheme {
     }
 
     static AlertDialog.Builder dialog(Context context) {
-        return new AlertDialog.Builder(context, selected.light() ? R.style.ChannelCastDialogLight
-            : R.style.ChannelCastDialogDark);
+        int theme = selected == Preset.DARK_GREEN ? R.style.ChannelCastDialogGreen :
+            selected.light() ? R.style.ChannelCastDialogLight : R.style.ChannelCastDialogDark;
+        return new AlertDialog.Builder(context, theme);
     }
 
     private TvTheme() {}

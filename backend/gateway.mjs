@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { isIPv4 } from 'node:net';
 import { mediaDelivery, mediaResponse, mediaType, singleRange } from './media-transfer.mjs';
@@ -90,9 +90,12 @@ async function programmeArtwork(source, id, item) {
         path = [item.art, item.thumb].find(value =>
             typeof value === 'string' && /^\/library\/metadata\/\d+\/(?:art|thumb)(?:\/\d+)?$/.test(value));
     }
+    return imageData(source, path, 1024 * 1024);
+}
+
+async function imageData(source, path, limit) {
     if (!path) return undefined;
     try {
-        const limit = 1024 * 1024;
         const response = await source.upstreamRequest(path, { accept: 'image/*', signal: AbortSignal.timeout(2000) });
         const mime = response.headers.get('content-type')?.split(';')[0];
         if (!response.ok || !response.body || !/^image\/(jpeg|png|webp)$/.test(mime) ||
@@ -111,6 +114,37 @@ async function programmeArtwork(source, id, item) {
     } catch {
         return undefined;
     }
+}
+
+function principalCast(item) {
+    return (item?.People ?? item?.Role ?? []).filter(person => (!person.Type || person.Type === 'Actor') &&
+        typeof (person.Name ?? person.tag) === 'string').slice(0, 5);
+}
+
+function castDetails(source, cast) {
+    return Promise.all(cast.map(async person => {
+        const thumb = person.thumb;
+        const path = source.jellyfin ? typeof person.Id === 'string' && source.id.test(person.Id) && person.PrimaryImageTag
+            ? '/Items/' + person.Id + '/Images/Primary?maxWidth=96&maxHeight=96' : '' :
+            typeof thumb === 'string' && /^\/library\/metadata\/\d+\/thumb(?:\/\d+)?$/.test(thumb)
+                ? '/photo/:/transcode?' + new URLSearchParams({ width: 96, height: 96, minSize: 0, url: thumb }) : '';
+        return { name: person.Name ?? person.tag, role: person.Role ?? person.role ?? '',
+            image: await imageData(source, path, 48 * 1024) };
+    }));
+}
+
+function mediaTrackOptions(item) {
+    return (item.MediaStreams ?? item.Media?.[0]?.Part?.[0]?.Stream ?? []).flatMap(track => {
+        const type = track.Type === 'Audio' || track.streamType === 2 ? 'audio' :
+            track.Type === 'Subtitle' || track.streamType === 3 ? 'subtitle' : '';
+        const id = track.Index ?? track.index ?? track.id;
+        if (!type || !Number.isSafeInteger(Number(id))) return [];
+        const language = track.Language ?? track.languageCode ?? track.languageTag ?? '';
+        const label = track.Title ?? track.title ?? '';
+        const codec = track.Codec ?? track.codec ?? '';
+        return [{ id: String(id), type, language, label, codec,
+            display: track.DisplayTitle ?? track.displayTitle ?? [language, label, codec].filter(Boolean).join(' � ') }];
+    });
 }
 
 export function gateway({ upstream, token, key, provider = 'plex', extraSources = [], scheduleFile,
@@ -166,13 +200,13 @@ export function gateway({ upstream, token, key, provider = 'plex', extraSources 
         return source?.id.test(id) ? { source, alias, id } : undefined;
     }
     const reference = (alias, id) => alias ? alias + ':' + id : id;
-    async function catalogueRows(resolved, kind, res) {
+    async function catalogueRows(resolved, kind, res, singleShow = false, report) {
         const { source, alias, id } = resolved;
         const rows = new Map();
         for (let offset = 0; !res.destroyed && offset <= 100000; offset += 50) {
             const limit = '50';
             const page = source.jellyfin ? await source.jellyfin.items(id, kind, String(offset), '', '', true) :
-                ((await source.metadata('/library/sections/' + id + '/all?' + new URLSearchParams({
+                ((await source.metadata((singleShow ? '/library/metadata/' + id + '/allLeaves?' : '/library/sections/' + id + '/all?') + new URLSearchParams({
                     type: kind === 'show' ? '4' : kind === 'series' ? '2' : '1',
                     'X-Plex-Container-Start': String(offset), 'X-Plex-Container-Size': limit,
                 }))).Metadata ?? []).map(row => ({
@@ -190,6 +224,7 @@ export function gateway({ upstream, token, key, provider = 'plex', extraSources 
                 if (source.id.test(row.id)) rows.set(row.id, { ...row, id: reference(alias, row.id),
                     showId: source.id.test(row.showId ?? '') ? reference(alias, row.showId) : undefined });
             }
+            report?.(rows.size);
             if (page.length < Number(limit)) return [...rows.values()];
             if (before === rows.size) throw new Error('Provider did not advance the catalogue page.');
         }
@@ -231,16 +266,16 @@ export function gateway({ upstream, token, key, provider = 'plex', extraSources 
         return lineup;
     }
 
-    async function libraryGroups(library, kind, res, includeStations = false, includeRecent = false) {
+    async function libraryGroups(library, kind, res, includeStations = false, includeRecent = false, report) {
         const resolved = resolve(library);
         const shows = new Map();
         if (kind === 'show') {
-            for (const series of await catalogueRows(resolved, 'series', res)) shows.set(series.id, series);
+            for (const series of await catalogueRows(resolved, 'series', res, false, count => report?.('TV series', count))) shows.set(series.id, series);
         }
         const groups = new Map();
         const recent = [];
         const recentCutoff = Date.now() - 45 * 86400000;
-        for (const row of await catalogueRows(resolved, kind, res)) {
+        for (const row of await catalogueRows(resolved, kind, res, false, count => report?.(kind === 'show' ? 'episodes' : 'films', count))) {
             if (!playable(row)) continue;
             if (includeRecent && row.addedAt >= recentCutoff) recent.push(row);
             const show = shows.get(row.showId);
@@ -335,6 +370,7 @@ export function gateway({ upstream, token, key, provider = 'plex', extraSources 
     let adminTicket;
     let browserAdmin;
     let setupPlan;
+    let setupProgress;
     let loginWindow = Date.now();
     let loginAttempts = 0;
     let buildingSetup = false;
@@ -461,7 +497,7 @@ export function gateway({ upstream, token, key, provider = 'plex', extraSources 
             }
             if (req.method === 'GET' && adminFiles.has(path)) {
                 const [file, type] = adminFiles.get(path);
-                const bytes = readFileSync(new URL('../admin-web/' + file, import.meta.url));
+                const bytes = await readFile(new URL('../admin-web/' + file, import.meta.url));
                 res.writeHead(200, {
                     'Content-Type': type.startsWith('image/') ? type : type + '; charset=utf-8',
                     'Cache-Control': 'no-store',
@@ -669,6 +705,11 @@ export function gateway({ upstream, token, key, provider = 'plex', extraSources 
                 return json(200, Object.fromEntries(Object.entries(previous).map(([key, ids]) =>
                     [key, ids.filter(id => available.has(id))])));
             }
+            const resetSeriesRoute = /^\/channels\/([a-f0-9-]{36})\/weekly\/reset-series$/.exec(path);
+            if (admin && schedule && resetSeriesRoute && req.method === 'POST') {
+                const reset = schedule.resetRecurringSeries(resetSeriesRoute[1], Date.now());
+                return reset ? json(200, reset) : json(404, { error: 'Channel unavailable.' });
+            }
             const weeklyRoute = /^\/channels\/([a-f0-9-]{36})\/weekly(?:\/([a-f0-9-]{36}))?$/.exec(path);
             if (admin && schedule && weeklyRoute) {
                 const [, channel, slot] = weeklyRoute;
@@ -814,7 +855,7 @@ export function gateway({ upstream, token, key, provider = 'plex', extraSources 
                 return json(200, result);
             }
             if (admin && schedule && path === '/channels/from-genre' && req.method === 'POST') {
-                const { library, genre, name, thumbnail, anchor = Date.now(), repeat, rules } = await readLineup(req);
+                const { library, genre, name, thumbnail, anchor = Date.now(), repeat, rules, preview } = await readLineup(req);
                 const resolved = typeof library === 'string' ? resolve(library) : undefined;
                 const genreName = typeof genre === 'string' ? genre.trim() : '';
                 const channelName = typeof name === 'string' ? name.trim() || genreName : genreName;
@@ -829,6 +870,7 @@ export function gateway({ upstream, token, key, provider = 'plex', extraSources 
                         row => row.name.toLowerCase() === genreName.toLowerCase());
                     if (res.destroyed) return;
                     if (!group) return json(422, { error: 'No playable episodes match that genre.' });
+                    if (preview === true) return json(200, { ...group, name: channelName });
                     const channel = schedule.create({ ...group, name: channelName, anchor, repeat, rules, thumbnail });
                     return json(channel.created === false ? 200 : 201, { ...channel, count: group.lineup.length });
                 }
@@ -862,16 +904,26 @@ export function gateway({ upstream, token, key, provider = 'plex', extraSources 
                 }
                 if (res.destroyed) return;
                 if (!lineup.size) return json(422, { error: 'No playable films match that genre in the selected library.' });
-                const channel = schedule.create({ name: channelName, anchor, repeat, rules, lineup: [...lineup.values()],
-                    genreKey: JSON.stringify([library, 'movie', target]), thumbnail });
+                const draft = { name: channelName, lineup: [...lineup.values()], genreKey: JSON.stringify([library, 'movie', target]) };
+                if (preview === true) return json(200, draft);
+                const channel = schedule.create({ ...draft, anchor, repeat, rules, thumbnail });
                 return json(channel.created === false ? 200 : 201, { ...channel, count: lineup.size });
+            }
+            const setupProgressRoute = /^\/setup\/channels\/progress\/([a-f0-9]{32})$/.exec(path);
+            if (admin && schedule && setupProgressRoute && req.method === 'GET') {
+                return setupProgress?.id === setupProgressRoute[1] ? json(200, setupProgress) :
+                    json(404, { error: 'Channel setup progress is unavailable.' });
             }
             if (admin && schedule && path === '/setup/channels' && req.method === 'GET') {
                 const libraries = schedule.setupLibraries();
                 return json(200, { needed: libraries.length === 0 && schedule.list().length === 0, libraries });
             }
             if (admin && schedule && path === '/setup/channels' && req.method === 'POST') {
-                const { libraries, preview, plan, keys } = await readLineup(req);
+                const { libraries, preview, plan, keys, progressId } = await readLineup(req);
+                const progress = (label, completed, total, count = 0) => {
+                    if (typeof progressId === 'string' && /^[a-f0-9]{32}$/.test(progressId))
+                        setupProgress = { id: progressId, label, completed, total, count };
+                };
                 if (plan !== undefined) {
                     if (!setupPlan || setupPlan.id !== plan || setupPlan.expires <= Date.now()) {
                         return json(409, { error: 'This preview expired. Scan your libraries again.' });
@@ -880,7 +932,9 @@ export function gateway({ upstream, token, key, provider = 'plex', extraSources 
                         return json(400, { error: 'Select at least one channel from this preview.' });
                     }
                     const selected = [...new Set(keys)].map(key => setupPlan.candidates.get(key));
+                    progress('Building channels and schedules', 0, 0);
                     const result = schedule.createFromLibraries(setupPlan.libraries, selected, Date.now());
+                    progress('Channels and schedules saved', 1, 1);
                     const empty = setupPlan.empty;
                     setupPlan = undefined;
                     return json(200, { ...result, empty });
@@ -893,30 +947,40 @@ export function gateway({ upstream, token, key, provider = 'plex', extraSources 
                 buildingSetup = true;
                 try {
                     const selected = [...new Set(libraries)];
+                    progress('Connecting to media servers', 0, 0);
                     const available = new Map((await discoverLibraries()).map(row => [row.id, row]));
                     if (selected.some(id => !available.has(id))) {
                         return json(400, { error: 'One or more selected libraries are unavailable. Reload the library list.' });
                     }
                     const candidates = [];
                     const empty = [];
+                    const plexAliases = preview === true ? new Set(selected.map(resolve)
+                        .filter(row => row.source.provider === 'plex').map(row => row.alias)) : new Set();
+                    const total = selected.length * (preview === true ? 2 : 1) + plexAliases.size + 1;
+                    let completed = 0;
                     for (const id of selected) {
                         if (res.destroyed) return;
                         const library = available.get(id);
-                        const groups = await libraryGroups(id, library.kind, res, true, preview === true);
+                        progress('Scanning ' + (library.kind === 'show' ? 'TV' : 'films') + ' · ' + library.label, completed, total);
+                        const groups = await libraryGroups(id, library.kind, res, true, preview === true,
+                            (kind, count) => progress('Scanning ' + kind + ' · ' + library.label, completed, total, count));
+                        completed++;
                         if (!groups.length) empty.push(library.label);
                         candidates.push(...groups);
                     }
                     if (res.destroyed) return;
                     if (preview === true) {
-                        const plexAliases = new Set(selected.map(resolve).filter(row => row.source.provider === 'plex').map(row => row.alias));
                         const unavailable = [];
                         for (const library of selected) {
                             if (res.destroyed) return;
+                            progress('Checking collections · ' + available.get(library).label, completed, total);
                             try { candidates.push(...await collectionGroups(library, available.get(library).kind, res)); }
                             catch { unavailable.push(available.get(library).label + ' collections'); }
+                            completed++;
                         }
                         for (const alias of plexAliases) {
                             const source = sources.get(alias);
+                            progress('Checking playlists · ' + (alias || 'Plex'), completed, total);
                             try {
                                 const { Metadata: playlists = [] } = await source.metadata('/playlists?playlistType=video');
                                 for (const entry of playlists.slice(0, 50)) {
@@ -930,8 +994,10 @@ export function gateway({ upstream, token, key, provider = 'plex', extraSources 
                                         genreKey: JSON.stringify(['plex-playlist', reference(alias, id)]) });
                                 }
                             } catch { unavailable.push(alias || 'Primary Plex server'); }
+                            completed++;
                         }
                         if (!candidates.length) return json(422, { error: 'No playable channel suggestions were found.' });
+                        progress('Preparing channel suggestions', completed, total);
                         const id = randomBytes(18).toString('hex');
                         const channels = candidates.map(group => {
                             const [source, kind, , type] = JSON.parse(group.genreKey);
@@ -947,6 +1013,7 @@ export function gateway({ upstream, token, key, provider = 'plex', extraSources 
                         setupPlan = { id, expires: Date.now() + 600000, libraries: selected, empty,
                             candidates: new Map(candidates.map(group => [group.genreKey, group])) };
                         setTimeout(() => { if (setupPlan?.id === id) setupPlan = undefined; }, 600000).unref();
+                        progress('Channel suggestions ready', total, total);
                         return json(200, { id, channels, unavailable });
                     }
                     if (!candidates.length) return json(422, { error: 'No playable genres or networks with at least four shows were found.' });
@@ -986,8 +1053,8 @@ export function gateway({ upstream, token, key, provider = 'plex', extraSources 
                     throw error;
                 }
             }
-            const programme = /^\/channels\/([a-f0-9-]{36})\/programmes\/([0-9]+)\/([0-9]+)\/(details(?:\?text=1)?|play(?:\/720p)?)$/.exec(path);
-            if (schedule && programme && (programme[4] === 'details' ? req.method === 'GET' :
+            const programme = /^\/channels\/([a-f0-9-]{36})\/programmes\/([0-9]+)\/([0-9]+)\/(details(?:\?text=[12])?|play(?:\/720p)?)$/.exec(path);
+            if (schedule && programme && (programme[4].startsWith('details') ? req.method === 'GET' :
                 accounts && req.method === 'POST')) {
                 const programmeChannel = programme[1];
                 const detailsOnly = programme[4].startsWith('details');
@@ -1010,11 +1077,13 @@ export function gateway({ upstream, token, key, provider = 'plex', extraSources 
                     const text = value => typeof value === 'string' ? value.trim().slice(0, 2000) : undefined;
                     let summary = text(item.Overview ?? item.summary) || occurrence.summary;
                     const parentId = item.SeriesId ?? item.grandparentRatingKey;
-                    if (!summary && typeof parentId === 'string' && source.id.test(parentId)) {
+                    let cast = programme[4].endsWith('=2') ? principalCast(item) : undefined;
+                    if ((!summary || cast?.length === 0) && typeof parentId === 'string' && source.id.test(parentId)) {
                         try {
                             const parent = source.jellyfin ? await source.jellyfin.programmeDetails(parentId) :
                                 (await source.metadata('/library/metadata/' + parentId)).Metadata?.[0];
-                            summary = text(parent?.Overview ?? parent?.summary);
+                            summary ||= text(parent?.Overview ?? parent?.summary);
+                            if (cast?.length === 0) cast = principalCast(parent);
                         } catch {}
                     }
                     return json(200, {
@@ -1025,6 +1094,8 @@ export function gateway({ upstream, token, key, provider = 'plex', extraSources 
                         year: item.ProductionYear ?? item.year,
                         rating: text(item.OfficialRating ?? item.contentRating),
                         summary,
+                        ...(cast ? { cast: await castDetails(source, cast), durationMs: occurrence.durationMs,
+                            genres: (item.Genres ?? item.Genre?.map(row => row.tag) ?? []).filter(Boolean).join(' � ') } : {}),
                         resolution: item.SeriesName || item.grandparentTitle ? undefined :
                             source.jellyfin ? jellyfinResolution(item.MediaStreams) : plexResolution(item.Media, true),
                         artwork: programme[4] === 'details' ? await programmeArtwork(source, id, item) : undefined,
@@ -1035,6 +1106,41 @@ export function gateway({ upstream, token, key, provider = 'plex', extraSources 
                     res, json, programmeChannel, occurrence.title, req.headers['x-jellycast-media-auth'] === 'bearer');
             }
             if (!admin) return json(403, { error: 'This operation requires the local administrator.' });
+            const mediaTracks = /^\/lab\/media\/([a-z0-9:-]{1,100})\/tracks$/i.exec(path);
+            if (schedule && mediaTracks && ['GET', 'POST'].includes(req.method)) {
+                const itemId = mediaTracks[1];
+                const media = resolve(itemId);
+                if (!media) return json(404, { error: 'Media item unavailable.' });
+                const { source, id } = media;
+                const item = source.jellyfin ? await source.jellyfin.programmeDetails(id) :
+                    (await source.metadata('/library/metadata/' + id)).Metadata?.[0];
+                if (!item || !['Movie', 'Episode', 'movie', 'episode'].includes(item.Type ?? item.type)) {
+                    return json(404, { error: 'Choose a film or television episode.' });
+                }
+                const tracks = mediaTrackOptions(item);
+                if (req.method === 'GET') return json(200, { tracks, preferences: schedule.mediaTracks(itemId) });
+                const submitted = await readLineup(req);
+                const preferences = {};
+                for (const key of ['audioLanguage', 'subtitleLanguage']) {
+                    const value = submitted[key] ?? '';
+                    if (typeof value !== 'string' || value && !/^[a-z]{2,3}$/i.test(value)) {
+                        return json(400, { error: 'Enter a two- or three-letter language code.' });
+                    }
+                    if (value) preferences[key] = value.toLowerCase();
+                }
+                const mode = submitted.subtitleMode ?? '';
+                if (!['', 'inherit', 'off', 'on', 'automatic'].includes(mode)) return json(400, { error: 'Choose a subtitle mode.' });
+                if (mode && mode !== 'inherit') preferences.subtitleMode = mode;
+                for (const [key, type] of [['audioTrack', 'audio'], ['subtitleTrack', 'subtitle']]) {
+                    const value = submitted[key] ?? '';
+                    if (!value) continue;
+                    const track = tracks.find(candidate => candidate.type === type && candidate.id === value);
+                    if (!track) return json(400, { error: 'The selected track is no longer available.' });
+                    preferences[key] = track;
+                }
+                schedule.setMediaTracks(itemId, preferences);
+                return json(200, { tracks, preferences });
+            }
             const channelStatistics = /^\/lab\/channels\/([a-f0-9-]{36})\/statistics$/.exec(path);
             if (schedule && channelStatistics && req.method === 'GET') {
                 const id = channelStatistics[1];
@@ -1127,7 +1233,7 @@ export function gateway({ upstream, token, key, provider = 'plex', extraSources 
                 return json(200, lists.flatMap(result => result.status === 'fulfilled' ? result.value : []));
             }
             if (schedule && path === '/channels/from-playlist' && req.method === 'POST') {
-                const { playlist, name, thumbnail, anchor = Date.now(), repeat, rules } = await readLineup(req);
+                const { playlist, name, thumbnail, anchor = Date.now(), repeat, rules, preview } = await readLineup(req);
                 const resolved = typeof playlist === 'string' ? resolve(playlist) : undefined;
                 if (!resolved || resolved.source.provider !== 'plex') return json(400, { error: 'Choose a Plex video playlist.' });
                 const { source, alias, id } = resolved;
@@ -1141,9 +1247,33 @@ export function gateway({ upstream, token, key, provider = 'plex', extraSources 
                 const lineup = await playlistLineup(resolved, res);
                 if (res.destroyed) return;
                 if (!lineup.length) return json(422, { error: 'No playable films or episodes in this playlist.' });
-                const channel = schedule.create({ name: label, anchor, repeat, rules, lineup,
-                    genreKey: JSON.stringify(['plex-playlist', playlist]), thumbnail });
+                const draft = { name: label, lineup, genreKey: JSON.stringify(['plex-playlist', playlist]) };
+                if (preview === true) return json(200, draft);
+                const channel = schedule.create({ ...draft, anchor, repeat, rules, thumbnail });
                 return json(channel.created === false ? 200 : 201, channel);
+            }
+            if (schedule && path === '/lab/lineup-preview' && req.method === 'POST') {
+                try { return json(200, schedule.preview(await readLineup(req))); }
+                catch (error) {
+                    if (error instanceof TypeError) return json(400, { error: error.message });
+                    throw error;
+                }
+            }
+            const showEpisodes = /^\/libraries\/([a-z0-9:-]+)\/shows\/([a-z0-9:-]+)\/episodes$/i.exec(path);
+            if (showEpisodes && req.method === 'GET') {
+                const library = resolve(showEpisodes[1]);
+                const show = resolve(showEpisodes[2]);
+                if (!library || !show || show.alias !== library.alias) return json(400, { error: 'Invalid show identifier.' });
+                const episodes = (await catalogueRows(show, 'show', res, true)).filter(row => playable(row) && row.showId === showEpisodes[2]);
+                const seasons = new Map();
+                for (const row of episodes) {
+                    const number = row.season ?? 0;
+                    if (!seasons.has(number)) seasons.set(number, []);
+                    seasons.get(number).push({ ...lineupItem(row), label: row.title });
+                }
+                if (!res.destroyed) return json(200, { id: showEpisodes[2], seasons: [...seasons].sort(([a],[b]) => a-b)
+                    .map(([number, rows]) => ({ number, episodes: rows.sort((a,b) => a.episode-b.episode) })) });
+                return;
             }
             const tv = /^\/libraries\/([a-z0-9:-]+)\/tv-tree$/i.exec(path);
             if (tv && req.method === 'GET') {
@@ -1248,7 +1378,9 @@ export function gateway({ upstream, token, key, provider = 'plex', extraSources 
                 controller: new AbortController() };
             active.set(control, current);
             streams.set(id, current);
-            return json(200, { path: transcode?.path ?? '/stream/' + id, ...(viewer && !viewer.preview ? { playbackId: id } : {}) });
+            return json(200, { path: transcode?.path ?? '/stream/' + id,
+                ...(viewer && !viewer.preview ? { playbackId: id } : {}),
+                trackPreferences: schedule?.mediaTracks(itemId) });
         } catch (error) {
             if (error.upstreamStatus === 404 || error.upstreamStatus === 410)
                 return json(404, { error: 'The scheduled media is unavailable.' });

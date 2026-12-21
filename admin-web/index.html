@@ -33,6 +33,11 @@
 <section id="library-setup" aria-labelledby="library-setup-heading" hidden>
   <h2 id="library-setup-heading">Choose your libraries</h2>
   <p>ChannelCast uses genres and TV station metadata from the libraries you choose to build channels and start their schedules.</p>
+  <div id="setup-progress-panel" hidden>
+    <label id="setup-progress-label" for="setup-progress" role="status"></label>
+    <progress id="setup-progress" max="1"></progress>
+    <p id="setup-progress-detail" class="muted"></p>
+  </div>
   <form id="library-setup-form">
     <fieldset id="setup-choices">
       <legend>Film and TV libraries</legend>
@@ -112,17 +117,30 @@
     <label>Start mode<select name="startMode"><option value="boundary">At a programme boundary</option><option value="exact">At an exact time</option></select></label>
     <label>New start time<input name="startsAt" type="datetime-local" aria-describedby="lineup-start"></label>
     <label>Playback schedule<select name="repeat"><option value="repeat">Repeat lineup</option><option value="once">Play once</option></select></label>
-    <label>Programme order<select name="order"><option value="manual">Use lineup order</option><option value="sequence">Sequential by show</option><option value="shuffle">Shuffle within shows</option></select></label>
+    <label>Generation order<select name="order"><option value="manual">Use lineup order</option><option value="sequence">Sequential by show</option><option value="shuffle">Shuffle within shows</option></select></label>
     <label>Episodes from one show in a row<input name="episodesPerRun" type="number" required min="1" max="20" value="1"></label>
     </fieldset>
     <p id="lineup-start" class="muted" aria-live="polite"></p>
     <ul id="planned-lineups" class="data-list" aria-label="Upcoming lineup changes"></ul>
-    <fieldset class="rule-fields"><legend>Weekly time slots</legend>
+    <fieldset><legend>Lineup preview</legend>
+      <p class="muted">Drag programmes to reorder them, or select one to move or remove it. The timeline shows the draft rotation. Weekly time slots override it. Changes take effect when saved.</p>
+      <button id="regenerate-schedule" type="button">Generate order from rules</button>
+      <div id="lineup-timeline" aria-label="Draft programme timeline" class="lineup-timeline"></div>
+      <div id="lineup-timeline-actions" class="lineup-timeline-actions" hidden></div>
+      <label>Next week<select name="nextWeek"><option value="keep">Keep repeating saved order</option><option value="shuffle">Shuffle at the first programme boundary after Sunday 03:00 UTC</option></select></label>
+    </fieldset>
+    <fieldset class="rule-fields"><legend>Recurring time slots</legend>
+      <label>What airs<select id="weekly-mode"><option value="lineup">Repeat a lineup</option><option value="series">Advance a TV show in episode order</option></select></label>
+      <label id="weekly-cadence-field" hidden>Frequency<select id="weekly-cadence"><option value="weekly">Weekly</option><option value="weekdays">Monday to Friday</option><option value="daily">Every day</option></select></label>
+      <label id="weekly-show-field" hidden>TV show<select id="weekly-show"></select></label>
+      <label id="weekly-episode-field" hidden>First episode to air<select id="weekly-episode"></select></label>
       <label>Day<select id="weekly-day"><option value="1">Monday</option><option value="2">Tuesday</option><option value="3">Wednesday</option><option value="4">Thursday</option><option value="5">Friday</option><option value="6">Saturday</option><option value="0">Sunday</option></select></label>
       <label>Start time (UTC)<input id="weekly-time" type="time"></label>
       <button id="weekly-add" type="button">Add current draft as weekly slot</button>
-      <p class="muted">The slot plays this lineup once each week in lineup order. The regular schedule resumes afterward.</p>
-      <ul id="weekly-slots" class="data-list" aria-label="Weekly slots"></ul>
+      <p class="muted" id="weekly-description">The slot plays this lineup once each week in lineup order. The regular schedule resumes afterward.</p>
+      <ul id="weekly-slots" class="data-list" aria-label="Recurring time slots"></ul>
+      <button id="weekly-reset-series" type="button" disabled>Set all shows to S1 E1</button>
+      <p class="muted">Restarts all recurring shows on this channel from next Monday (UTC). If S1 E1 is missing, the earliest available episode airs first.</p>
     </fieldset>
     </div>
     <button class="primary">Save lineup and schedule</button>
@@ -204,6 +222,12 @@
     <label>Programme order<select id="wizard-order"><option value="shuffle">Shuffle within shows</option><option value="sequence">Sequential by show</option><option value="manual">Use lineup order</option></select></label>
     <label>Episodes from one show in a row<input id="wizard-run" type="number" min="1" max="20" value="1" required></label>
   </div>
+  <section id="wizard-lineup" hidden>
+    <div class="section-heading"><h3>Detailed lineup</h3><span id="wizard-lineup-count" class="muted"></span></div>
+    <label>Build method<select id="wizard-lineup-mode"><option value="auto">Auto-generate lineup</option><option value="manual">Make it yourself</option><option value="edit">Edit the auto-generated lineup</option></select></label>
+    <button type="button" id="wizard-regenerate">Generate lineup</button>
+    <ol id="wizard-lineup-items" class="data-list" aria-label="Lineup in playback order"></ol>
+  </section>
   <div id="wizard-review" hidden><h3>Schedule preview</h3><div id="wizard-preview"></div></div>
   <div id="wizard-controls" class="button-row"><button id="wizard-back" type="button">Back</button><button id="wizard-next" type="button" class="primary">Continue</button></div>
 </section>

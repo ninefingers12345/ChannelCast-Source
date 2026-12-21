@@ -721,7 +721,7 @@ public final class MainActivity extends Activity {
     }
 
     private static final String[] SETTINGS_CATEGORIES = {"Manage Channels", "Channel Builder", "Programme Scheduling",
-        "Guide and Schedule", "Account and Connection", "Media Libraries", "Playback Settings", "Appearance", "About", "Remote controls"};
+        "Guide and Schedule", "Account and Connection", "Media Libraries", "Playback Settings", "Appearance", "About", "Remote controls", "Audio and Subtitles"};
     private int settingsCategory;
 
     private void showTvSettings() {
@@ -784,8 +784,8 @@ public final class MainActivity extends Activity {
             for (int i = 0; i < categoryButtons.length; i++) {
                 int category = i;
                 Button tile = programmeTile(names[i], TvTheme.surface(), false, () -> {
-                    if (generated == null && category == 0) launch(MainActivity.this::channelManagement);
-                    else if (generated == null && category == 1) launch(MainActivity.this::showStationBuilder);
+                    if (generated == null && category == 0) channelManagement();
+                    else if (generated == null && category == 1) showStationBuilder();
                     else {
                         if (selectedCategory != category || !history.isEmpty()) select(category);
                         focusRow(0);
@@ -822,7 +822,6 @@ public final class MainActivity extends Activity {
                 categoryButtons[selectedCategory].requestFocus();
             } else {
                 dismiss();
-                if (generated == null) showWhatsOn();
             }
         }
 
@@ -919,8 +918,8 @@ public final class MainActivity extends Activity {
 
         private void renderCategory(int category) {
             switch (category) {
-                case 0 -> row("Open Manage Channels", () -> launch(MainActivity.this::channelManagement));
-                case 1 -> row("Open Channel Builder", () -> launch(MainActivity.this::showStationBuilder));
+                case 0 -> row("Open Manage Channels", MainActivity.this::channelManagement);
+                case 1 -> row("Open Channel Builder", MainActivity.this::showStationBuilder);
                 case 2 -> {
                     if (direct == null) managed();
                     else {
@@ -960,6 +959,7 @@ public final class MainActivity extends Activity {
                 }
                 case 7 -> appearance();
                 case 9 -> remoteControls();
+                case 10 -> audioAndSubtitles();
                 case 8 -> {
                     text("Version " + BuildConfig.VERSION_NAME + "  ·  Build " + BuildConfig.VERSION_CODE);
                     row("Diagnostics", this::diagnosticsPage);
@@ -968,6 +968,53 @@ public final class MainActivity extends Activity {
                         () -> open("The Movie Database", () -> details.addView(tmdbCredits())));
                 }
             }
+        }
+
+        private void audioAndSubtitles() {
+            languageRow("Preferred audio language", "preferredAudio");
+            languageRow("Preferred subtitle language", "preferredSubtitle");
+            subtitleToggle("Subtitles for preferred-language audio", "sameLanguageCaptions", false);
+            subtitleToggle("Automatically enable subtitles for foreign-language audio", "foreignCaptions", true);
+            subtitleToggle("Remember subtitle preferences per channel", "rememberCaptions", true);
+            subtitleToggle("Remember selected audio language per channel", "rememberAudio", true);
+            java.util.Set<String> channels = new java.util.TreeSet<>();
+            String prefix = trackScope();
+            for (String key : trackPreferences().getAll().keySet()) {
+                if (key.startsWith(prefix) && key.endsWith(":name"))
+                    channels.add(key.substring(prefix.length(), key.length() - 5));
+            }
+            if (!channels.isEmpty()) row("Reset channel-specific preferences", () -> open("Reset channel preferences", () -> {
+                for (String id : channels) row(trackPreferences().getString(prefix + id + ":name", id), () -> {
+                    trackPreferences().edit().remove(prefix + id + ":name").remove(prefix + id + ":audio")
+                        .remove(prefix + id + ":text").apply();
+                    if (id.equals(playerChannel) && player != null) {
+                        manualCaptions = false;
+                        applyAutomaticSubtitles(player.getCurrentTracks());
+                    }
+                    onBackPressed();
+                });
+            }));
+        }
+
+        private void languageRow(String label, String key) {
+            String[] codes = {"eng", "fra", "spa", "deu", "ita", "por", "jpn", "kor", "zho", "hin",
+                "ara", "nld", "pol", "rus", "swe", "dan", "nor", "fin", "tur", "ukr"};
+            String current = trackPreferences().getString(key, "eng");
+            row(label + "  ·  " + new java.util.Locale(current).getDisplayLanguage(), () -> open(label, () -> {
+                for (String code : codes) row(new java.util.Locale(code).getDisplayLanguage(), () -> {
+                    trackPreferences().edit().putString(key, code).apply();
+                    onBackPressed();
+                });
+            }));
+        }
+
+        private void subtitleToggle(String label, String key, boolean fallback) {
+            boolean enabled = trackPreferences().getBoolean(key, fallback);
+            row(label + "  ·  " + (enabled ? "On" : "Off"), () -> {
+                trackPreferences().edit().putBoolean(key, !enabled).apply();
+                if (player != null) applyAutomaticSubtitles(player.getCurrentTracks());
+                redraw(true);
+            });
         }
 
         private void channelOrder() {
@@ -1233,11 +1280,9 @@ public final class MainActivity extends Activity {
         });
     }
 
-    private void openWhatsOn(JSONArray current) {
-        openWhatsOn(current, false);
-    }
+    private WhatsOnPage whatsOnPage;
 
-    private void openWhatsOn(JSONArray current, boolean allChannels) {
+    private void openWhatsOn(JSONArray current) {
         String last = player != null ? playerChannel : getPreferences(MODE_PRIVATE)
             .getString("lastTuned:" + channelPrefsKey(), "");
         JSONObject preferences = channelPreferences();
@@ -1270,7 +1315,7 @@ public final class MainActivity extends Activity {
         if (first != null) ordered.put(first);
         for (int i = 0; i < available.length(); i++) {
             JSONObject station = available.optJSONObject(i);
-            if (station != null && station != first && (allChannels || !hasFavourites || station.optBoolean("favourite"))) ordered.put(station);
+            if (station != null && station != first && (!hasFavourites || station.optBoolean("favourite"))) ordered.put(station);
         }
         JSONObject lastStation = first;
         java.util.Map<String, Runnable> actions = new java.util.LinkedHashMap<>();
@@ -1283,8 +1328,6 @@ public final class MainActivity extends Activity {
         actions.put("Manage Channels", this::channelManagement);
         actions.put("Settings", this::showTvSettings);
         actions.put("Server and Libraries", this::accountSettings);
-        if (hasFavourites) actions.put(allChannels ? "Favourite channels" : "All visible channels",
-            () -> openWhatsOn(current, !allChannels));
         String tuned = player == null ? null : playerChannel;
         WhatsOnPage page = new WhatsOnPage(this, ordered, scheduleNow(), tuned, (channel, programme) -> {
             String id = channel.optString("id");
@@ -1293,7 +1336,35 @@ public final class MainActivity extends Activity {
         },
             this::requestDiscoveryArtwork, this::showChannels, actions);
         page.setOnCancelListener(dialog -> { if (lastStation == null && player == null) showChannels(); else resume.run(); });
+        page.setDetailsLoader(this::loadWhatsOnDetails);
+        if (whatsOnPage != null) whatsOnPage.dismiss();
+        whatsOnPage = page;
+        page.setOnDismissListener(dialog -> { if (whatsOnPage == page) whatsOnPage = null; });
         page.show();
+    }
+
+    private final LruCache<String, JSONObject> whatsOnDetails = new LruCache<>(48);
+
+    private void loadWhatsOnDetails(JSONObject entry, boolean expanded, java.util.function.Consumer<JSONObject> display) {
+        String id = entry.optString("id");
+        if (!id.matches("[a-f0-9-]{36}/[0-9]+/[0-9]+")) return;
+        String key = channelPrefsKey() + ":" + metadataKey(entry) + ":" + expanded;
+        JSONObject cached = whatsOnDetails.get(key);
+        if (cached != null) { display.accept(cached); return; }
+        int separator = id.indexOf('/');
+        String route = "/channels/" + id.substring(0, separator) + "/programmes" + id.substring(separator) + (expanded ? "/details?text=2" : direct == null ? "/details?text=1" : "/details");
+        String auth = token;
+        DirectGuide source = direct;
+        detailsNetwork.execute(() -> {
+            try {
+                JSONObject details = (JSONObject) request("GET", route, null, auth);
+                runOnUiThread(() -> {
+                    if (source != direct || !java.util.Objects.equals(auth, token) || isFinishing()) return;
+                    whatsOnDetails.put(key, details);
+                    display.accept(details);
+                });
+            } catch (Exception ignored) { }
+        });
     }
 
     private void requestDiscoveryArtwork(JSONObject channel, JSONObject programme,
@@ -1785,11 +1856,7 @@ public final class MainActivity extends Activity {
     }
 
     void manageGeneratedChannels(DirectGuide guide) {
-        if (direct == guide) directSetup.chooseChannel(guide, false);
-    }
-
-    void showGeneratedSmartChannels(DirectGuide guide) {
-        if (direct == guide) directSetup.chooseChannel(guide, true);
+        if (direct == guide) directSetup.manage(guide);
     }
 
     private void showStationBuilder() {
@@ -2631,6 +2698,7 @@ public final class MainActivity extends Activity {
                         showMpvPlayback(provider, new DirectProvider.Playback(path, "", item, "", false), resumeOffset, programme);
                         return;
                     }
+                    serverTracks = source == null ? result.optJSONObject("trackPreferences") : null;
                     startPlayback(path, resumeOffset, programme,
                         live, conversion || result.optBoolean("conversion"), revision, startedAt, reason, selectedEndpoint);
                 });
@@ -3272,6 +3340,128 @@ public final class MainActivity extends Activity {
         return true;
     }
 
+    private boolean manualCaptions;
+    private boolean manualAudio;
+    private JSONObject serverTracks;
+
+    private android.content.SharedPreferences trackPreferences() {
+        return getSharedPreferences("channel-track-preferences", MODE_PRIVATE);
+    }
+
+    private String trackScope() { return "tracks:" + channelPrefsKey() + ":"; }
+
+    private String savedTrack(String suffix, String toggle) {
+        return playerChannel == null || !trackPreferences().getBoolean(toggle, true) ? "" :
+            trackPreferences().getString(trackScope() + playerChannel + suffix, "");
+    }
+
+    private void rememberTrack(String suffix, String toggle, String language) {
+        if (playerChannel == null || !trackPreferences().getBoolean(toggle, true) || language.isEmpty()) return;
+        String key = trackScope() + playerChannel;
+        trackPreferences().edit().putString(key + suffix, language)
+            .putString(key + ":name", channelName == null ? playerChannel : channelName).apply();
+    }
+
+    static String trackLanguage(String language) {
+        if (language == null || language.isEmpty() || "und".equalsIgnoreCase(language)) return "";
+        java.util.Locale locale = java.util.Locale.forLanguageTag(language.replace('_', '-'));
+        try { return locale.getISO3Language(); }
+        catch (java.util.MissingResourceException unavailable) { return locale.getLanguage(); }
+    }
+
+    private String serverTrackPreference(String key, String fallback) {
+        String value = serverTracks == null ? "" : serverTracks.optString(key);
+        return value.isEmpty() ? fallback : value;
+    }
+
+    private androidx.media3.common.TrackSelectionOverride exactServerTrack(Tracks tracks, int type, String key) {
+        JSONObject descriptor = serverTracks == null ? null : serverTracks.optJSONObject(key);
+        if (descriptor == null) return null;
+        String label = descriptor.optString("label"), id = descriptor.optString("id");
+        String language = trackLanguage(descriptor.optString("language"));
+        androidx.media3.common.TrackSelectionOverride matchedLabel = null;
+        int matches = 0;
+        for (Tracks.Group group : tracks.getGroups()) {
+            if (group.getType() != type) continue;
+            for (int index = 0; index < group.length; index++) {
+                androidx.media3.common.Format format = group.getTrackFormat(index);
+                if (!group.isTrackSupported(index) || (!language.isEmpty() && !language.equals(trackLanguage(format.language)))) continue;
+                boolean matchingLabel = !label.isEmpty() && label.equalsIgnoreCase(format.label);
+                if (!id.isEmpty() && id.equals(format.id) && (label.isEmpty() || matchingLabel))
+                    return new androidx.media3.common.TrackSelectionOverride(group.getMediaTrackGroup(), index);
+                if (matchingLabel) {
+                    matches++;
+                    matchedLabel = new androidx.media3.common.TrackSelectionOverride(group.getMediaTrackGroup(), index);
+                }
+            }
+        }
+        return matches == 1 ? matchedLabel : null;
+    }
+
+    private void applyServerAudio(Tracks tracks) {
+        if (manualAudio || !savedTrack(":audio", "rememberAudio").isEmpty()) return;
+        var exact = exactServerTrack(tracks, C.TRACK_TYPE_AUDIO, "audioTrack");
+        if (exact == null) return;
+        var current = player.getTrackSelectionParameters();
+        var next = current.buildUpon().setOverrideForType(exact).build();
+        if (!next.equals(current)) player.setTrackSelectionParameters(next);
+    }
+
+    private String selectedTrackLanguage(Tracks tracks) {
+        for (Tracks.Group group : tracks.getGroups()) {
+            if (group.getType() != C.TRACK_TYPE_AUDIO) continue;
+            for (int index = 0; index < group.length; index++) {
+                if (group.isTrackSelected(index)) return trackLanguage(group.getTrackFormat(index).language);
+            }
+        }
+        return "";
+    }
+
+    static boolean automaticCaptions(String audio, String preferred, String mode, boolean same, boolean foreign) {
+        return switch (mode) {
+            case "off" -> false;
+            case "on" -> true;
+            default -> !audio.isEmpty() && (audio.equals(preferred) ? same : foreign || mode.equals("automatic"));
+        };
+    }
+
+    private void applyAutomaticSubtitles(Tracks tracks) {
+        if (player == null || manualCaptions) return;
+        String saved = savedTrack(":text", "rememberCaptions");
+        String subtitle = saved;
+        String preferredAudio = trackPreferences().getString("preferredAudio", "eng");
+        String mode = serverTrackPreference("subtitleMode", "inherit");
+        if (subtitle.isEmpty()) {
+            boolean enabled = automaticCaptions(selectedTrackLanguage(tracks), preferredAudio, mode,
+                trackPreferences().getBoolean("sameLanguageCaptions", false),
+                trackPreferences().getBoolean("foreignCaptions", true));
+            subtitle = enabled ? serverTrackPreference("subtitleLanguage",
+                trackPreferences().getString("preferredSubtitle", "eng")) : "off";
+        }
+        androidx.media3.common.TrackSelectionOverride best = saved.isEmpty() && !subtitle.equals("off") ?
+            exactServerTrack(tracks, C.TRACK_TYPE_TEXT, "subtitleTrack") : null;
+        int priority = best == null ? -1 : Integer.MAX_VALUE;
+        for (Tracks.Group group : tracks.getGroups()) {
+            if (group.getType() != C.TRACK_TYPE_TEXT) continue;
+            for (int index = 0; index < group.length; index++) {
+                androidx.media3.common.Format format = group.getTrackFormat(index);
+                if (!group.isTrackSupported(index) || !subtitle.equals(trackLanguage(format.language))) continue;
+                int score = (format.selectionFlags & C.SELECTION_FLAG_FORCED) == 0 ? 2 : 0;
+                if ((format.selectionFlags & C.SELECTION_FLAG_DEFAULT) != 0) score++;
+                if (score > priority) {
+                    priority = score;
+                    best = new androidx.media3.common.TrackSelectionOverride(group.getMediaTrackGroup(), index);
+                }
+            }
+        }
+        androidx.media3.common.TrackSelectionParameters current = player.getTrackSelectionParameters();
+        var builder = current.buildUpon().clearOverridesOfType(C.TRACK_TYPE_TEXT)
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, best == null);
+        if (best != null) builder.setOverrideForType(best);
+        var next = builder.build();
+        if (!next.equals(current)) player.setTrackSelectionParameters(next);
+    }
+
     private android.app.AlertDialog playbackTrackDialog;
 
     private void chooseAudio(PlayerView view) {
@@ -3328,6 +3518,15 @@ public final class MainActivity extends Activity {
             androidx.media3.common.TrackSelectionOverride choice = choices.get(option);
             boolean off = captions && option == 0;
             if (!off && (choice == null || !availableTrack(current.getCurrentTracks(), choice))) return;
+            if (captions) {
+                manualCaptions = true;
+                rememberTrack(":text", "rememberCaptions", off ? "off" :
+                    trackLanguage(choice.mediaTrackGroup.getFormat(choice.trackIndices.get(0)).language));
+            } else {
+                manualAudio = true;
+                rememberTrack(":audio", "rememberAudio",
+                    trackLanguage(choice.mediaTrackGroup.getFormat(choice.trackIndices.get(0)).language));
+            }
             androidx.media3.common.TrackSelectionParameters.Builder parameters = current.getTrackSelectionParameters().buildUpon();
             if (off) parameters.clearOverridesOfType(type).setTrackTypeDisabled(type, true);
             else parameters.setTrackTypeDisabled(type, false).setOverrideForType(choice);
@@ -3620,6 +3819,14 @@ public final class MainActivity extends Activity {
             playbackListener = null;
             attachPlaybackEngine();
         }
+        manualCaptions = false;
+        manualAudio = false;
+        String savedAudio = savedTrack(":audio", "rememberAudio");
+        player.setTrackSelectionParameters(player.getTrackSelectionParameters().buildUpon()
+            .clearOverridesOfType(C.TRACK_TYPE_AUDIO).clearOverridesOfType(C.TRACK_TYPE_TEXT)
+            .setPreferredAudioLanguage(savedAudio.isEmpty() ? serverTrackPreference("audioLanguage",
+                trackPreferences().getString("preferredAudio", "eng")) : savedAudio)
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build());
         streamPath = path;
         nextProgramme = null;
         switching = false;
@@ -3777,6 +3984,8 @@ public final class MainActivity extends Activity {
                     audioFallbackAttempted = true;
                     audioFallbackAttempted = chooseCompatibleAudio(tracks, languages.isEmpty() ? "" : languages.get(0), false);
                 }
+                applyServerAudio(tracks);
+                applyAutomaticSubtitles(tracks);
                 if (conversion || switching || revision != tuneRevision) return;
                 boolean hasVideo = false;
                 for (Tracks.Group group : tracks.getGroups()) {
@@ -4061,10 +4270,6 @@ public final class MainActivity extends Activity {
         page.option("+", "Build a channel", "Create a channel with content from your library.",
             this::channelServerName, this::showStationBuilder);
         if (direct != null) {
-            page.option("✦", "Recommended channels", "Find channel ideas based on your catalogue.", this::channelServerName,
-                () -> new StationStudio(this, direct, 1).show());
-            page.option("↻", DirectSchedule.SMART_CHANNELS_LABEL, "Manage channels that update with your library.",
-                this::channelServerName, () -> directSetup.chooseChannel(direct, true));
             page.option("≡", "Manage created channels", "Edit the channels you created, including lineups, artwork and schedules.",
                 this::channelServerName, () -> new StationStudio(this, direct, 2).show());
             page.option("▦", "Manage generated channels", "Control generated lineups, guide filters and generation rules.",
@@ -4096,7 +4301,6 @@ public final class MainActivity extends Activity {
                 hidden.put(playerChannel);
                 saveChannelChoice(prefs, "hidden", hidden);
             });
-        page.setOnCancelListener(ignored -> showWhatsOn());
         page.setOnDismissListener(ignored -> {
             if (channelManagementPage == page) channelManagementPage = null;
         });

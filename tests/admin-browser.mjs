@@ -8,7 +8,8 @@ import { tmpdir } from 'node:os';
 import { setTimeout as wait } from 'node:timers/promises';
 import { gateway } from '../backend/gateway.mjs';
 const tmp = mkdtempSync(join(tmpdir(), 'jellycast-setup-browser-'));
-const plex = createServer((req, res) => {
+let targetedEpisodeRequests = 0;
+const plex = createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
     let body;
     if (url.pathname === '/library/sections') body = { Directory: [
@@ -16,6 +17,7 @@ const plex = createServer((req, res) => {
     ] };
     else if (url.pathname === '/library/sections/2/all') {
         if (url.searchParams.get('type') === '2') {
+            if (url.searchParams.get('X-Plex-Container-Start') === '0') await wait(400);
             const rows = [{ ratingKey:'10', title:'Fixture series', studio:'Broadcast One', Genre:[{tag:'Comedy'}] },
                 ...Array.from({length:1055}, (_, index) => ({ratingKey:String(100+index), title:'Fixture show ' + index}))];
             const start = Number(url.searchParams.get('X-Plex-Container-Start'));
@@ -23,6 +25,11 @@ const plex = createServer((req, res) => {
         } else {
             body = { Metadata:[{ ratingKey:'11', title:'Episode One', duration:1800000, grandparentRatingKey:'10', grandparentTitle:'Fixture series' }] };
         }
+    }
+    else if (url.pathname === '/library/metadata/10/allLeaves') {
+        targetedEpisodeRequests++;
+        body = {Metadata:[{ratingKey:'11',title:'Episode One',duration:1800000,grandparentRatingKey:'10',grandparentTitle:'Fixture series',parentIndex:1,index:1},
+            {ratingKey:'12',title:'Episode Two',duration:1800000,grandparentRatingKey:'10',grandparentTitle:'Fixture series',parentIndex:1,index:2}]};
     }
     else if (url.pathname === '/library/sections/1/all') body = { Metadata: [] };
     else if (url.pathname === '/playlists') body = { Metadata: [] };
@@ -91,7 +98,9 @@ try {
     await evaluate('Array.from(document.querySelectorAll("#setup-libraries input")).find(input => input.value === "2").click()');
     assert.equal(await evaluate('document.getElementById("confirm-library-setup").disabled'), false);
     await evaluate('document.getElementById("confirm-library-setup").click()');
+    await eventually('!document.querySelector("#setup-progress-panel").hidden && document.querySelector("#setup-progress-label").textContent.includes("Scanning TV")');
     await eventually('!document.querySelector("#setup-plan").hidden');
+    assert.equal(await evaluate('document.querySelector("#setup-progress-label").textContent'), 'Channel suggestions ready');
     assert.equal(await evaluate('document.querySelector("#channels").options.length'), 0);
     assert.ok(await evaluate('document.querySelector("#setup-candidates").textContent.includes("Weekend favourites")'));
     await evaluate('document.querySelector("#setup-candidates input").click(); document.getElementById("confirm-library-setup").click()');
@@ -106,16 +115,40 @@ try {
     await evaluate('document.querySelector("#items").scrollTop = document.querySelector("#items").scrollHeight');
     await eventually('document.querySelectorAll("#items > .programme-group").length >= 100');
     await evaluate('document.querySelector("#items > .programme-group > button").click()');
-    await eventually('document.querySelector("#selected-count").textContent.startsWith("1 selected")');
-    await evaluate('document.querySelector("#wizard-next").click(); document.querySelector("#wizard-repeat").value = "once"; document.querySelector("#wizard-next").click()');
-    await eventually('document.querySelector("#wizard-preview").textContent.includes("Episode One")');
+    await eventually('document.querySelector("#selected-count").textContent.startsWith("2 selected")');
+    assert.equal(targetedEpisodeRequests,1);
+    await evaluate('document.querySelector("#wizard-next").click()');
+    await eventually('!document.querySelector("#wizard-lineup").hidden');
+    await evaluate('document.querySelector("#wizard-repeat").value="once"; const mode=document.querySelector("#wizard-lineup-mode"); mode.value="manual"; mode.dispatchEvent(new Event("change")); document.querySelector("#wizard-lineup-items li button:last-child").click(); document.querySelector("#wizard-next").click()');
+    await eventually('document.querySelector("#wizard-preview .launch-guide .programme")?.textContent.includes("Episode Two")');
+    assert.match(await evaluate('document.querySelector("#wizard-preview .launch-guide .programme").title'), /S1E2/);
+    await evaluate('document.querySelector("#wizard-preview .launch-guide .programme").click()');
+    await eventually('document.querySelector("#wizard-preview [aria-live]").textContent.includes("S1E2")');
+    if (process.env.CHANNELCAST_LAUNCH_PREVIEW) {
+        const {data} = await cdp('Page.captureScreenshot',{format:'png'},sessionId);
+        writeFileSync(process.env.CHANNELCAST_LAUNCH_PREVIEW,Buffer.from(data,'base64'));
+    }
     await evaluate('document.querySelector("#wizard-next").click()');
     await eventually('document.querySelector("#status").textContent === "Channel created."');
     assert.equal(await evaluate('document.querySelector("#channel-rules").elements.repeat.value'), 'once');
-    await evaluate('document.querySelector("#scheduling-detail-tab").click(); const form=document.querySelector("#channel-rules"); form.elements.startMode.value="exact"; form.elements.startMode.dispatchEvent(new Event("change")); form.elements.startsAt.value=new Date(Date.now()+600000-new Date().getTimezoneOffset()*60000).toISOString().slice(0,16); form.requestSubmit()');
+    assert.ok(await evaluate('document.querySelector("#lineup-editor li").textContent.includes("Episode Two")'));
+    await evaluate('document.querySelector("#scheduling-detail-tab").click()');
+    await eventually('document.querySelectorAll("#lineup-timeline .lineup-timeline-tile").length === 2');
+    assert.match(await evaluate('document.querySelector("#lineup-timeline .lineup-timeline-tile").title'), /S1E2/);
+    await evaluate('document.querySelector("#lineup-timeline .lineup-timeline-tile").click()');
+    assert.match(await evaluate('document.querySelector("#lineup-timeline-actions").textContent'), /S1E2.*Remove show from lineup/);
+    assert.equal(await evaluate('[...document.querySelectorAll("#lineup-timeline-actions button")].find(b => b.textContent === "Remove show from lineup").disabled'), true);
+    await evaluate('const [first, second] = document.querySelectorAll("#lineup-timeline .lineup-timeline-tile"); const dataTransfer = new DataTransfer(); first.dispatchEvent(new DragEvent("dragstart", {dataTransfer})); second.dispatchEvent(new DragEvent("drop", {dataTransfer, cancelable:true}));');
+    assert.match(await evaluate('document.querySelector("#lineup-timeline .lineup-timeline-tile").textContent'), /Episode One/);
+    await evaluate('const form=document.querySelector("#channel-rules"); form.elements.startMode.value="exact"; form.elements.startMode.dispatchEvent(new Event("change")); form.elements.startsAt.value=new Date(Date.now()+600000-new Date().getTimezoneOffset()*60000).toISOString().slice(0,16); form.requestSubmit()');
     await eventually('document.querySelector("#planned-lineups li")?.textContent.includes("Plays once")');
+    assert.match(await evaluate('document.querySelector("#lineup-timeline .lineup-timeline-tile").textContent'), /Episode One/);
     await evaluate('document.querySelector("#weekly-time").value="19:30"; document.querySelector("#weekly-add").click()');
     await eventually('document.querySelector("#weekly-slots").textContent.includes("Monday 19:30 UTC")');
+    await evaluate('const slotMode=document.querySelector("#weekly-mode"); slotMode.value="series"; slotMode.dispatchEvent(new Event("change")); const cadence=document.querySelector("#weekly-cadence"); cadence.value="weekdays"; cadence.dispatchEvent(new Event("change")); document.querySelector("#weekly-time").value="18:00"; document.querySelector("#weekly-episode").selectedIndex=1; document.querySelector("#weekly-add").click()');
+    await eventually('document.querySelector("#weekly-slots").textContent.includes("Monday to Friday 18:00 UTC") && document.querySelector("#weekly-slots").textContent.includes("Episode Two")');
+    await evaluate('document.querySelector("#weekly-reset-series").click()');
+    await eventually('document.querySelector("#weekly-slots").textContent.includes("Restart scheduled for")');
     await evaluate('document.querySelector("#settings-tab").click(); const select=document.querySelector("#portal-theme"); select.value="purple"; select.dispatchEvent(new Event("change"))');
     assert.equal(await evaluate('localStorage.getItem("channelcast-portal-theme")'), 'purple');
     assert.equal(await evaluate('document.documentElement.dataset.theme'), 'purple');

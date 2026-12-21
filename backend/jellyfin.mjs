@@ -53,7 +53,7 @@ export function jellyfinProvider({ request, base, token }) {
             }));
         },
         async programmeDetails(item) {
-            const query = new URLSearchParams({ ids: item, fields: 'Overview,MediaStreams', enableUserData: 'false' });
+            const query = new URLSearchParams({ ids: item, fields: 'Overview,MediaStreams,People,Genres', enableUserData: 'false' });
             return (await json('/Items?' + query)).Items?.find(row => row.Id?.toLowerCase() === item.toLowerCase());
         },
         transcode(localId, item) {

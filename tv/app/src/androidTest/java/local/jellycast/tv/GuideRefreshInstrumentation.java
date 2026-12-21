@@ -25,6 +25,15 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
         Bundle report = new Bundle();
         try {
             verifyRemoteControls();
+            require(!MainActivity.automaticCaptions("eng", "eng", "inherit", false, true), "English defaults to no captions.");
+            require(MainActivity.automaticCaptions("fra", "eng", "inherit", false, true), "Foreign audio enables captions.");
+            require(!MainActivity.automaticCaptions("", "eng", "inherit", false, true), "Unknown audio defaults to no captions.");
+            require(MainActivity.automaticCaptions("eng", "eng", "on", false, true), "Server can enable captions.");
+            require(!MainActivity.automaticCaptions("fra", "eng", "off", false, true), "Server can disable captions.");
+            require(WhatsOnPage.programmeTitle(new JSONObject().put("series", "Friends").put("season", 2)
+                .put("episode", 13)).equals("Friends | S02 E13"), "Episode display format.");
+            require(WhatsOnPage.programmeTitle(new JSONObject().put("title", "Jurassic Park").put("year", 1993))
+                .equals("Jurassic Park (1993)"), "Film display format.");
             verifyWhatsOnViewport();
             verifyMiniGuideBeforeEpg();
             verify("plex");

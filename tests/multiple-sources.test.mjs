@@ -39,7 +39,7 @@ test('one lineup can resolve Plex and Jellyfin media with separate upstream cred
             { ratingKey: '1', type: 'movie', title: playlistTitle, duration: 3600000 },
         ] };
         else if (req.url.startsWith('/library/parts/')) return res.writeHead(200, { 'Content-Type': 'video/mp4' }).end('plex');
-        else container = { Metadata: [{ type: 'movie', title: 'Plex film', year: 1997, contentRating: 'PG', summary: 'Plex synopsis', art: '/library/metadata/1/art/12', Media: [{ Part: [{ key: '/library/parts/1/1/movie.mp4' }] }] }] };
+        else container = { Metadata: [{ type: 'movie', title: 'Plex film', year: 1997, contentRating: 'PG', summary: 'Plex synopsis', Role: Array.from({length: 7}, (_, index) => ({ tag: 'Actor ' + index, role: 'Character' })), Genre: [{ tag: 'Comedy' }], art: '/library/metadata/1/art/12', Media: [{ Part: [{ key: '/library/parts/1/1/movie.mp4', Stream: [{ index: 2, streamType: 3, languageCode: 'eng' }] }] }] }] };
         res.end(JSON.stringify({ MediaContainer: container }));
     }));
     const jelly = await listen(t, createServer((req, res) => {
@@ -129,9 +129,23 @@ test('one lineup can resolve Plex and Jellyfin media with separate upstream cred
     assert.deepEqual(await (await admin(detailsBase + '1/details')).json(),
         { title: 'Film', year: 1996, rating: '12', summary: 'Jellyfin synopsis', artwork: 'data:image/png;base64,YXJ0' });
     assert.equal(queryStrings.jellyfin.at(-2).get('ids'), jellyId);
+    const extended = await (await admin(detailsBase + '0/details?text=2')).json();
+    assert.equal(extended.cast.length, 5);
+    assert.equal(extended.cast[0].name, 'Actor 0');
+    assert.equal(extended.durationMs, 3600000);
+    assert.equal(extended.genres, 'Comedy');
+    const trackPath = '/lab/media/1/tracks';
+    assert.equal((await fetch(base + trackPath)).status, 401);
+    const tracks = await (await admin(trackPath)).json();
+    assert.equal(tracks.tracks[0].id, '2');
+    assert.equal((await admin(trackPath, { subtitleTrack: '100' })).status, 400);
+    assert.equal((await admin(trackPath, { subtitleMode: 'on', subtitleLanguage: 'eng', subtitleTrack: '2' })).status, 200);
+    const preferences = (await (await admin(trackPath)).json()).preferences;
+    assert.equal(preferences.subtitleTrack.language, 'eng');
     assert.deepEqual(await (await admin('/lab/playback')).json(), []);
     for (const [index, expected] of ['plex', 'jellyfin'].entries()) {
-        const { path } = await (await admin('/channels/' + channel.id + '/programmes/0/' + index + '/play', {})).json();
+        const { path, trackPreferences } = await (await admin('/channels/' + channel.id + '/programmes/0/' + index + '/play', {})).json();
+        assert.deepEqual(trackPreferences, index === 0 ? preferences : undefined);
         assert.equal(await (await fetch(base + path)).text(), expected);
         const [activity] = await (await admin('/lab/playback')).json();
         assert.equal(activity.provider, expected);

@@ -31,6 +31,10 @@ final class WhatsOnPage extends Dialog {
     interface Tune { void programme(JSONObject channel, JSONObject entry); }
     interface ArtworkResult { void accept(Bitmap bitmap); }
     interface Artwork { void load(JSONObject channel, JSONObject entry, ArtworkResult result); }
+    interface Details { void load(JSONObject entry, boolean expanded, java.util.function.Consumer<JSONObject> result); }
+    private Details detailsLoader;
+    void setDetailsLoader(Details loader) { detailsLoader = loader; }
+
     private interface ProgrammeAction { void accept(Programme programme); }
 
     private final LinearLayout body;
@@ -40,7 +44,7 @@ final class WhatsOnPage extends Dialog {
     private LinearLayout applicationRow;
     private View featured;
     private ImageView backdrop;
-    private TextView status, title, timing, summary;
+    private TextView status, title, episodeTitle, timing, summary;
     private static final int INSET = 36;
 
     WhatsOnPage(Activity activity, JSONArray guide, long now, String tunedChannel, Tune tune, Artwork artwork,
@@ -172,7 +176,10 @@ final class WhatsOnPage extends Dialog {
             LinearLayout.LayoutParams bounds = new LinearLayout.LayoutParams(dp(216), dp(122));
             bounds.setMarginEnd(dp(12));
             addHorizontalCard(row, tile, bounds);
-            tile.setOnClickListener(view -> { dismiss(); entry.getValue().run(); });
+            tile.setOnClickListener(view -> {
+                if ("TV Guide".equals(entry.getKey())) dismiss();
+                entry.getValue().run();
+            });
         }
     }
 
@@ -232,6 +239,8 @@ final class WhatsOnPage extends Dialog {
         status = caption("", 12, TvTheme.accent(), 1, details);
         title = caption("", 31, TvTheme.primary(), 1, details);
         title.setTypeface(TvTheme.MEDIUM);
+        episodeTitle = caption("", 16, TvTheme.primary(), 1, details);
+        episodeTitle.setVisibility(View.GONE);
         timing = caption("", 14, TvTheme.secondary(), 1, details);
         summary = caption("", 13, TvTheme.secondary(), 2, details);
     }
@@ -264,13 +273,18 @@ final class WhatsOnPage extends Dialog {
             if (openingRow && applicationRow.getChildCount() > 0) {
                 View shortcut = applicationRow.getChildAt(Math.min(i, applicationRow.getChildCount() - 1));
                 card.setNextFocusDownId(shortcut.getId());
-                card.setOnKeyListener((view, key, event) -> {
-                    if (key != android.view.KeyEvent.KEYCODE_DPAD_DOWN) return false;
-                    if (event.getAction() == android.view.KeyEvent.ACTION_DOWN) shortcut.requestFocus();
-                    return true;
-                });
                 if (i < applicationRow.getChildCount()) shortcut.setNextFocusUpId(card.getId());
             }
+            if (openingRow) card.setOnKeyListener((view, key, event) -> {
+                boolean up = key == android.view.KeyEvent.KEYCODE_DPAD_UP;
+                boolean down = key == android.view.KeyEvent.KEYCODE_DPAD_DOWN && applicationRow.getChildCount() > 0;
+                if (!up && !down) return false;
+                if (event.getAction() == android.view.KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+                    if (up) showProgrammeDetails(card);
+                    else applicationRow.getChildAt(Math.min(row.indexOfChild(card), applicationRow.getChildCount() - 1)).requestFocus();
+                }
+                return true;
+            });
             if (first == null) {
                 first = card;
                 card.showInFeature();
@@ -295,6 +309,92 @@ final class WhatsOnPage extends Dialog {
                 card.load();
             }
         }
+    }
+
+    private static String episodeName(JSONObject entry) {
+        if (entry.optString("seriesTitle", entry.optString("series")).isEmpty()) return "";
+        return entry.optString("episodeTitle", entry.has("series") ? entry.optString("title") : "");
+    }
+
+    static String programmeTitle(JSONObject entry) {
+        String series = entry.optString("seriesTitle", entry.optString("series"));
+        String title = entry.optString("title");
+        if (!series.isEmpty()) {
+            int season = entry.optInt("season", -1), episode = entry.optInt("episode", -1);
+            return season >= 0 && episode > 0 ? series + String.format(java.util.Locale.ROOT,
+                " | S%02d E%02d", season, episode) : series;
+        }
+        int year = entry.optInt("year");
+        return year > 0 ? title + " (" + year + ")" : title;
+    }
+
+    private void showProgrammeDetails(ProgrammeCard card) {
+        JSONObject entry = card.item.entry;
+        ScrollView scroll = new ScrollView(getContext());
+        LinearLayout content = new LinearLayout(getContext());
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(28), dp(6), dp(28), dp(20));
+        scroll.addView(content);
+        android.app.AlertDialog dialog = TvTheme.dialog(getContext())
+            .setTitle(programmeTitle(entry)).setView(scroll).setPositiveButton("Close", null).create();
+        java.util.function.Consumer<JSONObject> display = details -> {
+            content.removeAllViews();
+            JSONObject data = details == null ? entry : details;
+            String episode = episodeName(data);
+            if (!episode.isEmpty()) content.addView(text(episode, 19, TvTheme.primary()));
+            if (data.optInt("year", entry.optInt("year")) > 0 && !episode.isEmpty())
+                content.addView(text(Integer.toString(data.optInt("year", entry.optInt("year"))), 15, TvTheme.secondary()));
+            long duration = data.optLong("durationMs", entry.optLong("durationMs"));
+            if (duration > 0) content.addView(text(Math.max(1, (duration + 59999) / 60000) + " min", 15, TvTheme.secondary()));
+            for (String key : new String[]{"rating", "genres", "summary"}) {
+                String label = data.optString(key, entry.optString(key)).trim();
+                if (label.isEmpty()) continue;
+                TextView line = text(label, 16, TvTheme.primary());
+                line.setPadding(0, dp(7), 0, dp(7));
+                content.addView(line);
+            }
+            JSONArray cast = DirectProvider.array(data, "cast");
+            if (cast.length() > 0) content.addView(text("Cast", 18, TvTheme.primary()));
+            for (int i = 0; i < Math.min(cast.length(), 5); i++) {
+                JSONObject actor = cast.optJSONObject(i);
+                if (actor == null || actor.optString("name").isEmpty()) continue;
+                String character = actor.optString("role");
+                LinearLayout row = new LinearLayout(getContext());
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                String photo = actor.optString("image");
+                int separator = photo.indexOf(',');
+                if (separator > 0 && photo.length() <= 66000 && photo.startsWith("data:image/")) {
+                    try {
+                        byte[] bytes = android.util.Base64.decode(photo.substring(separator + 1), android.util.Base64.DEFAULT);
+                        android.graphics.BitmapFactory.Options options = new android.graphics.BitmapFactory.Options();
+                        options.inJustDecodeBounds = true;
+                        android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.length, options);
+                        if (options.outWidth > 0 && options.outHeight > 0 && options.outWidth <= 512 && options.outHeight <= 512) {
+                            options.inJustDecodeBounds = false;
+                            options.inSampleSize = Math.max(1, Math.max(options.outWidth, options.outHeight) / 96);
+                            Bitmap image = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.length, options);
+                            if (image != null) {
+                                ImageView portrait = new ImageView(getContext());
+                                portrait.setImageBitmap(image);
+                                portrait.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                                LinearLayout.LayoutParams size = new LinearLayout.LayoutParams(dp(36), dp(36));
+                                size.setMarginEnd(dp(10));
+                                row.addView(portrait, size);
+                            }
+                        }
+                    } catch (IllegalArgumentException ignored) { }
+                }
+                row.addView(text(actor.optString("name") + (character.isEmpty() ? "" : "  ·  " + character),
+                    15, TvTheme.secondary()));
+                content.addView(row);
+            }
+        };
+        display.accept(null);
+        dialog.setOnDismissListener(ignored -> card.requestFocus());
+        dialog.show();
+        if (detailsLoader != null) detailsLoader.load(entry, true, detail -> {
+            if (dialog.isShowing() && detail != null) display.accept(detail);
+        });
     }
 
     private final class ProgrammeCard extends FrameLayout {
@@ -366,14 +466,31 @@ final class WhatsOnPage extends Dialog {
             });
         }
 
+        private void setSpotlightText(JSONObject info) {
+            title.setText(programmeTitle(info));
+            String episode = episodeName(info);
+            episodeTitle.setText(episode);
+            episodeTitle.setVisibility(episode.isEmpty() ? View.GONE : View.VISIBLE);
+            summary.setText(info.optString("summary", item.entry.optString("summary")));
+        }
+
         void showInFeature() {
             featured = this;
             backdrop.setImageBitmap(bitmap);
             status.setText(live ? "ON NOW" : "STARTING SOON");
-            title.setText(item.entry.optString("title", "Programme"));
+            setSpotlightText(item.entry);
+            if (item.entry.optInt("year") <= 0 || item.entry.has("showId") && item.entry.optInt("episode") <= 0) {
+                postDelayed(() -> {
+                    if (featured != this || !isShowing() || detailsLoader == null) return;
+                    detailsLoader.load(item.entry, false, details -> {
+                        if (featured == this && isShowing() && details != null) setSpotlightText(details);
+                    });
+                }, 180);
+            }
             timing.setText(time(item.entry.optLong("startsAt")) + " – " +
-                time(item.entry.optLong("endsAt")) + " · " + item.channel.optString("name"));
-            summary.setText(item.entry.optString("summary"));
+                time(item.entry.optLong("endsAt")) + " · " + item.channel.optString("name") +
+                (live ? " · " + Math.max(0, (item.entry.optLong("endsAt") - System.currentTimeMillis() + 59999) / 60000)
+                    + " min left" : ""));
         }
 
         void load() {
