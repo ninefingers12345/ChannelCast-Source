@@ -36,6 +36,7 @@ final class WhatsOnPage extends Dialog {
     private final LinearLayout body;
     private final String tunedChannel;
     private View first;
+    private LinearLayout applicationRow;
     private View featured;
     private ImageView backdrop;
     private TextView status, title, timing, summary;
@@ -46,19 +47,27 @@ final class WhatsOnPage extends Dialog {
         super(activity);
         this.tunedChannel = tunedChannel;
         requestWindowFeature(Window.FEATURE_NO_TITLE);
-        ScrollView scroll = new ScrollView(activity);
+        LinearLayout opening = new LinearLayout(activity);
+        opening.setOrientation(LinearLayout.VERTICAL);
+        opening.setLayoutParams(new LinearLayout.LayoutParams(-1, -2));
+        ScrollView scroll = new ScrollView(activity) {
+            @Override protected void onMeasure(int widthSpec, int heightSpec) {
+                // Keep the spotlight and On Now together in the opening viewport.
+                opening.getLayoutParams().height = MeasureSpec.getMode(heightSpec) == MeasureSpec.EXACTLY
+                    ? MeasureSpec.getSize(heightSpec) : LayoutParams.WRAP_CONTENT;
+                super.onMeasure(widthSpec, heightSpec);
+            }
+        };
         scroll.setFillViewport(true);
+        scroll.setFocusable(false);
         body = new LinearLayout(activity);
         body.setOrientation(LinearLayout.VERTICAL);
         body.setBackgroundColor(TvTheme.background());
         body.setPadding(0, 0, 0, dp(24));
         scroll.addView(body);
-        LinearLayout page = new LinearLayout(activity);
-        page.setOrientation(LinearLayout.VERTICAL);
-        page.setBackgroundColor(TvTheme.background());
-        addFeature(page);
-        page.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
-        setContentView(page);
+        body.addView(opening);
+        addFeature(opening);
+        setContentView(scroll);
         List<Programme> current = new ArrayList<>();
         List<Programme> films = new ArrayList<>();
         List<Programme> upcoming = new ArrayList<>();
@@ -82,10 +91,11 @@ final class WhatsOnPage extends Dialog {
         }
         Collections.sort(upcoming, (a, b) -> Long.compare(a.entry.optLong("startsAt"), b.entry.optLong("startsAt")));
         ProgrammeAction play = item -> { dismiss(); tune.programme(item.channel, item.entry); };
-        addRow("On Now", current, true, now, artwork, play);
         addActions(actions);
-        addRow("Starting Soon", upcoming, false, now, artwork, item -> { dismiss(); openGuide.run(); });
-        addRow("Films On Now", films, true, now, artwork, play);
+        addRow(opening, "On Now", current, true, now, artwork, play);
+        if (first == null) first = applicationRow.getChildAt(0);
+        addRow(body, "Starting Soon", upcoming, false, now, artwork, item -> { dismiss(); openGuide.run(); });
+        addRow(body, "Films On Now", films, true, now, artwork, play);
         if (current.isEmpty() && upcoming.isEmpty()) {
             title.setText("What’s On");
             summary.setText("No programmes are available in this guide window.");
@@ -99,6 +109,7 @@ final class WhatsOnPage extends Dialog {
             window.setBackgroundDrawableResource(android.R.color.transparent);
             window.setWindowAnimations(0);
             window.setLayout(-1, -1);
+            if (first != null) window.getDecorView().post(first::requestFocusFromTouch);
             window.getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_FULLSCREEN |
                 View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
         }
@@ -106,7 +117,7 @@ final class WhatsOnPage extends Dialog {
 
     @Override public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
-        if (hasFocus && getCurrentFocus() == null) first.requestFocusFromTouch();
+        if (hasFocus && getCurrentFocus() == null && first != null) first.requestFocus();
     }
 
     private void addActions(java.util.Map<String, Runnable> actions) {
@@ -117,6 +128,7 @@ final class WhatsOnPage extends Dialog {
         scroll.setHorizontalScrollBarEnabled(false);
         scroll.setFocusable(false);
         LinearLayout row = new LinearLayout(getContext());
+        applicationRow = row;
         row.setPadding(dp(INSET), 0, dp(INSET), 0);
         scroll.addView(row);
         body.addView(scroll);
@@ -133,7 +145,6 @@ final class WhatsOnPage extends Dialog {
             LinearLayout.LayoutParams bounds = new LinearLayout.LayoutParams(dp(216), dp(122));
             bounds.setMarginEnd(dp(12));
             addHorizontalCard(row, tile, bounds);
-            if (first == null) first = tile;
             tile.setOnClickListener(view -> { dismiss(); entry.getValue().run(); });
         }
     }
@@ -153,7 +164,8 @@ final class WhatsOnPage extends Dialog {
 
     private void addFeature(LinearLayout page) {
         FrameLayout feature = new FrameLayout(getContext());
-        page.addView(feature, -1, dp(210));
+        feature.setMinimumHeight(dp(210));
+        page.addView(feature, new LinearLayout.LayoutParams(-1, 0, 1));
         backdrop = image();
         feature.addView(backdrop, new FrameLayout.LayoutParams(-1, -1));
         shade(feature, GradientDrawable.Orientation.LEFT_RIGHT, TvTheme.tint(TvTheme.background(), 0xfa), TvTheme.tint(TvTheme.background(), 0x9c), TvTheme.transparent());
@@ -191,31 +203,41 @@ final class WhatsOnPage extends Dialog {
         summary = caption("", 13, TvTheme.secondary(), 2, details);
     }
 
-    private void addRow(String label, List<Programme> items, boolean live, long now,
+    private void addRow(LinearLayout parent, String label, List<Programme> items, boolean live, long now,
             Artwork artwork, ProgrammeAction action) {
         if (items.isEmpty()) return;
         TextView section = text(label, 18, TvTheme.primary());
         section.setTypeface(TvTheme.MEDIUM);
         section.setPadding(dp(INSET), dp(12), 0, dp(8));
-        body.addView(section);
+        parent.addView(section);
         android.widget.HorizontalScrollView scroll = new android.widget.HorizontalScrollView(getContext());
         scroll.setHorizontalScrollBarEnabled(false);
         scroll.setFocusable(false);
         LinearLayout row = new LinearLayout(getContext());
         row.setPadding(dp(INSET), dp(2), dp(INSET), dp(4));
         scroll.addView(row);
-        body.addView(scroll);
-        appendCards(row, items, live, now, artwork, action);
+        parent.addView(scroll);
+        appendCards(row, items, live, now, artwork, action, parent != body);
     }
 
     private void appendCards(LinearLayout row, List<Programme> items, boolean live, long now,
-            Artwork artwork, ProgrammeAction action) {
+            Artwork artwork, ProgrammeAction action, boolean openingRow) {
         int end = Math.min(items.size(), row.getChildCount() + 16);
         for (int i = row.getChildCount(); i < end; i++) {
             ProgrammeCard card = new ProgrammeCard(items.get(i), live, now, artwork, action);
             LinearLayout.LayoutParams bounds = new LinearLayout.LayoutParams(dp(216), dp(122));
             bounds.setMarginEnd(dp(12));
             addHorizontalCard(row, card, bounds);
+            if (openingRow && applicationRow.getChildCount() > 0) {
+                View shortcut = applicationRow.getChildAt(Math.min(i, applicationRow.getChildCount() - 1));
+                card.setNextFocusDownId(shortcut.getId());
+                card.setOnKeyListener((view, key, event) -> {
+                    if (key != android.view.KeyEvent.KEYCODE_DPAD_DOWN) return false;
+                    if (event.getAction() == android.view.KeyEvent.ACTION_DOWN) shortcut.requestFocus();
+                    return true;
+                });
+                if (i < applicationRow.getChildCount()) shortcut.setNextFocusUpId(card.getId());
+            }
             if (first == null) {
                 first = card;
                 card.showInFeature();
@@ -225,7 +247,7 @@ final class WhatsOnPage extends Dialog {
                 View.OnFocusChangeListener details = card.getOnFocusChangeListener();
                 card.setOnFocusChangeListener((view, focused) -> {
                     details.onFocusChange(view, focused);
-                    if (focused && row.getChildCount() == end) appendCards(row, items, live, now, artwork, action);
+                    if (focused && row.getChildCount() == end) appendCards(row, items, live, now, artwork, action, openingRow);
                 });
             }
         }

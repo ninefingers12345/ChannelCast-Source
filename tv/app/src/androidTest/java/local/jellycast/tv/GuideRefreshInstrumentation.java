@@ -25,6 +25,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
         Bundle report = new Bundle();
         try {
             verifyRemoteControls();
+            verifyWhatsOnViewport();
             verify("plex");
             verify("jellyfin");
             if (!fixturePort.isEmpty()) {
@@ -38,6 +39,52 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
         } catch (Exception | AssertionError failure) {
             report.putString("stream", android.util.Log.getStackTraceString(failure));
             finish(Activity.RESULT_CANCELED, report);
+        }
+    }
+
+    private void verifyWhatsOnViewport() throws Exception {
+        long now = System.currentTimeMillis();
+        JSONObject programme = new JSONObject().put("id", "programme").put("title", "Fixture programme")
+            .put("startsAt", now - 1000).put("endsAt", now + 60000);
+        JSONArray channels = new JSONArray().put(new JSONObject().put("id", "channel").put("name", "Fixture TV")
+            .put("programmes", new JSONArray().put(programme)));
+        android.content.Intent intent = new android.content.Intent(getTargetContext(), MainActivity.class)
+            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK).putExtra("jellycast.setup", true);
+        Activity host = startActivitySync(intent);
+        WhatsOnPage[] page = new WhatsOnPage[1];
+        android.widget.Button[] shortcut = new android.widget.Button[1];
+        try {
+            runOnMainSync(() -> {
+                page[0] = new WhatsOnPage(host, channels, now, "channel", (channel, entry) -> {},
+                    (channel, entry, callback) -> {}, () -> {}, Map.of("Fixture shortcut", () -> {}));
+                page[0].show();
+            });
+            waitForIdleSync();
+            runOnMainSync(() -> {
+                android.view.View decor = page[0].getWindow().getDecorView();
+                ArrayList<android.view.View> matches = new ArrayList<>();
+                decor.findViewsWithText(matches, "Fixture shortcut", android.view.View.FIND_VIEWS_WITH_TEXT);
+                if (!matches.isEmpty() && matches.get(0) instanceof android.widget.Button button)
+                    shortcut[0] = button;
+            });
+            require(shortcut[0] != null, "The application shortcut must remain available.");
+            boolean[] visible = new boolean[2];
+            runOnMainSync(() -> visible[0] = shortcut[0].getGlobalVisibleRect(new android.graphics.Rect()));
+            android.view.View[] initial = new android.view.View[1];
+            runOnMainSync(() -> initial[0] = page[0].getCurrentFocus());
+            require(initial[0] != null && initial[0].getContentDescription() != null &&
+                initial[0].getContentDescription().toString().contains("Fixture programme"),
+                "On Now card must have initial focus: " + initial[0]);
+            sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_DPAD_DOWN);
+            waitForIdleSync();
+            runOnMainSync(() -> visible[1] = shortcut[0].hasFocus());
+            require(!visible[0], "Application shortcuts must start below the opening viewport.");
+            require(visible[1], "Moving down from On Now must focus the Application shortcut.");
+        } finally {
+            runOnMainSync(() -> {
+                if (page[0] != null) page[0].dismiss();
+                host.finish();
+            });
         }
     }
 

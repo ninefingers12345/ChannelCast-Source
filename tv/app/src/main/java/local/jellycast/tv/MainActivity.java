@@ -1990,9 +1990,7 @@ public final class MainActivity extends Activity {
         summaryPanel.addView(summary, new FrameLayout.LayoutParams(-1, -1));
         spotlight.addView(summaryPanel, new LinearLayout.LayoutParams(0, -1, 1));
         FrameLayout artworkTile = new FrameLayout(this);
-        GradientDrawable artworkBackground = rounded(TvTheme.surface(), 0);
-        artworkBackground.setCornerRadius(dp(TvTheme.ART_RADIUS));
-        artworkTile.setBackground(artworkBackground);
+        artworkTile.setBackgroundColor(TvTheme.surface());
         artworkTile.setClipToOutline(true);
         TextView initials = guideLabel("", TvTheme.TITLE, TvTheme.secondary());
         initials.setGravity(Gravity.CENTER);
@@ -2087,7 +2085,7 @@ public final class MainActivity extends Activity {
                     LinearLayout station = new LinearLayout(this);
                     station.setGravity(Gravity.CENTER_VERTICAL);
                     boolean playingChannel = player != null && channel.optString("id").equals(lastPlayingChannel);
-                    station.setBackground(rounded(TvTheme.surface(), playingChannel ? TvTheme.focus() : channel.optBoolean("seasonal") ? TvTheme.accent() : 0));
+                    station.setBackground(TvTheme.panel(this, TvTheme.surface(), playingChannel ? TvTheme.focus() : channel.optBoolean("seasonal") ? TvTheme.accent() : 0, 0));
                     TextView numberLabel = guideLabel(String.format(java.util.Locale.ROOT, playingChannel ? "▶ %02d" : "%02d",
                         numbers == null ? 0 : numbers.optInt(channel.optString("id"))),
                         TvTheme.META, playingChannel ? TvTheme.focus() : TvTheme.secondary());
@@ -2124,7 +2122,7 @@ public final class MainActivity extends Activity {
                         boolean lastPlayed = playingChannel && entry.optString("id").equals(lastPlayedProgramme);
                         boolean television = televisionProgramme(entry);
                         int fill = television ? TvTheme.tile() : TvTheme.surface();
-                        int border = lastPlayed ? TvTheme.focus() : television ? TvTheme.selection() : TvTheme.selection();
+                        int border = lastPlayed ? TvTheme.Preset.ORIGINAL.focus : 0;
                         Button tile = programmeTile(resolution.isEmpty() || right - left < dp(125) ?
                             title : title + "  ·  " + resolution, fill, past, () -> {
                             channelId = channel.optString("id");
@@ -2132,15 +2130,16 @@ public final class MainActivity extends Activity {
                             tuneProgramme(entry);
                         });
                         StateListDrawable state = new StateListDrawable();
-                        android.graphics.drawable.Drawable focusOutline = rounded(fill, TvTheme.focus());
+                        android.graphics.drawable.Drawable focusOutline =
+                            TvTheme.panel(this, TvTheme.selection(), TvTheme.primary(), 0);
                         if (lastPlayed) {
                             android.graphics.drawable.LayerDrawable outlines = new android.graphics.drawable.LayerDrawable(
-                                new android.graphics.drawable.Drawable[]{rounded(fill, TvTheme.focus()), focusOutline});
+                                new android.graphics.drawable.Drawable[]{TvTheme.panel(this, fill, border, 0), focusOutline});
                             outlines.setLayerInset(1, dp(3), dp(3), dp(3), dp(3));
                             focusOutline = outlines;
                         }
                         state.addState(new int[]{android.R.attr.state_focused}, focusOutline);
-                        state.addState(new int[0], rounded(fill, border));
+                        state.addState(new int[0], TvTheme.panel(this, fill, border, 0));
                         tile.setBackground(state);
                         if (right - left >= dp(110)) {
                             tile.setCompoundDrawables(new PlayerActionIcon(television ? 1 : 6, dp(14)), null, null, null);
@@ -2304,7 +2303,7 @@ public final class MainActivity extends Activity {
         schedule.addView(marker, line);
         TextView clock = guideLabel("", TvTheme.TIME, TvTheme.background());
         clock.setTypeface(TvTheme.MEDIUM);
-        clock.setBackground(rounded(TvTheme.accent(), 0));
+        clock.setBackground(TvTheme.panel(this, TvTheme.accent(), 0, 0));
         FrameLayout.LayoutParams clockBounds = new FrameLayout.LayoutParams(-2, dp(21));
         schedule.addView(clock, clockBounds);
         long generation = viewGeneration;
