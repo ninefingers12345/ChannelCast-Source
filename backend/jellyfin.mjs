@@ -21,6 +21,15 @@ export function jellyfinProvider({ request, base, token }) {
                     id: item.Id, label: item.Name, kind: item.CollectionType === 'tvshows' ? 'show' : 'movie',
                 }));
         },
+        async collections() {
+            const query = new URLSearchParams({ recursive: 'true', includeItemTypes: 'BoxSet', limit: '50' });
+            return ((await json('/Items?' + query)).Items ?? []).filter(item => id.test(item.Id))
+                .map(item => ({ id: item.Id, name: item.Name }));
+        },
+        async collectionMembers(collection, startIndex) {
+            const query = new URLSearchParams({ parentId: collection, startIndex: String(startIndex), limit: '50' });
+            return ((await json('/Items?' + query)).Items ?? []).map(item => item.Id);
+        },
         async items(library, kind, offset, title, genre, details = false) {
             const query = new URLSearchParams({
                 parentId: library, recursive: 'true', includeItemTypes: kind === 'show' ? 'Episode' : kind === 'series' ? 'Series' : 'Movie',
@@ -28,7 +37,7 @@ export function jellyfinProvider({ request, base, token }) {
             });
             if (title) query.set('searchTerm', title);
             if (genre) query.set('genres', genre);
-            if (details) query.set('fields', kind === 'movie' ? 'Genres,Overview,MediaStreams' : 'Genres,Studios,Overview');
+            if (details) query.set('fields', kind === 'movie' ? 'Genres,Overview,MediaStreams,DateCreated' : 'Genres,Studios,Overview,DateCreated');
             if (!details && kind === 'movie') query.set('fields', 'MediaSources,MediaStreams');
             const { Items: items } = await json('/Items?' + query);
             return (items ?? []).filter(item => id.test(item.Id)).map(item => ({
@@ -38,7 +47,7 @@ export function jellyfinProvider({ request, base, token }) {
                     stream.Type === 'Video' && (stream.Width >= 3800 || stream.Height >= 2160)) ? { resolution: '4K' } : {}),
                 ...(details ? { showId: item.SeriesId, show: item.SeriesName, season: item.ParentIndexNumber,
                     episode: item.IndexNumber, title: item.Name, genres: item.Genres ?? [],
-                    summary: item.Overview,
+                    summary: item.Overview, addedAt: Date.parse(item.DateCreated),
                     resolution: kind === 'movie' ? jellyfinResolution(item.MediaStreams) : undefined,
                     stations: item.SeriesStudio ? [item.SeriesStudio] : (item.Studios ?? []).map(studio => studio.Name) } : {}),
             }));

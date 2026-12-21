@@ -48,7 +48,7 @@ final class DirectSetup {
 
     void welcome() {
         activity.screen("Connect to ChannelCast", activity::finish);
-        activity.heading("Choose where ChannelCast gets your channels.", TvTheme.DESCRIPTION, TvTheme.SECONDARY);
+        activity.heading("Choose where ChannelCast gets your channels.", TvTheme.DESCRIPTION, TvTheme.secondary());
         activity.button("Connect to Plex", this::plex).requestFocus();
         activity.button("Connect to Jellyfin", this::jellyfin);
         activity.button("Connect to ChannelCast Server", activity::connectManaged);
@@ -78,11 +78,7 @@ final class DirectSetup {
     void restore() { open(preferences.getString("active", "")); }
 
     private void open(String id) {
-        activity.screen("ChannelCast", this::welcome);
-        activity.heading("Restoring your saved connection and channels…", TvTheme.DESCRIPTION, TvTheme.SECONDARY);
-        activity.button("Switch Connection", this::welcome);
-        activity.button("Retry", () -> open(id));
-        activity.startup("Restoring your channels…", 1200, reporter -> {
+        activity.startupConnection("Restoring your channels…", 1200, reporter -> {
             JSONObject config = config(id);
             String origin = config.getString("origin");
             String token = credentials(id).read(origin);
@@ -99,17 +95,18 @@ final class DirectSetup {
             DirectGuide guide = (DirectGuide)result;
             if (guide.ready()) {
                 activate(guide);
-                if (guide.provider.plex()) checkSavedPlex(guide);
-                else refreshIfNeeded(guide);
+                // Let the saved guide render before starting catalogue or route checks.
+                activity.after(1500, () -> {
+                    if (!activity.usesDirect(guide) || activity.isFinishing()) return;
+                    if (guide.provider.plex()) checkSavedPlex(guide);
+                    else resume(guide);
+                });
             } else recoverSavedGuide(guide);
         });
     }
 
     private void recoverSavedGuide(DirectGuide guide) {
-        activity.screen("Recover programme guide", this::welcome);
-        activity.heading("Rebuild the schedules using your saved " + (guide.provider.plex() ? "Plex" : "Jellyfin") +
-            " libraries and channel definitions.", TvTheme.DESCRIPTION, TvTheme.SECONDARY);
-        Runnable retry = () -> activity.startup("Recovering your programme guide…", reporter -> {
+        activity.startupConnection("Recovering your programme guide…", 200, reporter -> {
             try {
                 JSONArray selected = libraries(guide);
                 if (selected.length() == 0)
@@ -122,16 +119,12 @@ final class DirectSetup {
             }
         }, ready -> activate((DirectGuide)ready), "Scanning media libraries", "Creating channels and schedules",
             "Preparing your programme guide");
-        activity.button("Retry recovery", retry).requestFocus();
-        activity.button("Choose media libraries", () -> chooseLibraries(guide.provider));
-        activity.button("Switch Connection", this::welcome);
-        retry.run();
     }
 
     void plex() {
         linkingAccount = null;
         activity.screen("Connect to Plex", this::welcome);
-        activity.heading("Use a phone or computer to link this TV to your Plex account.", TvTheme.DESCRIPTION, TvTheme.SECONDARY);
+        activity.heading("Use a phone or computer to link this TV to your Plex account.", TvTheme.DESCRIPTION, TvTheme.secondary());
         activity.button("Get a new code", this::plex).requestFocus();
         activity.load(() -> plexStage("pin_generation", () -> DirectProvider.plexPin(device,plexFixture)), result -> {
             JSONObject pin = (JSONObject)result;
@@ -141,8 +134,8 @@ final class DirectSetup {
                 activity.message("Plex did not return an activation code.");
                 return;
             }
-            activity.heading("Go to plex.tv/link", TvTheme.TITLE, TvTheme.PRIMARY);
-            activity.heading(code, TvTheme.HEADING, TvTheme.ACCENT);
+            activity.heading("Go to plex.tv/link", TvTheme.TITLE, TvTheme.primary());
+            activity.heading(code, TvTheme.HEADING, TvTheme.accent());
             long expires = android.os.SystemClock.elapsedRealtime() + Math.max(1, Math.min(1800, pin.optLong("expiresIn", 150))) * 1000;
             pollPlex(id, activity.screenGeneration(), expires);
         });
@@ -189,7 +182,7 @@ final class DirectSetup {
 
     private void choosePlex(JSONArray resources) {
         activity.screen("Choose a Plex server", this::welcome);
-        activity.heading("Plex account linked. Select the server that has your libraries.", TvTheme.DESCRIPTION, TvTheme.SECONDARY);
+        activity.heading("Plex account linked. Select the server that has your libraries.", TvTheme.DESCRIPTION, TvTheme.secondary());
         int count = 0;
         for (int i = 0; i < resources.length(); i++) {
             JSONObject server = resources.optJSONObject(i);
@@ -240,7 +233,7 @@ final class DirectSetup {
         activity.button("Enter server address manually", () -> {
             activity.screen("Plex server address", () -> connectPlex(server, resources));
             activity.heading("Enter the address for the Plex server you selected, including its port.",
-                TvTheme.DESCRIPTION, TvTheme.SECONDARY);
+                TvTheme.DESCRIPTION, TvTheme.secondary());
             EditText address = activity.input("http://192.168.1.10:32400", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
             activity.button("Connect", () -> {
                 String input = address.getText().toString();
@@ -390,8 +383,8 @@ final class DirectSetup {
         String code = DirectProvider.field(challenge,"Code"), secret = DirectProvider.field(challenge,"Secret");
         if (code.isEmpty() || secret.isEmpty()) { activity.message("Quick Connect is unavailable on this server."); return; }
         activity.screen("Jellyfin Quick Connect", () -> jellyfinSignIn(server.origin));
-        activity.heading("In Jellyfin, open Quick Connect and enter this code.", TvTheme.DESCRIPTION, TvTheme.SECONDARY);
-        activity.heading(code, TvTheme.HEADING, TvTheme.ACCENT);
+        activity.heading("In Jellyfin, open Quick Connect and enter this code.", TvTheme.DESCRIPTION, TvTheme.secondary());
+        activity.heading(code, TvTheme.HEADING, TvTheme.accent());
         pollJellyfin(server,secret,activity.screenGeneration(),80);
     }
 
@@ -405,14 +398,10 @@ final class DirectSetup {
     }
 
     private void chooseLibraries(DirectProvider provider) {
-        activity.screen("Choose media libraries", this::welcome);
-        Runnable retrieve = () -> activity.startup("Retrieving media libraries…", reporter -> {
+        activity.startupConnection("Retrieving media libraries…", 200, reporter -> {
             reporter.update(provider.name, 0, 0);
             return provider.libraries();
         }, value -> showLibraries(provider, (JSONArray)value));
-        activity.button("Retry library discovery", retrieve).requestFocus();
-        activity.button("Switch connection", this::welcome);
-        retrieve.run();
     }
 
     private void showLibraries(DirectProvider provider, JSONArray libraries) {
@@ -431,7 +420,7 @@ final class DirectSetup {
             names[libraries.length()] = "Discover playlists now";
             names[libraries.length() + 1] = "Discover collections now";
             activity.heading("Playlist and collection discovery can take longer. You can enable either later in Automatic channel rules.",
-                TvTheme.DESCRIPTION, TvTheme.SECONDARY);
+                TvTheme.DESCRIPTION, TvTheme.secondary());
             TvSelection.show(activity, "Choose media libraries", names, defaults, "Build channels", true, checked -> {
                 JSONArray selected = new JSONArray();
                 for (int i = 0; i < libraries.length(); i++) if (checked[i]) selected.put(libraries.optJSONObject(i));
@@ -475,7 +464,7 @@ final class DirectSetup {
     private void chooseStarterChannels(DirectGuide guide, JSONArray libraries, String account) {
         activity.screen("Choose starter channels", () -> chooseLibraries(guide.provider));
         activity.heading("Choose which channels appear in your guide. You can change these later in Manage Channels.",
-            TvTheme.DESCRIPTION, TvTheme.SECONDARY);
+            TvTheme.DESCRIPTION, TvTheme.secondary());
         java.util.Map<String,List<JSONObject>> groups = new java.util.LinkedHashMap<>();
         String[] categories = {DirectSchedule.LIVE_CHANNELS, "Movie genres", "TV genres", "Playlist", "Collection", "Networks", "Seasonal", "Categories", "Series"};
         String[] labels = {DirectSchedule.SMART_CHANNELS_LABEL, "Movie genres", "TV genres", "Playlists", "Collections", "Networks", "Seasonal", "Categories", "Series"};
@@ -598,42 +587,56 @@ final class DirectSetup {
         syncLibraries(guide, null, manual);
     }
 
+    static final String[] GENERATED_SETTINGS = {"Channel names and visibility", "Guide filters",
+        "Generation and scheduling", "Refresh catalogue", DirectSchedule.SMART_CHANNELS_LABEL};
+
     void manage(DirectGuide guide) {
-        if (guide == null) return;
-        long synced = Long.parseLong(guide.cache.value("synced","0"));
-        String time = synced > 0 ? java.text.DateFormat.getDateTimeInstance().format(new java.util.Date(synced)) : "Never";
-        new AlertDialog.Builder(activity).setTitle("Manage channels  ·  Synced " + time)
-            .setItems(new String[]{"Channel names and visibility","Guide filters","Generation and scheduling","Refresh catalogue",DirectSchedule.SMART_CHANNELS_LABEL},
-                (dialog, choice) -> {
-                    if (choice == 0) chooseChannel(guide, false);
-                    else if (choice == 1) filters(guide);
-                    else if (choice == 2) configureRules(guide);
-                    else if (choice == 3) update(guide,true);
-                    else chooseChannel(guide, true);
-                }).show();
+        if (guide != null) activity.new SettingsPanels(guide, 0).show();
     }
 
-    private void filters(DirectGuide guide) {
+    void chooseChannel(DirectGuide guide, boolean liveOnly) {
+        if (guide != null) activity.new SettingsPanels(guide, liveOnly ? 4 : 0).show();
+    }
+
+    void generatedSettings(MainActivity.SettingsPanels panel, DirectGuide guide, int category) {
+        switch (category) {
+            case 0 -> generatedChannels(panel, guide, false);
+            case 1 -> filters(panel, guide);
+            case 2 -> showRuleFields(guide, panel.fields(), panel::row, () -> panel.redraw(true));
+            case 3 -> {
+                panel.text(syncSummary(guide));
+                panel.row("Refresh catalogue", () -> {
+                    update(guide, true);
+                    panel.redraw(true);
+                });
+            }
+            case 4 -> generatedChannels(panel, guide, true);
+        }
+    }
+
+    private void filters(MainActivity.SettingsPanels panel, DirectGuide guide) {
         JSONArray rows = guide.directory();
         List<String> choices = new ArrayList<>();
         choices.add("All channels");
         choices.add("Favourites");
         for (int i = 0; i < rows.length(); i++) {
             String category = rows.optJSONObject(i).optString("category");
-            if (!choices.contains(category)) choices.add(category);
+            if (!category.isEmpty() && !choices.contains(category)) choices.add(category);
         }
         String saved = Boolean.parseBoolean(guide.cache.value("guideFavourites", "false")) ? "Favourites" :
-            guide.cache.value("guideCategory","");
-        String[] labels = choices.toArray(new String[0]);
-        int smart = choices.indexOf(DirectSchedule.LIVE_CHANNELS);
-        if (smart >= 0) labels[smart] = DirectSchedule.SMART_CHANNELS_LABEL;
-        new AlertDialog.Builder(activity).setTitle("Guide filters")
-            .setSingleChoiceItems(labels, Math.max(0,choices.indexOf(saved)), (dialog, choice) -> {
-                guide.cache.set("guideFavourites",Boolean.toString(choice == 1));
-                guide.cache.set("guideCategory",choice <= 1 ? "" : choices.get(choice));
-                dialog.dismiss();
+            guide.cache.value("guideCategory", "");
+        int current = Math.max(0, choices.indexOf(saved));
+        for (int i = 0; i < choices.size(); i++) {
+            int index = i;
+            String choice = choices.get(i);
+            String label = choice.equals(DirectSchedule.LIVE_CHANNELS) ? DirectSchedule.SMART_CHANNELS_LABEL : choice;
+            panel.row(panel.choice(label, index == current), () -> {
+                guide.cache.set("guideFavourites", Boolean.toString(index == 1));
+                guide.cache.set("guideCategory", index <= 1 ? "" : choice);
                 activity.directUpdated(guide);
-            }).setNegativeButton("Cancel",null).show();
+                panel.redraw(true);
+            });
+        }
     }
 
     String syncSummary(DirectGuide guide) {
@@ -643,143 +646,148 @@ final class DirectSetup {
             (refreshing ? "\nSynchronising now" : "\nNo sync in progress");
     }
 
-    void chooseChannel(DirectGuide guide, boolean liveOnly) {
-        JSONArray directory = guide.directory(), rows = new JSONArray();
+    private void generatedChannels(MainActivity.SettingsPanels panel, DirectGuide guide, boolean liveOnly) {
+        JSONArray directory = guide.directory();
+        int matches = 0;
         for (int i = 0; i < directory.length(); i++) {
-            JSONObject row = directory.optJSONObject(i);
-            String category = row.optString("category");
-            if (liveOnly ? category.equals(DirectSchedule.LIVE_CHANNELS) || category.equals("Dynamic") || row.optBoolean("seasonal") :
-                row.optBoolean("generated", true)) rows.put(row);
+            JSONObject channel = directory.optJSONObject(i);
+            String category = channel.optString("category");
+            boolean listed = liveOnly ? category.equals(DirectSchedule.LIVE_CHANNELS) || category.equals("Dynamic") ||
+                channel.optBoolean("seasonal") : channel.optBoolean("generated", true);
+            if (!listed) continue;
+            matches++;
+            String name = channel.optString("name");
+            panel.row((channel.optBoolean("favourite") ? "★  " : "") + name +
+                (channel.optBoolean("enabled", true) ? "" : "  ·  Hidden"),
+                () -> panel.open(name, () -> editGeneratedChannel(panel, guide, channel)));
         }
-        if (rows.length() == 0) { notify("No Smart Channels match your library yet."); return; }
-        String[] names = new String[rows.length()];
-        for (int i = 0; i < names.length; i++) {
-            JSONObject row = rows.optJSONObject(i);
-            names[i] = (row.optBoolean("favourite") ? "★  " : "") + row.optString("name") +
-                (row.optBoolean("enabled", true) ? "" : "  ·  Hidden");
-        }
-        new AlertDialog.Builder(activity).setTitle(liveOnly ? DirectSchedule.SMART_CHANNELS_LABEL : "Manage Generated Channels").setItems(names, (dialog, choice) -> {
-            JSONObject row = rows.optJSONObject(choice);
-            android.widget.LinearLayout fields = new android.widget.LinearLayout(activity);
-            fields.setOrientation(android.widget.LinearLayout.VERTICAL);
-            EditText name = new EditText(activity);
-            name.setSingleLine(true);
-            name.setText(row.optString("name"));
-            fields.addView(name);
-            android.widget.CheckBox enabled = new android.widget.CheckBox(activity);
-            enabled.setText("Show in guide");
-            enabled.setChecked(row.optBoolean("enabled",true));
-            fields.addView(enabled);
-            android.widget.CheckBox favourite = new android.widget.CheckBox(activity);
-            favourite.setText("Favourite");
-            favourite.setChecked(row.optBoolean("favourite"));
-            fields.addView(favourite);
-            android.widget.CheckBox moveFirst = check(fields,"Move to top",false);
-            String id = row.optString("id");
-            boolean playlist = "Playlist".equals(row.optString("category"));
-            boolean television = row.optBoolean("television");
-            String[] modes = playlist ? new String[]{"source","random"} : television ?
-                new String[]{"shuffle","sequential","chronological","random"} : new String[]{"random","chronological"};
-            String[] orderLabels = playlist ? new String[]{"Original playlist order","Random playlist order"} : television ?
-                new String[]{"Shuffle shows and episodes","Shuffle shows, sequential episodes","Chronological","Fully random"} :
-                new String[]{"Random","Chronological"};
-            android.widget.Spinner programmeOrder = new android.widget.Spinner(activity);
-            programmeOrder.setContentDescription("Programme order");
-            programmeOrder.setAdapter(new android.widget.ArrayAdapter<>(activity,
-                android.R.layout.simple_spinner_dropdown_item, orderLabels));
-            int initialOrder = Math.max(0, java.util.Arrays.asList(modes).indexOf(guide.channelOrder(id)));
-            programmeOrder.setSelection(initialOrder);
-            fields.addView(programmeOrder);
-            android.widget.Button add = new android.widget.Button(activity);
-            add.setAllCaps(false);
-            add.setText("Add programmes from library");
-            fields.addView(add);
-            AlertDialog[] editor = new AlertDialog[1];
-            add.setOnClickListener(view -> {
-                editor[0].dismiss();
-                findGeneratedAdditions(guide, row);
+        if (matches == 0) panel.text(liveOnly ? "No Smart Channels match your library yet." : "No generated channels available.");
+    }
+
+    private void editGeneratedChannel(MainActivity.SettingsPanels panel, DirectGuide guide, JSONObject channel) {
+        android.widget.LinearLayout fields = panel.fields();
+        EditText name = new EditText(activity);
+        name.setSingleLine(true);
+        name.setTextColor(TvTheme.primary());
+        name.setContentDescription("Channel name");
+        name.setText(channel.optString("name"));
+        fields.addView(name);
+        android.widget.CheckBox enabled = check(fields, "Show in guide", channel.optBoolean("enabled", true));
+        android.widget.CheckBox favourite = check(fields, "Favourite", channel.optBoolean("favourite"));
+        android.widget.CheckBox moveFirst = check(fields, "Move to top", false);
+        String id = channel.optString("id");
+        boolean playlist = "Playlist".equals(channel.optString("category"));
+        boolean television = channel.optBoolean("television");
+        String[] modes = playlist ? new String[]{"source","random"} : television ?
+            new String[]{"shuffle","sequential","chronological","random"} : new String[]{"random","chronological"};
+        String[] labels = playlist ? new String[]{"Original playlist order","Random playlist order"} : television ?
+            new String[]{"Shuffle shows and episodes","Shuffle shows, sequential episodes","Chronological","Fully random"} :
+            new String[]{"Random","Chronological"};
+        int initialOrder = Math.max(0, java.util.Arrays.asList(modes).indexOf(guide.channelOrder(id)));
+        android.widget.Spinner order = new android.widget.Spinner(activity);
+        order.setContentDescription("Programme order");
+        order.setAdapter(new android.widget.ArrayAdapter<>(activity, android.R.layout.simple_spinner_dropdown_item, labels));
+        order.setSelection(initialOrder);
+        fields.addView(order);
+        panel.row("Save channel settings", () -> {
+            String newName = name.getText().toString().trim();
+            guide.configure(id, newName.isEmpty() ? channel.optString("name") : newName,
+                enabled.isChecked(), favourite.isChecked(), moveFirst.isChecked());
+            String selectedOrder = modes[order.getSelectedItemPosition()];
+            if (order.getSelectedItemPosition() != initialOrder && !selectedOrder.equals(guide.channelOrder(id)))
+                activity.refreshChannelSchedules(id, selectedOrder);
+            else activity.directUpdated(guide);
+            panel.onBackPressed();
+        });
+        panel.row("Edit programmes", () -> openGeneratedSelection(panel, guide, channel, null));
+        panel.row("Add programmes from library", () -> panel.open("Find compatible programmes", () -> {
+            EditText query = new EditText(activity);
+            query.setSingleLine(true);
+            query.setTextColor(TvTheme.primary());
+            query.setHintTextColor(TvTheme.secondary());
+            query.setHint("Title or series name");
+            panel.fields().addView(query);
+            panel.row("Search", () -> openGeneratedSelection(panel, guide, channel, query.getText().toString()));
+        }));
+        panel.row("Restore source programmes", () -> panel.open("Restore source programmes?", () -> {
+            panel.text("This resets the included programmes and removes manual additions from this channel.");
+            panel.row("Cancel", panel::onBackPressed);
+            panel.row("Restore", () -> {
+                Object page = panel.pageKey();
+                activity.load(() -> { guide.restoreGeneratedContent(id); return id; }, result -> {
+                    activity.directUpdated(guide);
+                    notify("Source programmes restored.");
+                    if (panel.displaying(page)) panel.onBackPressed();
+                });
             });
-            android.widget.Button restore = new android.widget.Button(activity);
-            restore.setAllCaps(false);
-            restore.setText("Restore source programmes");
-            fields.addView(restore);
-            restore.setOnClickListener(view -> new AlertDialog.Builder(activity)
-                .setTitle("Restore source programmes?")
-                .setMessage("This resets the included programmes and removes manual additions from this channel.")
-                .setNegativeButton("Cancel", null).setPositiveButton("Restore", (popup, confirmed) -> {
-                    editor[0].dismiss();
-                    activity.load(() -> { guide.restoreGeneratedContent(id); return id; },
-                        result -> { activity.directUpdated(guide); notify("Source programmes restored."); });
-                }).show());
-            editor[0] = new AlertDialog.Builder(activity).setTitle("Channel settings").setView(fields).setNegativeButton("Cancel",null)
-                .setNeutralButton("Edit programmes", (popup, button) -> editGeneratedContent(guide, row))
-                .setPositiveButton("Save", (popup, button) -> {
-                    String newName = name.getText().toString().trim();
-                    guide.configure(row.optString("id"),newName.isEmpty() ? row.optString("name") : newName,
-                        enabled.isChecked(),favourite.isChecked(),moveFirst.isChecked());
-                    String selectedOrder = modes[programmeOrder.getSelectedItemPosition()];
-                    if (programmeOrder.getSelectedItemPosition() != initialOrder && !selectedOrder.equals(guide.channelOrder(id))) {
-                        activity.refreshChannelSchedules(id, selectedOrder);
-                    } else activity.directUpdated(guide);
-                }).show();
-        }).show();
+        }));
     }
 
-    private void findGeneratedAdditions(DirectGuide guide, JSONObject channel) {
-        EditText query = new EditText(activity);
-        query.setSingleLine(true);
-        query.setHint("Title or series name");
+    private void openGeneratedSelection(MainActivity.SettingsPanels panel, DirectGuide guide,
+                                        JSONObject channel, String query) {
         String id = channel.optString("id");
-        new AlertDialog.Builder(activity).setTitle("Find compatible programmes").setView(query)
-            .setNegativeButton("Cancel", null).setPositiveButton("Search", (dialog, choice) ->
-                activity.load(() -> guide.compatibleGeneratedContent(id, query.getText().toString()), value -> {
-                    JSONArray matches = (JSONArray)value;
-                    if (matches.length() == 0) {
-                        notify("No compatible programmes matched that title.");
-                        findGeneratedAdditions(guide, channel);
-                        return;
-                    }
-                    String[] labels = new String[matches.length()];
-                    for (int i = 0; i < labels.length; i++) labels[i] = matches.optJSONObject(i).optString("title");
-                    TvSelection.show(activity, "Add programmes", labels, new boolean[labels.length], "Add selected", true,
-                        selected -> activity.load(() -> {
-                            guide.addGeneratedContent(id, matches, selected);
-                            return id;
-                        }, result -> {
-                            activity.directUpdated(guide);
-                            notify("Channel programmes saved.");
-                        }), () -> findGeneratedAdditions(guide, channel));
-                })).show();
-    }
-
-    private void editGeneratedContent(DirectGuide guide, JSONObject channel) {
-        String id = channel.optString("id");
-        activity.load(() -> guide.generatedContent(id), value -> {
-            JSONArray items = (JSONArray)value;
-            if (items.length() == 0) {
-                notify("Edit custom stations in the station builder.");
+        boolean adding = query != null;
+        JSONArray[] entries = {null};
+        boolean[][] selected = {null};
+        panel.open(adding ? "Add programmes" : "Edit programmes", () -> {
+            if (entries[0] == null) {
+                panel.text("Loading programmes…");
                 return;
             }
-            String[] labels = new String[items.length()];
-            boolean[] included = new boolean[items.length()];
-            for (int i = 0; i < items.length(); i++) {
-                labels[i] = items.optJSONObject(i).optString("title");
-                included[i] = items.optJSONObject(i).optBoolean("included");
+            if (entries[0].length() == 0) {
+                panel.text(adding ? "No compatible programmes matched that title." : "No generated programmes to edit.");
+                panel.row("Back", panel::onBackPressed);
+                return;
             }
-            TvSelection.show(activity, channel.optString("name"), labels, included, "Save programmes", true, selected ->
+            for (int i = 0; i < entries[0].length(); i++) {
+                int index = i;
+                panel.row(panel.choice(entries[0].optJSONObject(i).optString("title"), selected[0][i]), () -> {
+                    selected[0][index] = !selected[0][index];
+                    panel.redraw(true);
+                });
+            }
+            panel.row("Select all", () -> { java.util.Arrays.fill(selected[0], true); panel.redraw(true); });
+            panel.row("Clear selection", () -> { java.util.Arrays.fill(selected[0], false); panel.redraw(true); });
+            panel.row(adding ? "Add selected" : "Save programmes", () -> {
+                boolean any = false;
+                for (boolean value : selected[0]) any |= value;
+                if (!any) { notify("Select at least one programme."); return; }
+                boolean[] saved = selected[0].clone();
+                Object page = panel.pageKey();
                 activity.load(() -> {
-                    guide.saveGeneratedContent(id, items, selected);
+                    if (adding) guide.addGeneratedContent(id, entries[0], saved);
+                    else guide.saveGeneratedContent(id, entries[0], saved);
                     return id;
                 }, result -> {
                     activity.directUpdated(guide);
                     notify("Channel programmes saved.");
-                }), () -> chooseChannel(guide, false));
+                    if (panel.displaying(page)) {
+                        panel.onBackPressed();
+                        if (adding) panel.onBackPressed();
+                    }
+                });
+            });
+        });
+        Object page = panel.pageKey();
+        activity.load(() -> adding ? guide.compatibleGeneratedContent(id, query) : guide.generatedContent(id), result -> {
+            if (!panel.displaying(page)) return;
+            entries[0] = (JSONArray)result;
+            selected[0] = new boolean[entries[0].length()];
+            if (!adding) for (int i = 0; i < selected[0].length; i++)
+                selected[0][i] = entries[0].optJSONObject(i).optBoolean("included");
+            panel.redraw(true);
         });
     }
 
-    void editLibraries(DirectGuide guide, android.app.Dialog settings) {
-        if (refreshing) { notify("A library update is already running."); return; }
-        notify("Loading accessible libraries…");
+    interface LibraryChoices {
+        void show(String[] labels, boolean[] selected, TvSelection.Confirm save);
+    }
+
+    void loadLibraryChoices(DirectGuide guide, LibraryChoices callback, java.util.function.Consumer<String> error) {
+        if (refreshing) {
+            error.accept("A library update is already running.");
+            return;
+        }
         sync.execute(() -> {
             try {
                 JSONArray available = guide.provider.libraries();
@@ -794,76 +802,98 @@ final class DirectSetup {
                     selected[i] = selectedIds.contains(row.optString("id"));
                 }
                 activity.runOnUiThread(() -> {
-                    if (!activity.usesDirect(guide) || activity.isFinishing() || !settings.isShowing()) return;
-                    TvSelection.show(activity, "Media Libraries", labels, selected, "Save and synchronise", true, checked -> {
-                            JSONArray next = new JSONArray();
-                            java.util.Set<String> nextIds = new java.util.HashSet<>();
-                            for (int i = 0; i < checked.length; i++) if (checked[i]) {
-                                JSONObject library = available.optJSONObject(i);
-                                next.put(library);
-                                nextIds.add(library.optString("id"));
-                            }
-                            if (next.length() == 0) { notify("Select at least one library."); return; }
-                            if (!nextIds.equals(selectedIds)) syncLibraries(guide, next, true);
-                        }, null);
+                    if (!activity.usesDirect(guide) || activity.isFinishing()) return;
+                    if (labels.length == 0) {
+                        error.accept("No accessible media libraries.");
+                        return;
+                    }
+                    callback.show(labels, selected, checked -> {
+                        JSONArray next = new JSONArray();
+                        java.util.Set<String> nextIds = new java.util.HashSet<>();
+                        for (int i = 0; i < checked.length; i++) if (checked[i]) {
+                            JSONObject library = available.optJSONObject(i);
+                            next.put(library);
+                            nextIds.add(library.optString("id"));
+                        }
+                        if (next.length() == 0) { notify("Select at least one library."); return; }
+                        if (!nextIds.equals(selectedIds)) syncLibraries(guide, next, true);
+                    });
                 });
-            } catch (Exception error) {
-                activity.runOnUiThread(() -> notify("Could not load media libraries."));
+            } catch (Exception unavailable) {
+                activity.runOnUiThread(() -> error.accept("Could not load media libraries."));
             }
         });
     }
 
+    boolean isRefreshing() { return refreshing; }
+
     private void syncLibraries(DirectGuide guide, JSONArray choice, boolean manual) {
-        if (refreshing || !activity.usesDirect(guide)) return;
+        if (!activity.usesDirect(guide)) return;
+        if (refreshing || activity.guideRefreshRunning()) {
+            if (manual) notify("A guide or library update is already running.");
+            return;
+        }
         refreshing = true;
-        if (manual) notify("Synchronising media libraries…");
+        if (manual) activity.showGuideProgress("Checking for library updates…");
         sync.execute(() -> {
             try {
-                guide.refresh(choice == null ? libraries(guide) : choice, settings(guide));
+                guide.refresh(choice == null ? libraries(guide) : choice, settings(guide), (stage, complete, total) -> {
+                    if (manual && (complete == 0 || complete == total || complete % 100 == 0))
+                        activity.runOnUiThread(() -> {
+                            if (activity.usesDirect(guide)) activity.showGuideProgress(stage);
+                        });
+                });
                 if (choice != null) guide.cache.set("libraries", choice.toString());
                 activity.runOnUiThread(() -> {
                     refreshing = false;
                     activity.directUpdated(guide);
-                    if (manual) notify("Libraries synchronised.");
+                    if (manual && activity.usesDirect(guide)) {
+                        activity.showGuideProgress("Libraries synchronised.");
+                        notify("Libraries synchronised.");
+                    }
                 });
             } catch (Exception error) {
                 activity.runOnUiThread(() -> {
                     refreshing = false;
                     activity.logGuideFailure("sync", guide.provider.kind, error);
-                    if (manual && activity.usesDirect(guide)) activity.showGuideRefreshFailure(error, guide.provider.kind,
-                        () -> syncLibraries(guide, choice, true));
+                    if (manual && activity.usesDirect(guide)) {
+                        activity.showGuideProgress(activity.guideFailureMessage(error, guide.provider.kind));
+                        activity.showGuideRefreshFailure(error, guide.provider.kind, () -> syncLibraries(guide, choice, true));
+                    }
                 });
             }
         });
     }
 
-    void configureRules(DirectGuide guide) {
+    void showRuleFields(DirectGuide guide, android.widget.LinearLayout fields,
+                        java.util.function.BiConsumer<String, Runnable> action, Runnable done) {
         DirectSchedule.Settings saved = settings(guide);
-        android.widget.LinearLayout fields = new android.widget.LinearLayout(activity);
-        fields.setOrientation(android.widget.LinearLayout.VERTICAL);
-        EditText series = number(fields,"Minimum TV series",saved.series);
-        EditText films = number(fields,"Minimum films",saved.films);
-        EditText playlists = number(fields,"Minimum playlist films",saved.playlistFilms);
-        android.widget.CheckBox single = check(fields,"Single-series channels",saved.singleSeries);
-        android.widget.CheckBox includePlaylists = check(fields,"Playlist channels",saved.playlists);
-        android.widget.CheckBox includeCollections = check(fields,"Collection channels",saved.collections);
+        EditText series = number(fields, "Minimum TV series", saved.series);
+        EditText films = number(fields, "Minimum films", saved.films);
+        EditText playlists = number(fields, "Minimum playlist films", saved.playlistFilms);
+        android.widget.CheckBox single = check(fields, "Single-series channels", saved.singleSeries);
+        android.widget.CheckBox includePlaylists = check(fields, "Playlist channels", saved.playlists);
+        android.widget.CheckBox includeCollections = check(fields, "Collection channels", saved.collections);
         String[] modes = {"shuffle","sequential","chronological","random","source"};
         android.widget.Spinner order = new android.widget.Spinner(activity);
-        order.setAdapter(new android.widget.ArrayAdapter<>(activity,android.R.layout.simple_spinner_dropdown_item,
+        order.setContentDescription("Programme order");
+        order.setAdapter(new android.widget.ArrayAdapter<>(activity, android.R.layout.simple_spinner_dropdown_item,
             new String[]{"Shuffle series and episodes","Shuffle series, sequential episodes","Chronological","Fully random","Source order"}));
-        order.setSelection(Math.max(0,java.util.Arrays.asList(modes).indexOf(saved.order)));
+        order.setSelection(Math.max(0, java.util.Arrays.asList(modes).indexOf(saved.order)));
         fields.addView(order);
-        android.widget.ScrollView scroll = new android.widget.ScrollView(activity);
-        scroll.addView(fields);
-        new AlertDialog.Builder(activity).setTitle("Automatic channel rules").setView(scroll).setNegativeButton("Cancel",null)
-            .setNeutralButton("Restore defaults",(d,b) -> { guide.cache.set("rules","{}"); update(guide,true); })
-            .setPositiveButton("Save and refresh",(d,b) -> {
-                guide.cache.set("rules",DirectProvider.json("series",readNumber(series,saved.series),"films",readNumber(films,saved.films),
-                    "playlistFilms",readNumber(playlists,saved.playlistFilms),"singleSeries",single.isChecked(),
-                    "playlists",includePlaylists.isChecked(),"collections",includeCollections.isChecked(),
-                    "order",modes[order.getSelectedItemPosition()]).toString());
-                update(guide,true);
-            }).show();
+        action.accept("Save and refresh", () -> {
+            guide.cache.set("rules", DirectProvider.json("series", readNumber(series, saved.series),
+                "films", readNumber(films, saved.films), "playlistFilms", readNumber(playlists, saved.playlistFilms),
+                "singleSeries", single.isChecked(), "playlists", includePlaylists.isChecked(),
+                "collections", includeCollections.isChecked(), "order", modes[order.getSelectedItemPosition()]).toString());
+            update(guide, true);
+            done.run();
+        });
+        action.accept("Restore defaults", () -> {
+            guide.cache.set("rules", "{}");
+            update(guide, true);
+            done.run();
+        });
     }
 
     private EditText number(android.widget.LinearLayout fields, String label, int value) {

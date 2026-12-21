@@ -25,17 +25,19 @@ final class ChannelManagementPage extends Dialog {
         requestWindowFeature(Window.FEATURE_NO_TITLE);
         LinearLayout root = column();
         root.setPadding(dp(32), dp(16), dp(32), dp(16));
-        root.setBackgroundColor(TvTheme.BACKGROUND);
+        root.setBackgroundColor(TvTheme.background());
         LinearLayout brand = new LinearLayout(owner);
         brand.setGravity(Gravity.CENTER_VERTICAL);
         ImageView mark = new ImageView(owner);
         mark.setImageResource(R.drawable.startup_mark);
         brand.addView(mark, dp(25), dp(18));
-        TextView name = text("ChannelCast", 17, TvTheme.PRIMARY);
+        TextView name = text("", 17, TvTheme.primary());
+        name.setTypeface(TvTheme.MEDIUM);
+        TvTheme.setWordmark(name, "");
         name.setPadding(dp(9), 0, 0, 0);
         brand.addView(name);
         root.addView(brand, -1, dp(28));
-        root.addView(text("Channel management", TvTheme.HEADING, TvTheme.PRIMARY), -1, dp(48));
+        root.addView(text("Channel management", TvTheme.HEADING, TvTheme.primary()), -1, dp(48));
         LinearLayout columns = new LinearLayout(owner);
         root.addView(columns, new LinearLayout.LayoutParams(-1, 0, 1));
         ScrollView scroller = new ScrollView(owner);
@@ -48,12 +50,12 @@ final class ChannelManagementPage extends Dialog {
         scroller.addView(menu);
         LinearLayout info = column();
         info.setPadding(dp(20), dp(18), dp(20), dp(18));
-        info.setBackground(panel(TvTheme.SURFACE, TvTheme.DIVIDER));
+        info.setBackground(panel(TvTheme.surface(), TvTheme.selection()));
         columns.addView(info, new LinearLayout.LayoutParams(0, -1, 5));
-        title = text("", 23, TvTheme.PRIMARY);
-        description = text("", 16, TvTheme.PRIMARY);
+        title = text("", 23, TvTheme.primary());
+        description = text("", 16, TvTheme.primary());
         description.setPadding(0, dp(10), 0, dp(18));
-        context = text("", 15, TvTheme.SECONDARY);
+        context = text("", 15, TvTheme.secondary());
         context.setLineSpacing(dp(5), 1);
         info.addView(title);
         info.addView(description);
@@ -62,7 +64,7 @@ final class ChannelManagementPage extends Dialog {
     }
 
     void group(String label) {
-        TextView heading = text(label, 13, TvTheme.NOW_PLAYING);
+        TextView heading = text(label, 13, TvTheme.focus());
         heading.setGravity(Gravity.CENTER_VERTICAL);
         menu.addView(heading, -1, dp(27));
     }
@@ -73,15 +75,15 @@ final class ChannelManagementPage extends Dialog {
         button.setFocusableInTouchMode(true);
         button.setText(icon + "   " + label);
         button.setContentDescription(label);
-        button.setTextColor(TvTheme.PRIMARY);
+        button.setTextColor(TvTheme.primary());
         button.setTextSize(16);
         button.setTypeface(TvTheme.MEDIUM);
         button.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
         button.setPadding(dp(12), 0, dp(12), 0);
         button.setStateListAnimator(null);
         StateListDrawable states = new StateListDrawable();
-        states.addState(new int[]{android.R.attr.state_focused}, panel(TvTheme.CURRENT, TvTheme.REMOTE_FOCUS));
-        states.addState(new int[0], panel(TvTheme.SURFACE, TvTheme.DIVIDER));
+        states.addState(new int[]{android.R.attr.state_focused}, panel(TvTheme.tile(), TvTheme.focus()));
+        states.addState(new int[0], panel(TvTheme.surface(), TvTheme.selection()));
         button.setBackground(states);
         LinearLayout.LayoutParams row = new LinearLayout.LayoutParams(-1, dp(42));
         row.bottomMargin = dp(4);
@@ -118,10 +120,14 @@ final class ChannelManagementPage extends Dialog {
             window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS |
                 WindowManager.LayoutParams.FLAG_DIM_BEHIND);
             window.setDimAmount(1f);
-            window.setStatusBarColor(TvTheme.BACKGROUND);
-            window.setNavigationBarColor(TvTheme.BACKGROUND);
+            window.setStatusBarColor(TvTheme.background());
+            window.setNavigationBarColor(TvTheme.background());
         }
         if (first != null) first.requestFocus();
+    }
+
+    void refreshDetails() {
+        if (facts != null) context.setText(facts.get());
     }
 
     @Override public void onWindowFocusChanged(boolean hasFocus) {
@@ -151,7 +157,7 @@ final class ChannelManagementPage extends Dialog {
         GradientDrawable draw = new GradientDrawable();
         draw.setColor(colour);
         draw.setCornerRadius(dp(8));
-        draw.setStroke(dp(border == TvTheme.REMOTE_FOCUS ? 2 : 1), border);
+        draw.setStroke(dp(border == TvTheme.focus() ? 2 : 1), border);
         return draw;
     }
 

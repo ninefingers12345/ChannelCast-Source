@@ -24,33 +24,47 @@ import java.util.Arrays;
 import javax.net.ssl.HttpsURLConnection;
 
 final class ReleaseUpdater {
-    private static final String APK = "ChannelCast-TV.apk";
+    private static final String APK = BuildConfig.UPDATE_APK;
+    private static final boolean BETA = "ChannelCast-TV-Beta.apk".equals(APK);
+    private static final long APK_LIMIT = (BETA ? 192L : 128L) * 1024 * 1024;
     private final Activity activity;
     private final String endpoint = "https://github.com/" + BuildConfig.UPDATE_REPOSITORY + "/releases/latest/download/";
     private String pendingChecksum;
 
     ReleaseUpdater(Activity activity) { this.activity = activity; }
 
-    void check() {
-        if (BuildConfig.UPDATE_REPOSITORY.isEmpty()) return;
+    void check() { check(false); }
+
+    void checkManually() { check(true); }
+
+    private void check(boolean manual) {
+        if (BuildConfig.UPDATE_REPOSITORY.isEmpty()) {
+            if (manual) notifyUser("In-app updates are unavailable for this build.");
+            return;
+        }
         new Thread(() -> {
             try {
                 ByteArrayOutputStream manifest = new ByteArrayOutputStream();
                 download("channelcast-update.json", manifest, 16384);
                 JSONObject release = new JSONObject(manifest.toString(StandardCharsets.UTF_8.name()));
                 int versionCode = release.getInt("versionCode");
-                if (!BuildConfig.APPLICATION_ID.equals(release.getString("packageId"))
-                        || versionCode <= BuildConfig.VERSION_CODE) return;
                 String version = release.getString("versionName");
                 String sha = release.getString("sha256");
-                if (!version.matches("[0-9]+\\.[0-9]+\\.[0-9]+") || !sha.matches("[a-f0-9]{64}")) return;
+                String versionPattern = "[0-9]+\\.[0-9]+\\.[0-9]+" + (BETA ? "-beta\\.[1-9][0-9]*" : "");
+                if (!BuildConfig.APPLICATION_ID.equals(release.getString("packageId")) ||
+                        versionCode <= 0 || !version.matches(versionPattern) || !sha.matches("[a-f0-9]{64}"))
+                    throw new IOException("Invalid update metadata");
+                if (versionCode <= BuildConfig.VERSION_CODE) {
+                    if (manual) onScreen(() -> notifyUser("ChannelCast is up to date."));
+                    return;
+                }
                 onScreen(() -> new AlertDialog.Builder(activity)
                     .setTitle("ChannelCast " + version + " is available")
                     .setMessage("Download the update and open the TV’s package installer?")
                     .setNegativeButton("Later", null)
                     .setPositiveButton("Update", (dialog, which) -> install(sha, versionCode)).show());
-            } catch (Exception ignored) {
-                // An unavailable update service must not interrupt viewing.
+            } catch (Exception unavailable) {
+                if (manual) onScreen(() -> notifyUser("Could not check for updates. Try again or use Downloader."));
             }
         }, "jellycast-update-check").start();
     }
@@ -79,7 +93,7 @@ final class ReleaseUpdater {
                 if (!directory.isDirectory() && !directory.mkdirs()) throw new IOException();
                 byte[] actual;
                 try (OutputStream output = new FileOutputStream(apk)) {
-                    actual = download(APK, output, 128L * 1024 * 1024);
+                    actual = download(APK, output, APK_LIMIT);
                 }
                 StringBuilder digest = new StringBuilder();
                 for (byte value : actual) digest.append(String.format(java.util.Locale.ROOT, "%02x", value & 255));

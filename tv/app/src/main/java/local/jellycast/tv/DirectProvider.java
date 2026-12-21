@@ -574,21 +574,37 @@ final class DirectProvider {
         pages(path, plex, accept, null, "");
     }
 
+    private JSONObject cataloguePage(String path) throws Exception {
+        try {
+            return get(path);
+        } catch (Rejected failure) {
+            if (failure.status != 502 && failure.status != 503 && failure.status != 504) throw failure;
+        } catch (java.net.SocketTimeoutException temporary) {
+            // One retry is safe for this read-only metadata request.
+        }
+        Thread.sleep(250);
+        return get(path);
+    }
+
     private void pages(String path, boolean plex, Row accept, Progress progress, String stage) throws Exception {
-        for (int offset = 0; offset < MAX_ITEMS; offset += PAGE_SIZE) {
+        for (int offset = 0; offset < MAX_ITEMS; ) {
             String separator = path.contains("?") ? "&" : "?";
             String paging = plex ? "X-Plex-Container-Start=" + offset + "&X-Plex-Container-Size=" + PAGE_SIZE :
                 "startIndex=" + offset + "&limit=" + PAGE_SIZE;
-            JSONObject data = get(path + separator + paging);
+            JSONObject data = cataloguePage(path + separator + paging);
             JSONObject container = plex ? data.optJSONObject("MediaContainer") : data;
+            if (container == null) throw new org.json.JSONException("Missing media catalogue.");
             JSONArray rows = array(container, plex ? "Metadata" : "Items");
+            int total = container.optInt(plex ? "totalSize" : "TotalRecordCount", -1);
+            if (rows.length() == 0 && total > offset)
+                throw new IllegalStateException("The media server stopped partway through the catalogue. Saved schedules were kept.");
+            if (rows.length() > MAX_ITEMS - offset)
+                throw new IllegalStateException("The selected library exceeds the catalogue limit.");
             for (int i = 0; i < rows.length(); i++) accept.accept(rows.getJSONObject(i));
-            int total = container == null ? -1 : container.optInt(plex ? "totalSize" : "TotalRecordCount", -1);
-            if (progress != null) {
-                int done = offset + rows.length();
-                progress.update(total > 0 ? stage : stage + " · " + done + " retrieved", done, Math.max(0,total));
-            }
-            if (rows.length() < PAGE_SIZE || (total >= 0 && offset + rows.length() >= total)) return;
+            offset += rows.length();
+            if (progress != null)
+                progress.update(total > 0 ? stage : stage + " · " + offset + " retrieved", offset, Math.max(0,total));
+            if (total >= 0 ? offset >= total : rows.length() < PAGE_SIZE) return;
         }
         throw new IllegalStateException("The selected library exceeds the catalogue limit.");
     }
@@ -608,29 +624,38 @@ final class DirectProvider {
         Map<String,DirectSchedule.Item> items = new LinkedHashMap<>();
         JSONObject libraryCounts = new JSONObject();
         List<String> sections = new ArrayList<>();
-        for (int n = 0; n < libraries.length(); n++) {
-            JSONObject library = libraries.getJSONObject(n);
-            String id = library.getString("id");
-            if (!validId(id)) throw new IllegalArgumentException("Invalid media library.");
+        // Bound parallel requests and merge results in the selected library order.
+        if (libraries.length() == 1) {
+            JSONObject library = libraries.getJSONObject(0);
+            String id = libraryId(library);
             sections.add(id);
-            boolean tv = library.optBoolean("tv");
-            String name = library.optString("name");
-            String location = "Library " + (n + 1) + " of " + libraries.length() + " · " + name;
-            progress.update(location, 0, 0);
-            Map<String,JSONObject> series = new LinkedHashMap<>();
-            String section = "/library/sections/" + id + "/all?type=";
-            if (tv) pages(plex() ? section + "2" : jellyfinItems(id, "Series"), plex(),
-                row -> series.put(field(row, plex() ? "ratingKey" : "Id"), row), progress, "Series · " + location);
-            if (tv) progress.update("Reading episodes · " + location, 0, 0);
-            int[] count = {0};
-            pages(plex() ? section + (tv ? "4" : BuildConfig.TRENDING_ORIGIN.isEmpty() ? "1" : "1&includeGuids=1") : jellyfinItems(id, tv ? "Episode" : "Movie"), plex(), row -> {
-                DirectSchedule.Item item = item(row, series);
-                if (item != null && item.playable()) {
-                    count[0]++;
-                    if (!items.containsKey(item.id)) items.put(item.id, item);
+            List<DirectSchedule.Item> scanned = scanLibrary(library, id, 1, 1, progress);
+            libraryCounts.put(id, scanned.size());
+            for (DirectSchedule.Item item : scanned) items.putIfAbsent(item.id, item);
+        } else {
+            java.util.concurrent.ExecutorService workers = java.util.concurrent.Executors.newFixedThreadPool(2);
+            try {
+                for (int start = 0; start < libraries.length(); start += 2) {
+                    List<java.util.concurrent.Future<List<DirectSchedule.Item>>> batch = new ArrayList<>();
+                    for (int index = start; index < Math.min(start + 2, libraries.length()); index++) {
+                        JSONObject library = libraries.getJSONObject(index);
+                        String id = libraryId(library);
+                        sections.add(id);
+                        int number = index + 1;
+                        batch.add(workers.submit(() -> scanLibrary(library, id, number, libraries.length(), progress)));
+                    }
+                    for (int index = 0; index < batch.size(); index++) {
+                        List<DirectSchedule.Item> scanned;
+                        try { scanned = batch.get(index).get(); }
+                        catch (java.util.concurrent.ExecutionException error) {
+                            if (error.getCause() instanceof Exception) throw (Exception)error.getCause();
+                            throw error;
+                        }
+                        libraryCounts.put(sections.get(start + index), scanned.size());
+                        for (DirectSchedule.Item item : scanned) items.putIfAbsent(item.id, item);
+                    }
                 }
-            }, progress, (tv ? "Episodes · " : "Films · ") + location);
-            libraryCounts.put(id, count[0]);
+            } finally { workers.shutdownNow(); }
         }
         if (!playlists && !collections) return new Snapshot(new ArrayList<>(items.values()), new ArrayList<>(), libraryCounts);
         progress.update("Finding playlists and collections", 0, 0);
@@ -676,6 +701,31 @@ final class DirectProvider {
             } catch (Rejected error) { if (error.status != 404 && error.status != 403) throw error; }
         }
         return new Snapshot(new ArrayList<>(items.values()), groups, libraryCounts);
+    }
+
+    private String libraryId(JSONObject library) throws Exception {
+        String id = library.getString("id");
+        if (!validId(id)) throw new IllegalArgumentException("Invalid media library.");
+        return id;
+    }
+
+    private List<DirectSchedule.Item> scanLibrary(JSONObject library, String id, int number, int total, Progress progress) throws Exception {
+        boolean tv = library.optBoolean("tv");
+        String location = "Library " + number + " of " + total + " · " + library.optString("name");
+        progress.update(location, 0, 0);
+        Map<String,JSONObject> series = new LinkedHashMap<>();
+        String section = "/library/sections/" + id + "/all?type=";
+        if (tv) pages(plex() ? section + "2" : jellyfinItems(id, "Series"), plex(),
+            row -> series.put(field(row, plex() ? "ratingKey" : "Id"), row), progress, "Series · " + location);
+        if (tv) progress.update("Reading episodes · " + location, 0, 0);
+        List<DirectSchedule.Item> items = new ArrayList<>();
+        pages(plex() ? section + (tv ? "4" : BuildConfig.TRENDING_ORIGIN.isEmpty() ? "1" : "1&includeGuids=1") : jellyfinItems(id, tv ? "Episode" : "Movie"), plex(), row -> {
+            DirectSchedule.Item item = item(row, series);
+            if (item != null && item.playable()) {
+                items.add(item);
+            }
+        }, progress, (tv ? "Episodes · " : "Films · ") + location);
+        return items;
     }
 
     android.graphics.Bitmap stationPoster(String id) throws Exception {
@@ -825,6 +875,7 @@ final class DirectProvider {
         DirectSchedule.Item item = new DirectSchedule.Item(id, title, seriesId, seriesName, genres, studio,
             tags(parent, plex() ? "Country" : "ProductionLocations"), rating, duration, added, year,
             row.optInt(plex() ? "parentIndex" : "ParentIndexNumber"), row.optInt(plex() ? "index" : "IndexNumber"));
+        if (plex()) item.reviewScores = plexReviewScores(row);
         String key = plex() ? "summary" : "Overview";
         String summary = field(row, key);
         item.summary = (summary.isEmpty() ? field(parent, key) : summary).trim();
@@ -896,6 +947,37 @@ final class DirectProvider {
         return json("kind",kind,"origin",origin,"name",name,"user",user,"device",device,"plexRoute",plexRoute);
     }
 
+    static String plexReviewScores(JSONObject data) {
+        if (data == null) return "";
+        double imdb = -1;
+        double tomatoes = -1;
+        JSONArray ratings = array(data, "Rating");
+        for (int i = 0; i < ratings.length(); i++) {
+            JSONObject rating = ratings.optJSONObject(i);
+            if (rating == null) continue;
+            String source = field(rating, "image");
+            double score = rating.optDouble("value", -1);
+            if (!(score >= 0 && score <= 10)) continue;
+            if ("imdb://image.rating".equals(source)) imdb = score;
+            else if ("critic".equals(field(rating, "type")) && isTomatometer(source)) tomatoes = score;
+        }
+        String criticSource = field(data, "ratingImage");
+        if (tomatoes < 0 && isTomatometer(criticSource)) tomatoes = data.optDouble("rating", -1);
+        if (imdb < 0 && "imdb://image.rating".equals(criticSource)) imdb = data.optDouble("rating", -1);
+        if (imdb < 0 && "imdb://image.rating".equals(field(data, "audienceRatingImage")))
+            imdb = data.optDouble("audienceRating", -1);
+
+        List<String> labels = new ArrayList<>(2);
+        if (imdb >= 0 && imdb <= 10) labels.add(String.format(Locale.US, "IMDb %.1f/10", imdb));
+        if (tomatoes >= 0 && tomatoes <= 10) labels.add("Rotten Tomatoes " + Math.round(tomatoes * 10) + "%");
+        return String.join("  ·  ", labels);
+    }
+
+    private static boolean isTomatometer(String source) {
+        return "rottentomatoes://image.rating.ripe".equals(source) ||
+            "rottentomatoes://image.rating.rotten".equals(source);
+    }
+
     JSONObject details(DirectSchedule.Item item) throws Exception {
         JSONObject data;
         if (plex()) {
@@ -921,7 +1003,7 @@ final class DirectProvider {
         String parentArt = !item.tv() ? "" : plex() ? plexBackdrop(field(data, "grandparentArt")) :
             jellyfinBackdrop(field(data, "ParentBackdropItemId"), array(data, "ParentBackdropImageTags").optString(0));
         return json("title",item.title,"series",item.seriesTitle,"season",item.season,"episode",item.episode,
-            "rating",item.rating,"year",item.year,"summary",summary,"durationMs",item.duration,
+            "rating",item.rating,"year",item.year,"summary",summary,"durationMs",item.duration,"reviewScores",plexReviewScores(plex() ? data : null),
             "mediaType",item.tv() ? "episode" : "movie",
             "backdrop",art,"parentBackdrop",parentArt,"backdropSeries",item.tv() ? item.series : "",
             "resolution",item.tv() ? "" : movieResolution(data == null ? new JSONObject() : data));

@@ -1,30 +1,76 @@
 package local.jellycast.tv;
 
 import android.graphics.Typeface;
+import android.text.Spannable;
+import android.text.SpannableString;
+import android.text.style.ForegroundColorSpan;
+import android.widget.TextView;
 
 /** Shared visual tokens for the television UI. */
 final class TvTheme {
-    static final int BACKGROUND = 0xff080f1c;
-    static final int SURFACE = 0xff101c2e;
-    static final int TILE = 0xff1c2b40;
-    static final int CURRENT = 0xff1c2b40;
-    static final int PAST = 0xff101c2e;
-    static final int SELECTED = 0xff344154;
-    static final int ACCENT = 0xffc5a46d;
-    static final int PRIMARY = 0xfff4f6f9;
-    static final int SECONDARY = 0xffa4adbb;
-    static final int MUTED = 0xffa4adbb;
-    static final int DIVIDER = 0xff344154;
-    static final int STATION = 0xff101c2e;
-    static final int TV_PROGRAMME = 0xff1c2b40;
-    static final int TV_BORDER = 0xff344154;
-    static final int MOVIE_PROGRAMME = 0xff101c2e;
-    static final int MOVIE_BORDER = 0xff344154;
-    static final int NOW_PLAYING = 0xffe0c99e;
-    static final int REMOTE_FOCUS = 0xffe0c99e;
-    static final int LIVE = 0xffef5350;
-    static final int OVERLAY = 0xeb080f1c;
-    static final int TRANSPARENT = 0x00080f1c;
+    enum Preset {
+        ORIGINAL("Original", 0xff080f1c, 0xff101c2e, 0xff1c2b40, 0xff344154,
+            0xfff4f6f9, 0xffa4adbb, 0xffc5a46d, 0xffe0c99e, 0xffef5350),
+        WHITE("White", 0xfff5f7fa, 0xffffffff, 0xffe7ebf0, 0xffced7e1,
+            0xff182336, 0xff495769, 0xff315786, 0xff193f70, 0xffa62d36),
+        GREY("Grey", 0xff272a2e, 0xff33373c, 0xff40454c, 0xff535c66,
+            0xfff6f7f9, 0xffd1d6dd, 0xffced7e4, 0xffeaf2ff, 0xffff747a),
+        LIGHT_BLUE("Light Blue", 0xffd7ebfa, 0xffeff8ff, 0xffc4dff1, 0xffa9cce4,
+            0xff142c43, 0xff375469, 0xff185987, 0xff123f70, 0xff9c2840),
+        DARK_BLUE("Dark Blue", 0xff071b32, 0xff0e2846, 0xff163a61, 0xff244d77,
+            0xfff0f7ff, 0xffb5cce4, 0xff77c6ff, 0xff9bd8ff, 0xffff737b),
+        DARK_GREEN("Dark Green", 0xff0b2019, 0xff142d24, 0xff1d4032, 0xff305848,
+            0xffeffaf2, 0xffb4d3c0, 0xff8ce1a7, 0xffb0f3ba, 0xffff777c),
+        PURPLE("Purple", 0xff1e132c, 0xff2d1c42, 0xff402858, 0xff53386f,
+            0xfff7efff, 0xffd3bde8, 0xffd3a2ff, 0xffeac7ff, 0xffff859d),
+        BLACK("Black", 0xff000000, 0xff111111, 0xff202020, 0xff373737,
+            0xfff6f6f6, 0xffbfbfbf, 0xffd7d7d7, 0xfff1f1f1, 0xffff737b);
+
+        final String label;
+        final int background, surface, tile, selected, primary, secondary, accent, focus, live;
+
+        Preset(String label, int background, int surface, int tile, int selected,
+               int primary, int secondary, int accent, int focus, int live) {
+            this.label = label;
+            this.background = background;
+            this.surface = surface;
+            this.tile = tile;
+            this.selected = selected;
+            this.primary = primary;
+            this.secondary = secondary;
+            this.accent = accent;
+            this.focus = focus;
+            this.live = live;
+        }
+
+        boolean light() { return this == WHITE || this == LIGHT_BLUE; }
+    }
+
+    private static Preset selected = Preset.ORIGINAL;
+
+    static Preset current() { return selected; }
+
+    static Preset saved(String name) {
+        if (name != null) {
+            for (Preset value : Preset.values()) if (value.name().equals(name)) return value;
+        }
+        return Preset.ORIGINAL;
+    }
+
+    static void apply(Preset preset) { selected = preset; }
+
+    static int tint(int color, int alpha) { return (color & 0x00ffffff) | (alpha << 24); }
+    static int background() { return selected.background; }
+    static int surface() { return selected.surface; }
+    static int tile() { return selected.tile; }
+    static int selection() { return selected.selected; }
+    static int accent() { return selected.accent; }
+    static int primary() { return selected.primary; }
+    static int secondary() { return selected.secondary; }
+    static int focus() { return selected.focus; }
+    static int live() { return selected.live; }
+    static int overlay() { return tint(background(), 0xeb); }
+    static int transparent() { return tint(background(), 0); }
 
     static final int SAFE_HORIZONTAL = 26;
     static final int SAFE_VERTICAL = 16;
@@ -45,6 +91,16 @@ final class TvTheme {
     static final int PROGRAMME = 14;
     static final int META = 13;
     static final int TIME = 13;
+    static void setWordmark(TextView label, String suffix) {
+        String brand = "ChannelCast";
+        SpannableString text = new SpannableString(brand + suffix);
+        text.setSpan(new ForegroundColorSpan(selected.light() ? primary() : Preset.ORIGINAL.primary),
+            0, "Channel".length(), Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+        text.setSpan(new ForegroundColorSpan(selected.light() ? 0xff76591f : Preset.ORIGINAL.accent),
+            "Channel".length(), brand.length(), Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+        label.setText(text);
+    }
+
     static final Typeface REGULAR = Typeface.create("sans-serif", Typeface.NORMAL);
     static final Typeface MEDIUM = Typeface.create("sans-serif-medium", Typeface.NORMAL);
 

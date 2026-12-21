@@ -13,7 +13,7 @@ const series = Array.from({ length:4 }, (_, i) => ({
     Id:id(100+i), Name:'Comedy series ' + (i+1), Type:'Series',
     Genres: ['Comedy'], ProductionYear: 1994, Studios: [{Name:'Fixture Network'}],
 }));
-const episodes = series.flatMap((show,i) => Array.from({length:3}, (_,j) => ({
+const episodes = series.flatMap((show,i) => Array.from({length:process.env.CHANNELCAST_FIXTURE_UNEVEN ? 3 + i : 3}, (_,j) => ({
     Id:id(200+i*10+j), Name:'Episode ' + (j+1), Type:'Episode', SeriesId:show.Id, SeriesName:show.Name,
     ParentIndexNumber:1, IndexNumber:j+1, RunTimeTicks:600_000 * 10000,
     DateCreated:new Date(Date.now() - (i === 0 && j === 0 ? 1 : 120) * 86400000).toISOString(),
@@ -42,6 +42,7 @@ const plexServerToken = process.env.JELLYCAST_FIXTURE_PLEX_TOKEN ?? "fixture-ple
 if (!/^[a-z0-9-]+$/.test(plexServerToken)) throw new Error("Invalid fixture Plex token.");
 const events = [];
 let scanFault = '';
+const shortPage = process.env.CHANNELCAST_FIXTURE_SHORT_PAGES ? 4 : Infinity;
 const failAfterMs = Number(process.env.CHANNELCAST_FIXTURE_MEDIA_503_AFTER_MS || 0);
 let firstPlexMedia;
 let mediaFailureSent = false;
@@ -138,6 +139,7 @@ const server = createServer(async (req,res) => {
             events.push('plex-scan');
             if (scanFault === 'empty') return container({Metadata:[],totalSize:0});
             if (scanFault === 'unauthorised') return json(401,{});
+            if (scanFault === 'temporary') { scanFault = ''; return json(503,{}); }
             if (scanFault === 'delay') {
                 events.push('scan-delayed');
                 await new Promise(resolve => setTimeout(resolve, 12000));
@@ -147,7 +149,9 @@ const server = createServer(async (req,res) => {
             }
             const type = url.searchParams.get('type');
             const rows = type === '1' ? movies : type === '2' ? series : episodes;
-            return container({Metadata:plexRows(rows),totalSize:rows.length});
+            const offset = Number(url.searchParams.get('X-Plex-Container-Start') ?? 0);
+            const limit = Number(url.searchParams.get('X-Plex-Container-Size') ?? rows.length);
+            return container({Metadata:plexRows(rows.slice(offset,offset+Math.min(limit,shortPage))),totalSize:rows.length});
         }
         if (url.pathname === '/library/sections/'+plexId(films)+'/collections')
             return container({Metadata:[{ratingKey:'95',title:'Fixture Collection'}]});
@@ -201,8 +205,10 @@ const server = createServer(async (req,res) => {
         {Id:tv,Name:'TV Programmes',CollectionType:'tvshows'},{Id:films,Name:'Films',CollectionType:'movies'},
     ]});
     if (url.pathname === '/Items') {
+        events.push('scan');
         if (scanFault === 'empty') return json(200,{Items:[],TotalRecordCount:0});
         if (scanFault === 'unauthorised') return json(401,{});
+        if (scanFault === 'temporary') { scanFault = ''; return json(503,{}); }
         if (scanFault === 'delay') {
             events.push('scan-delayed');
             await new Promise(resolve => setTimeout(resolve, 12000));
@@ -213,7 +219,7 @@ const server = createServer(async (req,res) => {
             types === 'BoxSet' ? catalogue['Playlist,BoxSet'].filter(item => item.Type === 'BoxSet') : catalogue[types] ?? [];
         const offset=Number(url.searchParams.get('startIndex'));
         const limit=Number(url.searchParams.get('limit'));
-        return json(200,{Items:all.slice(offset,offset+limit),TotalRecordCount:all.length});
+        return json(200,{Items:all.slice(offset,offset+Math.min(limit,shortPage)),TotalRecordCount:all.length});
     }
     if (url.pathname === '/Playlists/' + list + '/Items') return json(200,{Items:movies.slice(0,4),TotalRecordCount:4});
     const match=/^\/Items\/([^/]+)(\/PlaybackInfo)?$/.exec(url.pathname);

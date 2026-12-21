@@ -26,6 +26,8 @@ const plex = createServer((req, res) => {
     }
     else if (url.pathname === '/library/sections/1/all') body = { Metadata: [] };
     else if (url.pathname === '/playlists') body = { Metadata: [] };
+    else if (url.pathname === '/library/sections/2/collections') body = { Metadata: [{ratingKey:'71', title:'Weekend favourites'}] };
+    else if (url.pathname === '/library/metadata/71/children') body = { Metadata: [{ratingKey:'10'}] };
     else return res.writeHead(404).end();
     res.end(JSON.stringify({ MediaContainer: body }));
 });
@@ -89,6 +91,10 @@ try {
     await evaluate('Array.from(document.querySelectorAll("#setup-libraries input")).find(input => input.value === "2").click()');
     assert.equal(await evaluate('document.getElementById("confirm-library-setup").disabled'), false);
     await evaluate('document.getElementById("confirm-library-setup").click()');
+    await eventually('!document.querySelector("#setup-plan").hidden');
+    assert.equal(await evaluate('document.querySelector("#channels").options.length'), 0);
+    assert.ok(await evaluate('document.querySelector("#setup-candidates").textContent.includes("Weekend favourites")'));
+    await evaluate('document.querySelector("#setup-candidates input").click(); document.getElementById("confirm-library-setup").click()');
     await eventually('document.getElementById("status").textContent.includes("Created 1 channels")');
     assert.deepEqual(await evaluate('Array.from(document.querySelector("#channels").options, option => option.text)'),
         ['Comedy']);
@@ -106,6 +112,14 @@ try {
     await evaluate('document.querySelector("#wizard-next").click()');
     await eventually('document.querySelector("#status").textContent === "Channel created."');
     assert.equal(await evaluate('document.querySelector("#channel-rules").elements.repeat.value'), 'once');
+    await evaluate('document.querySelector("#scheduling-detail-tab").click(); const form=document.querySelector("#channel-rules"); form.elements.startMode.value="exact"; form.elements.startMode.dispatchEvent(new Event("change")); form.elements.startsAt.value=new Date(Date.now()+600000-new Date().getTimezoneOffset()*60000).toISOString().slice(0,16); form.requestSubmit()');
+    await eventually('document.querySelector("#planned-lineups li")?.textContent.includes("Plays once")');
+    await evaluate('document.querySelector("#weekly-time").value="19:30"; document.querySelector("#weekly-add").click()');
+    await eventually('document.querySelector("#weekly-slots").textContent.includes("Monday 19:30 UTC")');
+    await evaluate('document.querySelector("#settings-tab").click(); const select=document.querySelector("#portal-theme"); select.value="purple"; select.dispatchEvent(new Event("change"))');
+    assert.equal(await evaluate('localStorage.getItem("channelcast-portal-theme")'), 'purple');
+    assert.equal(await evaluate('document.documentElement.dataset.theme'), 'purple');
+    await evaluate('document.querySelector("#view-tab").click()');
     await evaluate('document.querySelector("#channel-back").click(); document.querySelector("#media-tab").click(); document.querySelector("#media-libraries button:nth-child(2)").click()');
     await eventually('document.querySelector("#media-browser .programme-group") !== null');
     const headers = {Authorization:'Bearer admin-fixture','Content-Type':'application/json'};
@@ -137,6 +151,18 @@ try {
     await evaluate('document.querySelector("#viewers-tab").click(); document.querySelector("#viewer").elements.name.value="fixture-user"; document.querySelector("#viewer").elements.password.value="test-fixture-password"; document.querySelector("#viewer").requestSubmit()');
     await eventually('document.querySelector("#viewer-list").textContent.includes("fixture-user")');
     assert.match(await evaluate('document.querySelector("#viewer-list").textContent'), /All enabled channels/);
+    await eventually('document.querySelector("#viewer-channel-order input") !== null');
+    await evaluate('document.querySelector("#viewer-channel-order input").click(); document.querySelector("#viewer-channel-order li button:nth-of-type(2)").click(); document.querySelector("#viewer-preferences").requestSubmit()');
+    await eventually('document.querySelector("#status").textContent.includes("Shared channel preferences saved")');
+    const pref = await (await fetch(base + '/accounts/fixture-user/channel-preferences',{headers})).json();
+    assert.equal(pref.favourites.length, 1);
+    assert.equal(pref.order[1], pref.favourites[0]);
+    assert.equal((await fetch(base + '/accounts/fixture-user/channel-preferences')).status,401);
+    const loggedIn = await (await fetch(base + '/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({name:'fixture-user',password:'test-fixture-password'})})).json();
+    const own = { Authorization:'Bearer ' + loggedIn.token, 'Content-Type':'application/json' };
+    assert.deepEqual(await (await fetch(base + '/viewer/channel-preferences',{headers:own})).json(), pref);
+    assert.equal((await fetch(base + '/accounts/fixture-user/channel-preferences',{headers:own})).status,403);
     assert.equal((await fetch(base + '/lab/channels/' + summaries[0].id + '/statistics',{headers})).status,200);
     await cdp('Emulation.setDeviceMetricsOverride',{width:390,height:844,deviceScaleFactor:1,mobile:false},sessionId);
     assert.ok(await evaluate('document.documentElement.scrollWidth <= innerWidth'));

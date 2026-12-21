@@ -135,6 +135,7 @@ public final class MainActivity extends Activity {
     private android.app.Dialog mpvDialog;
     private MpvComparison mpvPlayer;
     private PlayerView playerView;
+    private Runnable refreshPlayerPalette;
     private FrameLayout playbackRoot;
     private FrameLayout videoFrame;
     private LinearLayout miniGuide;
@@ -244,21 +245,38 @@ public final class MainActivity extends Activity {
     };
     private ReleaseUpdater updater;
     private boolean restoreLiveOnStartup;
-    private boolean showStartupPreview;
     private boolean startingLastChannel;
+    private static final String RETURN_CHANNEL = "returnChannel";
+    private record ReturnChannel(String scope, String id, String name) {}
+    private ReturnChannel returnChannel;
+
+    private ReturnChannel channelToResume() {
+        if (localPreview || (player == null && mpvPlayer == null && !startingLastChannel)) return returnChannel;
+        String id = playerChannel == null ? channelId : playerChannel;
+        if (id == null || !id.matches("[a-f0-9-]{36}")) return null;
+        return new ReturnChannel(channelPrefsKey(), id, channelName);
+    }
 
     private DiagnosticStore diagnostics;
 
     @Override public void onCreate(Bundle restored) {
+        applyAppearance(TvTheme.saved(getPreferences(MODE_PRIVATE).getString("appearanceTheme", null)));
         super.onCreate(restored);
         diagnostics = DiagnosticStore.open(this, getPreferences(MODE_PRIVATE));
         rememberedSession = new RememberedSession(getPreferences(MODE_PRIVATE));
         directSetup = new DirectSetup(this);
-        String saved = BuildConfig.DEBUG ? BuildConfig.API_ORIGIN : getPreferences(MODE_PRIVATE).getString("gateway", "");
+        String saved = getPreferences(MODE_PRIVATE).getString("gateway", BuildConfig.API_ORIGIN);
         try { base = saved.isEmpty() ? "" : ServerAddress.parse(saved, BuildConfig.DEBUG); }
         catch (IllegalArgumentException ignored) { base = ""; }
         localPreview = BuildConfig.DEBUG && base.equals("http://127.0.0.1:38471")
             && getIntent().getBooleanExtra("jellycast.preview", true);
+        if (restored != null && !localPreview) {
+            Bundle savedReturn = restored.getBundle(RETURN_CHANNEL);
+            if (savedReturn != null) {
+                returnChannel = new ReturnChannel(savedReturn.getString("scope", ""),
+                    savedReturn.getString("id", ""), savedReturn.getString("name", ""));
+            }
+        }
         restoreLiveOnStartup = !localPreview && !getIntent().getBooleanExtra("jellycast.setup", false) &&
             (directSetup.hasActive() || !base.isEmpty());
         if (BuildConfig.DEBUG && getIntent().getBooleanExtra("jellycast.setup", false)) {
@@ -275,7 +293,10 @@ public final class MainActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         updater.resume();
+        if (startup == null && (direct != null || token != null) && returnChannel != null &&
+            !resumePreviousChannel()) showWhatsOn();
         if (direct != null) directSetup.resume(direct);
+        else if (startup == null && unfilteredRows != null) syncManagedPreferences(this::applyChannelPreferences);
     }
 
     void configureGateway() {
@@ -336,15 +357,15 @@ public final class MainActivity extends Activity {
         viewGeneration++;
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
-        scroll.setBackgroundColor(TvTheme.BACKGROUND);
+        scroll.setBackgroundColor(TvTheme.background());
         layout = new LinearLayout(this);
         layout.setOrientation(LinearLayout.VERTICAL);
         layout.setPadding(dp(40), dp(28), dp(40), dp(28));
-        layout.setBackgroundColor(TvTheme.BACKGROUND);
+        layout.setBackgroundColor(TvTheme.background());
         scroll.addView(layout);
         setContentView(scroll);
-        if (!title.isEmpty()) heading(title, TvTheme.HEADING, TvTheme.PRIMARY);
-        status = heading("", TvTheme.DESCRIPTION, TvTheme.SECONDARY);
+        if (!title.isEmpty()) heading(title, TvTheme.HEADING, TvTheme.primary());
+        status = heading("", TvTheme.DESCRIPTION, TvTheme.secondary());
     }
 
     TextView heading(String text, int size, int color) {
@@ -365,8 +386,8 @@ public final class MainActivity extends Activity {
         view.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
         view.setFocusable(true);
         view.setMinimumHeight(dp(52));
-        view.setTextColor(TvTheme.PRIMARY);
-        view.setBackground(focusBackground(TvTheme.SURFACE));
+        view.setTextColor(TvTheme.primary());
+        view.setBackground(focusBackground(TvTheme.surface()));
         view.setOnClickListener(ignored -> action.run());
         layout.addView(view, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         return view;
@@ -460,8 +481,22 @@ public final class MainActivity extends Activity {
     }
 
     void startup(String title, int revealAfterMs, StartupWork action, Show display, String... stages) {
+        beginStartup(title, revealAfterMs, action, display, null, stages);
+    }
+
+    void startupConnection(String title, int revealAfterMs, StartupWork action, Show display, String... stages) {
+        beginStartup(title, revealAfterMs, action, display, error -> {
+            restoreLiveOnStartup = false;
+            showWhatsOn();
+            android.widget.Toast.makeText(this, connectionMessage(error) +
+                " Use Settings → Account and Connection to reconnect.", android.widget.Toast.LENGTH_LONG).show();
+        }, stages);
+    }
+
+    private void beginStartup(String title, int revealAfterMs, StartupWork action, Show display,
+                              java.util.function.Consumer<Exception> failure, String... stages) {
         if (startup != null) return;
-        StartupTask task = new StartupTask(title, stages);
+        StartupTask task = new StartupTask(title, stages, failure);
         startup = task;
         // The grace period only controls presentation. Work and navigation start immediately.
         progress.postDelayed(task.reveal, revealAfterMs);
@@ -478,7 +513,7 @@ public final class MainActivity extends Activity {
         if (task.overlay != null) {
             if (task.overlay.getParent() instanceof ViewGroup)
                 ((ViewGroup)task.overlay.getParent()).removeView(task.overlay);
-            task.underlay.setImportantForAccessibility(task.originalAccessibility);
+            if (task.underlay != null) task.underlay.setImportantForAccessibility(task.originalAccessibility);
             if (task.previousFocus != null) task.previousFocus.requestFocus();
         }
     }
@@ -488,6 +523,7 @@ public final class MainActivity extends Activity {
         final long started = android.os.SystemClock.elapsedRealtime();
         final String title;
         final String[] stages;
+        final java.util.function.Consumer<Exception> failure;
         StartupView overlay;
         View underlay, previousFocus;
         int originalAccessibility;
@@ -495,7 +531,11 @@ public final class MainActivity extends Activity {
         String detail = "";
         boolean posted, closed;
 
-        StartupTask(String title, String[] stages) { this.title = title; this.stages = stages; }
+        StartupTask(String title, String[] stages, java.util.function.Consumer<Exception> failure) {
+            this.title = title;
+            this.stages = stages;
+            this.failure = failure;
+        }
 
         final Runnable reveal = this::show;
 
@@ -503,9 +543,10 @@ public final class MainActivity extends Activity {
             if (startup != this || generation != viewGeneration || isFinishing()) return;
             FrameLayout root = findViewById(android.R.id.content);
             underlay = root.getChildAt(0);
-            if (underlay == null) return;
-            originalAccessibility = underlay.getImportantForAccessibility();
-            underlay.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+            if (underlay != null) {
+                originalAccessibility = underlay.getImportantForAccessibility();
+                underlay.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+            }
             previousFocus = getCurrentFocus();
             overlay = new StartupView(MainActivity.this, title, stages);
             root.addView(overlay, new FrameLayout.LayoutParams(-1, -1));
@@ -539,7 +580,6 @@ public final class MainActivity extends Activity {
     }
 
     private void load(Load action, Show display, StartupTask task) {
-        if (task == null) message("Loading…");
         long generation = viewGeneration;
         network.execute(() -> {
             try {
@@ -567,6 +607,9 @@ public final class MainActivity extends Activity {
                             endPlayback();
                             rememberedSession.clear();
                             signIn();
+                        } else if (task != null && task.failure != null) {
+                            task.failure.accept(error);
+                            return;
                         }
                         message(connectionMessage(error));
                     }
@@ -632,11 +675,8 @@ public final class MainActivity extends Activity {
         token = null;
         direct = next;
         base = next.provider.origin;
-        if (restoreLiveOnStartup && foreground) {
-            restoreLiveOnStartup = false;
-            screen("", this::showChannels);
-            showWhatsOn();
-        } else showChannels();
+        if ((restoreLiveOnStartup || returnChannel != null) && foreground) showStartupHome();
+        else showChannels();
     }
 
     void connectManaged() {
@@ -664,120 +704,471 @@ public final class MainActivity extends Activity {
         if (direct == updated && foreground) refreshVisibleGuide();
     }
 
-    private void connectionSettings() {
-        String[] options = direct == null ? new String[]{"Channel management", "Switch connection", "Sign out"} :
-            new String[]{"Channel management", "Manage generated channels", "Stop playback", "Switch connection", "Sign out"};
-        new android.app.AlertDialog.Builder(this).setTitle("ChannelCast settings").setItems(options, (dialog, choice) -> {
-            switch (options[choice]) {
-                case "Channel management": channelManagement(); break;
-                case "Manage generated channels": directSetup.manage(direct); break;
-                case "Stop playback": endPlayback(); showChannels(); break;
-                case "Switch connection": switchConnection(); break;
-                default:
-                    new android.app.AlertDialog.Builder(this).setTitle("Sign out of ChannelCast?")
-                        .setNegativeButton("Cancel", null).setPositiveButton("Sign out", (popup, button) -> signOut()).show();
-            }
-        }).show();
-    }
-
     private void settingsMenu(String title, String[] labels, java.util.List<Runnable> actions, Runnable previous) {
         android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(this).setTitle(title)
             .setItems(labels, (popup, index) -> actions.get(index).run()).create();
         if (previous != null) dialog.setOnCancelListener(ignored -> previous.run());
         dialog.show();
-        dialog.getListView().setSelector(focusBackground(TvTheme.SURFACE));
+        dialog.getListView().setSelector(focusBackground(TvTheme.surface()));
     }
 
-    private interface SelectedSettingsCategory { void open(int category); }
+    private void applyAppearance(TvTheme.Preset preset) {
+        TvTheme.apply(preset);
+        setTheme(preset.light() ? android.R.style.Theme_Material_Light_NoActionBar : R.style.JellyCastTv);
+        getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(TvTheme.background()));
+        getWindow().setStatusBarColor(TvTheme.background());
+        getWindow().setNavigationBarColor(TvTheme.background());
+    }
+
+    private static final String[] SETTINGS_CATEGORIES = {"Manage Channels", "Channel Builder", "Programme Scheduling",
+        "Guide and Schedule", "Account and Connection", "Media Libraries", "Playback Settings", "Appearance", "About", "Remote controls"};
     private int settingsCategory;
 
     private void showTvSettings() {
-        android.app.Dialog dialog = new android.app.Dialog(this);
-        dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
-        LinearLayout columns = new LinearLayout(this);
-        columns.setBackgroundColor(TvTheme.BACKGROUND);
-        columns.setPadding(dp(30), dp(20), dp(30), dp(20));
-        LinearLayout categories = settingsColumn(columns, 1);
-        LinearLayout options = settingsColumn(columns, 2);
-        View divider = new View(this);
-        divider.setBackgroundColor(TvTheme.DIVIDER);
-        columns.addView(divider, 1, new LinearLayout.LayoutParams(dp(1), -1));
-        options.setPadding(dp(28), dp(8), dp(18), dp(16));
-        String[] names = {"Manage Channels", "Build Your Own Channel", "Programme Scheduling", "Guide and Schedule",
-            "Account and Connection", "Media Libraries", "Playback Settings", "Appearance", "About"};
-        String[] descriptions = {"Hide or reorder channels and refresh their schedules.",
-            "Build channels from your saved media libraries.", "Control programme order and scheduling rules.",
-            "Manage guide data and synchronisation.", "Review your active server or switch connections.",
-            "Manage which libraries ChannelCast uses.", "Change how video fits your screen.",
-            "Adjust the display using the available playback settings.", "Check the installed version and look for updates."};
-        String[] actionNames = {"Manage channels", "Open station builder", "Set programme order", "Guide options",
-            "Manage connection", "Select libraries", "Set video scaling", "Set video scaling", "Diagnostics and updates"};
-        Runnable[] actions = {this::channelManagement, this::showStationBuilder, this::schedulingSettings,
-            this::guideSettings, this::accountSettings,
-            () -> managedSetting("Media Libraries"),
-            this::playbackSettings, this::playbackSettings, this::aboutTv};
-        LinearLayout heading = new LinearLayout(this);
-        heading.setGravity(Gravity.CENTER_VERTICAL);
-        ImageView mark = new ImageView(this);
-        mark.setImageResource(R.drawable.startup_mark);
-        heading.addView(mark, dp(30), dp(30));
-        heading.addView(guideLabel("Settings", TvTheme.TITLE, TvTheme.PRIMARY));
-        categories.addView(heading, -1, dp(50));
-        Button[] buttons = new Button[names.length];
-        Button[] primary = new Button[1];
-        SelectedSettingsCategory showCategory = index -> {
-            settingsCategory = index;
-            for (int button = 0; button < buttons.length; button++) {
-                if (buttons[button] != null) buttons[button].setBackground(
-                    focusBackground(button == index ? TvTheme.SELECTED : TvTheme.SURFACE));
+        new SettingsPanels().show();
+    }
+
+    final class SettingsPanels extends android.app.Dialog {
+        private final LinearLayout columns = new LinearLayout(MainActivity.this);
+        private final LinearLayout categories;
+        private final LinearLayout details;
+        private final View divider;
+        private final TextView settingsTitle;
+        private final String[] names;
+        private final Button[] categoryButtons;
+        private final DirectGuide generated;
+        private int selectedCategory;
+        private final java.util.ArrayList<Button> rows = new java.util.ArrayList<>();
+        private final java.util.ArrayDeque<Page> history = new java.util.ArrayDeque<>();
+        private Page page;
+        private boolean rendering;
+
+        private final class Page {
+            final String title;
+            final Runnable render;
+            int selected;
+
+            Page(String title, Runnable render) {
+                this.title = title;
+                this.render = render;
             }
-            options.removeAllViews();
-            options.addView(guideLabel(names[index], TvTheme.TITLE, TvTheme.PRIMARY), -1, dp(46));
-            TextView detail = guideLabel(descriptions[index], TvTheme.DESCRIPTION, TvTheme.SECONDARY);
-            detail.setSingleLine(false);
-            options.addView(detail, -1, dp(50));
-            primary[0] = programmeTile(actionNames[index], TvTheme.SURFACE, false, () -> {
-                if (index == 5 && direct != null) {
-                    directSetup.editLibraries(direct, dialog);
+        }
+
+        SettingsPanels() { this(null, settingsCategory); }
+
+        SettingsPanels(DirectGuide generated, int initialCategory) {
+            super(MainActivity.this);
+            this.generated = generated;
+            this.selectedCategory = initialCategory;
+            names = generated == null ? SETTINGS_CATEGORIES : DirectSetup.GENERATED_SETTINGS;
+            categoryButtons = new Button[names.length];
+            requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
+            columns.setBackgroundColor(TvTheme.background());
+            columns.setPadding(dp(30), dp(20), dp(30), dp(20));
+            categories = settingsColumn(columns, 1);
+            details = settingsColumn(columns, 2);
+            divider = new View(MainActivity.this);
+            divider.setBackgroundColor(TvTheme.selection());
+            columns.addView(divider, 1, new LinearLayout.LayoutParams(dp(1), -1));
+            details.setPadding(dp(28), dp(8), dp(18), dp(16));
+            details.setFocusable(true);
+            details.setDescendantFocusability(ViewGroup.FOCUS_AFTER_DESCENDANTS);
+            LinearLayout heading = new LinearLayout(MainActivity.this);
+            heading.setGravity(Gravity.CENTER_VERTICAL);
+            ImageView mark = new ImageView(MainActivity.this);
+            mark.setImageResource(R.drawable.startup_mark);
+            heading.addView(mark, dp(30), dp(30));
+            settingsTitle = guideLabel(generated == null ? "Settings" : "Manage channels", TvTheme.TITLE, TvTheme.primary());
+            heading.addView(settingsTitle);
+            categories.addView(heading, -1, dp(50));
+            for (int i = 0; i < categoryButtons.length; i++) {
+                int category = i;
+                Button tile = programmeTile(names[i], TvTheme.surface(), false, () -> {
+                    if (generated == null && category == 0) launch(MainActivity.this::channelManagement);
+                    else if (generated == null && category == 1) launch(MainActivity.this::showStationBuilder);
+                    else {
+                        if (selectedCategory != category || !history.isEmpty()) select(category);
+                        focusRow(0);
+                    }
+                });
+                tile.setId(View.generateViewId());
+                tile.setOnFocusChangeListener((view, focused) -> {
+                    if (focused && !rendering && (page == null || selectedCategory != category || !history.isEmpty()))
+                        select(category);
+                });
+                categoryButtons[i] = tile;
+                addSettingsRow(categories, tile, 40);
+            }
+            setContentView(columns);
+        }
+
+        @Override public void show() {
+            super.show();
+            android.view.Window window = getWindow();
+            if (window != null) {
+                window.setWindowAnimations(0);
+                window.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(TvTheme.background()));
+                window.setLayout(-1, -1);
+            }
+            select(selectedCategory);
+            categoryButtons[selectedCategory].requestFocus();
+        }
+
+        @Override public void onBackPressed() {
+            if (!history.isEmpty()) {
+                page = history.pop();
+                redraw(true);
+            } else if (!categoryButtons[selectedCategory].hasFocus()) {
+                categoryButtons[selectedCategory].requestFocus();
+            } else {
+                dismiss();
+                if (generated == null) showWhatsOn();
+            }
+        }
+
+        private void select(int category) {
+            selectedCategory = category;
+            if (generated == null) settingsCategory = category;
+            history.clear();
+            updatePalette();
+            page = new Page(names[category], () -> {
+                if (generated == null) renderCategory(category);
+                else directSetup.generatedSettings(this, generated, category);
+            });
+            redraw(false);
+        }
+
+        void open(String title, Runnable render) {
+            history.push(page);
+            page = new Page(title, render);
+            redraw(true);
+        }
+
+        void redraw(boolean focus) {
+            rendering = true;
+            try {
+                details.removeAllViews();
+                ((ScrollView)details.getParent()).scrollTo(0, 0);
+                rows.clear();
+                details.addView(guideLabel(page.title, TvTheme.TITLE, TvTheme.primary()), -1, dp(46));
+                page.render.run();
+                Button category = categoryButtons[selectedCategory];
+                View first = firstDetailControl();
+                if (first != null && first.getId() == View.NO_ID) first.setId(View.generateViewId());
+                category.setNextFocusRightId(first == null ? category.getId() : first.getId());
+                if (focus) focusRow(page.selected);
+            } finally {
+                rendering = false;
+            }
+        }
+
+        private View firstDetailControl() {
+            for (int i = 1; i < details.getChildCount(); i++) {
+                View child = details.getChildAt(i);
+                if (child.isFocusable()) return child;
+            }
+            return null;
+        }
+
+        private void focusRow(int index) {
+            View first = firstDetailControl();
+            if (index == 0 && first != null && first.requestFocus()) return;
+            if (!rows.isEmpty()) rows.get(Math.min(index, rows.size() - 1)).requestFocus();
+        }
+
+        void text(String value) {
+            TextView label = new TextView(MainActivity.this);
+            label.setText(value);
+            label.setTextColor(TvTheme.secondary());
+            label.setTextSize(TvTheme.DESCRIPTION);
+            label.setPadding(0, dp(8), 0, dp(12));
+            details.addView(label, -1, -2);
+        }
+
+        void row(String label, Runnable action) {
+            int index = rows.size();
+            Button tile = programmeTile(label, TvTheme.surface(), false, action);
+            tile.setId(View.generateViewId());
+            tile.setNextFocusLeftId(history.isEmpty() ? categoryButtons[selectedCategory].getId() : tile.getId());
+            tile.setOnFocusChangeListener((view, focused) -> { if (focused) page.selected = index; });
+            rows.add(tile);
+            addSettingsRow(details, tile, 40);
+        }
+
+        private void addSettingsRow(LinearLayout column, Button tile, int height) {
+            tile.setFocusableInTouchMode(true);
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, dp(height));
+            params.bottomMargin = dp(4);
+            column.addView(tile, params);
+        }
+
+        private void launch(Runnable action) {
+            dismiss();
+            action.run();
+        }
+
+        LinearLayout fields() { return details; }
+
+        Object pageKey() { return page; }
+
+        boolean displaying(Object key) { return isShowing() && page == key; }
+
+        private void managed() {
+            text("Your ChannelCast server administrator manages this setting in the web portal.");
+        }
+
+        private void renderCategory(int category) {
+            switch (category) {
+                case 0 -> row("Open Manage Channels", () -> launch(MainActivity.this::channelManagement));
+                case 1 -> row("Open Channel Builder", () -> launch(MainActivity.this::showStationBuilder));
+                case 2 -> {
+                    if (direct == null) managed();
+                    else {
+                        row("Channel programme order", () -> open("Channel programme order", this::channelOrder));
+                        row("Automatic channel rules", () -> open("Automatic channel rules",
+                            () -> directSetup.showRuleFields(direct, details, this::row, this::onBackPressed)));
+                    }
+                }
+                case 3 -> {
+                    row("Jump to now", () -> launch(() -> {
+                        long now = scheduleNow();
+                        focusedProgramme = null;
+                        navigateGuideWindow(now - now % SLOT);
+                    }));
+                    if (direct == null) {
+                        row("Reload server guide", MainActivity.this::refreshVisibleGuide);
+                        row("About shared schedules", () -> open("Shared schedules", this::managed));
+                    } else {
+                        row("Refresh highlighted channel schedule", () -> {
+                            if (highlightedChannel != null) refreshChannelSchedules(highlightedChannel);
+                        });
+                        row("Refresh entire guide", () -> refreshChannelSchedules(null));
+                    }
+                    row("Synchronise media libraries", () -> {
+                        if (direct != null) directSetup.update(direct, true);
+                        else open("Media Libraries", this::managed);
+                    });
+                }
+                case 4 -> account();
+                case 5 -> {
+                    if (direct == null) managed();
+                    else row("Select libraries", this::chooseLibraries);
+                }
+                case 6 -> {
+                    row("Video scaling", () -> open("Video scaling", this::scaling));
+                    row("Playback engine", () -> open("Direct Plex playback engine", this::engine));
+                }
+                case 7 -> appearance();
+                case 9 -> remoteControls();
+                case 8 -> {
+                    text("Version " + BuildConfig.VERSION_NAME + "  ·  Build " + BuildConfig.VERSION_CODE);
+                    row("Diagnostics", this::diagnosticsPage);
+                    if (updater != null) row("Check for updates", updater::checkManually);
+                    if (!BuildConfig.TRENDING_ORIGIN.isEmpty()) row("TMDB credits",
+                        () -> open("The Movie Database", () -> details.addView(tmdbCredits())));
+                }
+            }
+        }
+
+        private void channelOrder() {
+            if (guideChannels == null || guideChannels.length() == 0) {
+                text("No channels available.");
+                return;
+            }
+            DirectGuide connection = direct;
+            for (int i = 0; i < guideChannels.length(); i++) {
+                JSONObject channel = guideChannels.optJSONObject(i);
+                if (channel == null) continue;
+                String name = channel.optString("name");
+                String id = channel.optString("id");
+                row(name, () -> {
+                    String[] modes = {"shuffle", "sequential", "chronological", "random", "source"};
+                    String[] labels = {"Shuffle series and episodes", "Shuffle series, sequential episodes",
+                        "Chronological", "Fully random", "Source order"};
+                    int saved = Math.max(0, java.util.Arrays.asList(modes).indexOf(connection.channelOrder(id)));
+                    int[] selected = {saved};
+                    open(name, () -> {
+                        for (int index = 0; index < labels.length; index++) {
+                            int option = index;
+                            row(choice(labels[index], option == selected[0]), () -> {
+                                selected[0] = option;
+                                redraw(true);
+                            });
+                        }
+                        row("Save future schedule", () -> {
+                            if (direct == connection && selected[0] != saved) refreshChannelSchedules(id, modes[selected[0]]);
+                            onBackPressed();
+                        });
+                    });
+                });
+            }
+        }
+
+        private void account() {
+            DirectGuide connection = direct;
+            String type = connection == null ? "ChannelCast server" : connection.provider.plex() ? "Plex" : "Jellyfin";
+            String name = connection == null ? getPreferences(MODE_PRIVATE).getString("managedViewer:" + base, "") :
+                connection.provider.plex() ? connection.provider.name : connection.provider.name + "  ·  " + connection.provider.user;
+            text(type + (name.isEmpty() ? "" : "  ·  " + name) + "\n" + base);
+            if (connection != null && connection.provider.plex()) {
+                row("Plex connection", () -> open("Plex connection", () -> {
+                    row("Reconnect to Plex", () -> launch(() -> { endPlayback(); directSetup.plex(); }));
+                    row("Connection diagnostics", () -> open("Plex connection diagnostics", () -> {
+                        String report = DirectProvider.plexDiagnostics();
+                        row("Copy report", () -> copyReport("Plex diagnostics", report));
+                        text(report.isEmpty() ? "No connection events in this session." : report);
+                    }));
+                }));
+            }
+            row("Switch connection", () -> launch(MainActivity.this::switchConnection));
+            row("Sign out", () -> open("Sign out", () -> {
+                text("Sign out of ChannelCast?");
+                row("Cancel", this::onBackPressed);
+                row("Sign out", () -> launch(MainActivity.this::signOut));
+            }));
+        }
+
+        private void appearance() {
+            for (TvTheme.Preset preset : TvTheme.Preset.values()) {
+                row(choice(preset.label, preset == TvTheme.current()), () -> {
+                    if (preset == TvTheme.current()) return;
+                    getPreferences(MODE_PRIVATE).edit().putString("appearanceTheme", preset.name()).apply();
+                    applyAppearance(preset);
+                    if (refreshPlayerPalette != null) refreshPlayerPalette.run();
+                    updatePalette();
+                    redraw(true);
+                });
+            }
+        }
+
+        private void updatePalette() {
+            columns.setBackgroundColor(TvTheme.background());
+            divider.setBackgroundColor(TvTheme.selection());
+            settingsTitle.setTextColor(TvTheme.primary());
+            for (int i = 0; i < categoryButtons.length; i++) {
+                categoryButtons[i].setTextColor(TvTheme.primary());
+                categoryButtons[i].setBackground(focusBackground(i == selectedCategory ? TvTheme.selection() : TvTheme.surface()));
+            }
+            if (getWindow() != null)
+                getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(TvTheme.background()));
+        }
+
+        private void remoteControls() {
+            text("Choose a button to change what it does during Media3 playback. Arrow and OK shortcuts apply when the video is full-screen and player controls are hidden.");
+            text("Back, number keys, and menu navigation keep their usual behaviour. Home, volume and power are handled by your TV. The experimental mpv player keeps its own controls.");
+            row("Restore default controls", () -> {
+                RemoteControls.reset(getPreferences(MODE_PRIVATE));
+                redraw(true);
+            });
+            for (RemoteControls.Button button : RemoteControls.BUTTONS) {
+                RemoteControls.Action current = RemoteControls.assigned(getPreferences(MODE_PRIVATE), button);
+                String assignment = current == RemoteControls.Action.DEFAULT ? button.defaultAction().label : current.label;
+                row(button.label() + "  ·  " + assignment, () -> open(button.label(), () -> editRemoteButton(button)));
+            }
+        }
+
+        private void editRemoteButton(RemoteControls.Button button) {
+            RemoteControls.Action selected = RemoteControls.assigned(getPreferences(MODE_PRIVATE), button);
+            for (RemoteControls.Action action : RemoteControls.Action.values()) {
+                String label = action == RemoteControls.Action.DEFAULT ? "Default · " + button.defaultAction().label : action.label;
+                row(choice(label, action == selected), () -> {
+                    RemoteControls.set(getPreferences(MODE_PRIVATE), button, action);
+                    onBackPressed();
+                });
+            }
+        }
+
+        private void scaling() {
+            boolean zoom = getPreferences(MODE_PRIVATE).getBoolean("zoomVideo", false);
+            row(choice("Fit", !zoom), () -> setScaling(false));
+            row(choice("Zoom", zoom), () -> setScaling(true));
+        }
+
+        private void setScaling(boolean zoom) {
+            getPreferences(MODE_PRIVATE).edit().putBoolean("zoomVideo", zoom).apply();
+            if (playerView != null) applyVideoScaling();
+            redraw(true);
+        }
+
+        private void engine() {
+            boolean mpv = getPreferences(MODE_PRIVATE).getBoolean("plexMpvPlayback", false);
+            row(choice("Media3", !mpv), () -> setEngine(false));
+            row(choice("mpv (experimental)", mpv), () -> setEngine(true));
+        }
+
+        private void setEngine(boolean mpv) {
+            getPreferences(MODE_PRIVATE).edit().putBoolean("plexMpvPlayback", mpv).apply();
+            redraw(true);
+        }
+
+        String choice(String label, boolean selected) {
+            return selected ? "✓  " + label : label;
+        }
+
+        private void chooseLibraries() {
+            DirectGuide connection = direct;
+            String[][] names = {null};
+            String[] error = {"Loading accessible libraries…"};
+            boolean[][] checked = {null};
+            TvSelection.Confirm[] save = {null};
+            open("Select libraries", () -> {
+                if (checked[0] == null) {
+                    text(error[0]);
+                    row("Back", this::onBackPressed);
                     return;
                 }
-                dialog.dismiss();
-                actions[index].run();
+                String[] labels = names[0];
+                for (int i = 0; i < labels.length; i++) {
+                    int index = i;
+                    row(choice(labels[i], checked[0][i]), () -> {
+                        checked[0][index] = !checked[0][index];
+                        redraw(true);
+                    });
+                }
+                row("Select all", () -> { java.util.Arrays.fill(checked[0], true); redraw(true); });
+                row("Clear selection", () -> { java.util.Arrays.fill(checked[0], false); redraw(true); });
+                row("Save and synchronise", () -> {
+                    for (boolean selected : checked[0]) if (selected) {
+                        save[0].apply(checked[0].clone());
+                        onBackPressed();
+                        return;
+                    }
+                    android.widget.Toast.makeText(MainActivity.this, "Select at least one library.", android.widget.Toast.LENGTH_SHORT).show();
+                });
             });
-            primary[0].setId(View.generateViewId());
-            primary[0].setNextFocusLeftId(buttons[index].getId());
-            buttons[index].setNextFocusRightId(primary[0].getId());
-            options.addView(primary[0], -1, dp(36));
-            if (index == names.length - 1) options.addView(guideLabel(
-                "Version " + BuildConfig.VERSION_NAME + "  ·  Build " + BuildConfig.VERSION_CODE,
-                TvTheme.META, TvTheme.SECONDARY), -1, dp(40));
-        };
-        for (int index = 0; index < names.length; index++) {
-            int category = index;
-            Button button = programmeTile(names[index], TvTheme.SURFACE, false, () -> {
-                if (settingsCategory != category) showCategory.open(category);
-                primary[0].requestFocus();
+            Page loading = page;
+            directSetup.loadLibraryChoices(connection, (labels, selected, confirm) -> {
+                if (!isShowing() || page != loading) return;
+                names[0] = labels;
+                checked[0] = selected;
+                save[0] = confirm;
+                redraw(true);
+            }, message -> {
+                if (!isShowing() || page != loading) return;
+                error[0] = message;
+                redraw(true);
             });
-            button.setId(View.generateViewId());
-            button.setOnFocusChangeListener((view, focused) -> {
-                if (focused && (settingsCategory != category || primary[0] == null)) showCategory.open(category);
-            });
-            buttons[index] = button;
-            LinearLayout.LayoutParams categoryRow = new LinearLayout.LayoutParams(-1, dp(40));
-            categoryRow.bottomMargin = dp(4);
-            categories.addView(button, categoryRow);
         }
-        dialog.setOnCancelListener(ignored -> showWhatsOn());
-        dialog.setContentView(columns);
-        if (dialog.getWindow() != null) dialog.getWindow().setWindowAnimations(0);
-        dialog.show();
-        android.view.Window window = dialog.getWindow();
-        if (window != null) {
-            window.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(TvTheme.BACKGROUND));
-            window.setLayout(-1, -1);
+
+        private void diagnosticsPage() {
+            String[] report = {"Loading diagnostics…"};
+            open("Diagnostics", () -> {
+                row("Copy report", () -> readDiagnosticReport(diagnosticHeader(),
+                    value -> copyReport("ChannelCast diagnostics", value)));
+                text(report[0]);
+            });
+            Page loading = page;
+            readDiagnosticReport(diagnosticHeader(), value -> {
+                if (!isShowing() || page != loading) return;
+                report[0] = value;
+                redraw(true);
+            });
         }
-        showCategory.open(settingsCategory);
-        buttons[settingsCategory].requestFocus();
+    }
+
+    private void copyReport(String label, String value) {
+        android.content.ClipboardManager clipboard = getSystemService(android.content.ClipboardManager.class);
+        if (clipboard != null) clipboard.setPrimaryClip(android.content.ClipData.newPlainText(label, value));
     }
 
     private LinearLayout settingsColumn(LinearLayout columns, float weight) {
@@ -796,10 +1187,12 @@ public final class MainActivity extends Activity {
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
         content.setPadding(dp(45), dp(30), dp(45), dp(24));
-        content.setBackgroundColor(TvTheme.BACKGROUND);
-        TextView title = guideLabel("ChannelCast", TvTheme.TITLE, TvTheme.PRIMARY);
+        content.setBackgroundColor(TvTheme.background());
+        TextView title = guideLabel("", TvTheme.TITLE, TvTheme.primary());
+        title.setTypeface(TvTheme.MEDIUM);
+        TvTheme.setWordmark(title, "");
         content.addView(title, -1, dp(52));
-        String[] labels = {"Return to TV", "Programme Guide", "Build Your Own Channel",
+        String[] labels = {"Return to TV", "Programme Guide", "Channel Builder",
             "Manage Channels", "Settings", "What's On"};
         Runnable[] actions = {() -> {}, this::showChannels, this::showStationBuilder,
             this::channelManagement, this::showTvSettings, this::showWhatsOn};
@@ -812,7 +1205,7 @@ public final class MainActivity extends Activity {
                 content.addView(row, -1, dp(80));
             }
             Runnable action = actions[index];
-            Button tile = programmeTile(labels[index], TvTheme.SURFACE, false, () -> {
+            Button tile = programmeTile(labels[index], TvTheme.surface(), false, () -> {
                 menu.dismiss();
                 action.run();
             });
@@ -885,16 +1278,19 @@ public final class MainActivity extends Activity {
             if (player != null) returnToVideo();
             else if (lastStation != null) openStudioStation(lastStation.optString("id"), lastStation.optString("name"), true);
         };
-        if (player != null || lastStation != null) actions.put("Continue watching TV", resume);
         actions.put("TV Guide", this::showChannels);
-        actions.put("Build Your Own Channel", this::showStationBuilder);
+        actions.put("Channel Builder", this::showStationBuilder);
         actions.put("Manage Channels", this::channelManagement);
         actions.put("Settings", this::showTvSettings);
         actions.put("Server and Libraries", this::accountSettings);
         if (hasFavourites) actions.put(allChannels ? "Favourite channels" : "All visible channels",
             () -> openWhatsOn(current, !allChannels));
-        WhatsOnPage page = new WhatsOnPage(this, ordered, scheduleNow(), (channel, programme) ->
-            openStudioStation(channel.optString("id"), channel.optString("name"), true),
+        String tuned = player == null ? null : playerChannel;
+        WhatsOnPage page = new WhatsOnPage(this, ordered, scheduleNow(), tuned, (channel, programme) -> {
+            String id = channel.optString("id");
+            if (player != null && id.equals(playerChannel)) returnToVideo();
+            else openStudioStation(id, channel.optString("name"), true);
+        },
             this::requestDiscoveryArtwork, this::showChannels, actions);
         page.setOnCancelListener(dialog -> { if (lastStation == null && player == null) showChannels(); else resume.run(); });
         page.show();
@@ -1009,74 +1405,9 @@ public final class MainActivity extends Activity {
             .setOnCancelListener(dialog -> { if (previous != null) previous.run(); }).show();
     }
 
-    private void schedulingSettings() {
-        if (direct == null) { managedSetting("Programme Scheduling"); return; }
-        settingsMenu("Programme Scheduling", new String[]{"Channel programme order", "Automatic channel rules"},
-            java.util.Arrays.asList(this::channelScheduling, () -> directSetup.configureRules(direct)), this::showTvSettings);
-    }
-
-    private void channelScheduling() {
-        DirectGuide connection = direct;
-        if (connection == null || guideChannels == null) return;
-        JSONArray channels = guideChannels;
-        String[] names = new String[channels.length()];
-        for (int i = 0; i < names.length; i++) names[i] = channels.optJSONObject(i).optString("name");
-        new android.app.AlertDialog.Builder(this).setTitle("Channel programme order").setItems(names, (dialog, index) -> {
-            String id = channels.optJSONObject(index).optString("id");
-            String[] modes = {"shuffle", "sequential", "chronological", "random", "source"};
-            String[] labels = {"Shuffle series and episodes", "Shuffle series, sequential episodes",
-                "Chronological", "Fully random", "Source order"};
-            int selected = Math.max(0, java.util.Arrays.asList(modes).indexOf(connection.channelOrder(id)));
-            int[] choice = {selected};
-            new android.app.AlertDialog.Builder(this).setTitle(names[index])
-                .setSingleChoiceItems(labels, selected, (rules, order) -> choice[0] = order)
-                .setNegativeButton("Cancel", null).setPositiveButton("Save future schedule", (rules, save) -> {
-                    if (choice[0] != selected) refreshChannelSchedules(id, modes[choice[0]]);
-                }).show();
-        }).setOnCancelListener(dialog -> schedulingSettings()).show();
-    }
-
-    private void managedSetting(String title) {
-        new android.app.AlertDialog.Builder(this).setTitle(title)
-            .setMessage("Your ChannelCast server administrator manages this setting in the web portal.")
-            .setPositiveButton("Back", (dialog, button) -> showTvSettings())
-            .setOnCancelListener(dialog -> showTvSettings()).show();
-    }
-
-    private void guideSettings() {
-        settingsMenu("Guide and Schedule", new String[]{"Jump to now", direct == null ? "Reload server guide" : "Refresh highlighted channel schedule",
-            direct == null ? "About shared schedules" : "Refresh entire guide", "Synchronise media libraries"}, java.util.Arrays.asList(
-                () -> { long now = scheduleNow(); focusedProgramme = null; navigateGuideWindow(now - now % SLOT); },
-                () -> {
-                    if (direct == null) refreshVisibleGuide();
-                    else if (highlightedChannel != null) refreshChannelSchedules(highlightedChannel);
-                },
-                () -> { if (direct != null) refreshChannelSchedules(null); else managedSetting("Shared schedules"); },
-                () -> { if (direct != null) directSetup.update(direct, true); else managedSetting("Media Libraries"); }
-            ), this::showTvSettings);
-    }
-
     private void accountSettings() {
-        String type = direct == null ? "ChannelCast server" : direct.provider.plex() ? "Plex" : "Jellyfin";
-        String name = direct == null ? getPreferences(MODE_PRIVATE).getString("managedViewer:" + base, "") :
-            direct.provider.plex() ? direct.provider.name : direct.provider.name + "  ·  " + direct.provider.user;
-        new android.app.AlertDialog.Builder(this).setTitle("Account and Connection")
-            .setMessage(type + (name.isEmpty() ? "" : "  ·  " + name) + "\n" + base)
-            .setNegativeButton("Back", (dialog, button) -> showTvSettings())
-            .setNeutralButton(direct != null && direct.provider.plex() ? "Plex connection" : "Switch connection", (dialog, button) -> {
-                if (direct == null || !direct.provider.plex()) { connectionSettings(); return; }
-                settingsMenu("Plex connection", new String[]{"Reconnect to Plex", "Connection diagnostics"},
-                    java.util.Arrays.asList(() -> { endPlayback(); directSetup.plex(); }, this::plexConnectionDiagnostics),
-                    this::accountSettings);
-            })
-            .setPositiveButton("Sign out", (dialog, button) -> new android.app.AlertDialog.Builder(this)
-                .setTitle("Sign out of ChannelCast?").setNegativeButton("Cancel", (confirm, no) -> accountSettings())
-                .setPositiveButton("Sign out", (confirm, yes) -> signOut()).show())
-            .setOnCancelListener(dialog -> showTvSettings()).show();
-    }
-
-    private void plexConnectionDiagnostics() {
-        plexConnectionDiagnostics(this::accountSettings);
+        settingsCategory = 4;
+        showTvSettings();
     }
 
     void plexConnectionDiagnostics(Runnable back) {
@@ -1090,28 +1421,6 @@ public final class MainActivity extends Activity {
             }).setPositiveButton("Back", (popup, button) -> { if (back != null) back.run(); });
         if (back != null) dialog.setOnCancelListener(popup -> back.run());
         dialog.show();
-    }
-
-    private void playbackSettings() {
-        new android.app.AlertDialog.Builder(this).setTitle("Video scaling")
-            .setSingleChoiceItems(new String[]{"Fit", "Zoom"},
-                getPreferences(MODE_PRIVATE).getBoolean("zoomVideo", false) ? 1 : 0, (dialog, index) -> {
-                    getPreferences(MODE_PRIVATE).edit().putBoolean("zoomVideo", index == 1).apply();
-                    if (playerView != null) applyVideoScaling();
-                }).setPositiveButton("Back", (dialog, button) -> showTvSettings())
-            .setNeutralButton("Playback engine", (dialog, button) -> choosePlaybackEngine())
-            .setOnCancelListener(dialog -> showTvSettings()).show();
-    }
-
-    private void choosePlaybackEngine() {
-        boolean mpv = getPreferences(MODE_PRIVATE).getBoolean("plexMpvPlayback", false);
-        new android.app.AlertDialog.Builder(this).setTitle("Direct Plex playback engine")
-            .setSingleChoiceItems(new String[]{"Media3", "mpv (experimental)"}, mpv ? 1 : 0, (dialog, index) -> {
-                getPreferences(MODE_PRIVATE).edit().putBoolean("plexMpvPlayback", index == 1).apply();
-                dialog.dismiss();
-                playbackSettings();
-            }).setNegativeButton("Back", (dialog, button) -> playbackSettings())
-            .setOnCancelListener(dialog -> playbackSettings()).show();
     }
 
     private String connectionMessage(Exception error) {
@@ -1128,19 +1437,18 @@ public final class MainActivity extends Activity {
         String saved = rememberedSession.read(base);
         if (saved == null) {
             restoreLiveOnStartup = false;
+            returnChannel = null;
             signIn();
             return;
         }
         token = saved;
-        screen("Connecting to ChannelCast", this::finish);
-        button("Retry connection", this::restoreSession).requestFocus();
-        button("Sign out", this::signOut);
+        if (returnChannel != null && resumePreviousChannel()) return;
         expireGuideWindows();
         long now = scheduleNow();
         long from = gridStart == 0 ? now - now % SLOT : gridStart;
-        startup("Connecting to ChannelCast Server…", reporter -> loadGuideWindow(from, saved), data -> {
+        startupConnection("Connecting to ChannelCast Server…", 1200, reporter -> loadGuideWindow(from, saved), data -> {
             guideWindows.put(from, (JSONArray)data);
-            showGrid(from);
+            syncManagedPreferences(() -> showGrid(from));
         });
     }
 
@@ -1167,7 +1475,7 @@ public final class MainActivity extends Activity {
                 if (!rememberedSession.save(base, token)) {
                     android.widget.Toast.makeText(this, "This TV could not save your sign-in.", android.widget.Toast.LENGTH_LONG).show();
                 }
-                showChannels();
+                syncManagedPreferences(this::showChannels);
             });
         });
         if (!BuildConfig.DEBUG) button("Change server", this::configureGateway);
@@ -1213,15 +1521,31 @@ public final class MainActivity extends Activity {
 
     private StateListDrawable focusBackground(int normal) {
         StateListDrawable background = new StateListDrawable();
-        background.addState(new int[]{android.R.attr.state_focused}, rounded(TvTheme.SELECTED, TvTheme.REMOTE_FOCUS));
+        background.addState(new int[]{android.R.attr.state_focused}, rounded(TvTheme.selection(), TvTheme.focus()));
         background.addState(new int[0], rounded(normal, 0));
         return background;
+    }
+
+    private StateListDrawable playbackActionBackground() {
+        int gold = TvTheme.Preset.ORIGINAL.focus;
+        GradientDrawable glow = rounded(android.graphics.Color.TRANSPARENT, 0);
+        glow.setStroke(dp(4), TvTheme.tint(gold, 0x45));
+        GradientDrawable outline = rounded(android.graphics.Color.TRANSPARENT, gold);
+        android.graphics.drawable.LayerDrawable focus = new android.graphics.drawable.LayerDrawable(
+            new android.graphics.drawable.Drawable[]{glow, outline});
+        focus.setLayerInset(1, dp(1), dp(1), dp(1), dp(1));
+        StateListDrawable states = new StateListDrawable();
+        states.addState(new int[]{android.R.attr.state_focused}, focus);
+        states.addState(new int[]{android.R.attr.state_hovered}, focus.getConstantState().newDrawable().mutate());
+        states.addState(new int[0], new android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT));
+        states.setEnterFadeDuration(100);
+        return states;
     }
 
     private Button programmeTile(String label, int fill, boolean past, Runnable action) {
         Button control = new Button(this);
         control.setText(label);
-        control.setTextColor(past ? TvTheme.SECONDARY : TvTheme.PRIMARY);
+        control.setTextColor(past ? TvTheme.secondary() : TvTheme.primary());
         control.setTextSize(TvTheme.PROGRAMME);
         control.setTypeface(TvTheme.MEDIUM);
         control.setStateListAnimator(null);
@@ -1324,12 +1648,12 @@ public final class MainActivity extends Activity {
     }
 
     private Bitmap studioLogo(String name, int style) {
-        int[] colors = {TvTheme.TILE, 0xff184b7b, 0xff513577, 0xff166571};
+        int[] colors = {TvTheme.tile(), 0xff184b7b, 0xff513577, 0xff166571};
         Bitmap image = Bitmap.createBitmap(160, 90, Bitmap.Config.ARGB_8888);
         android.graphics.Canvas canvas = new android.graphics.Canvas(image);
         canvas.drawColor(colors[Math.max(0, Math.min(3, style))]);
         android.graphics.Paint paint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
-        paint.setColor(TvTheme.PRIMARY);
+        paint.setColor(TvTheme.primary());
         paint.setTypeface(TvTheme.MEDIUM);
         paint.setTextSize(33);
         paint.setTextAlign(android.graphics.Paint.Align.CENTER);
@@ -1369,7 +1693,8 @@ public final class MainActivity extends Activity {
     private LinearLayout createGuideNavigation() {
         LinearLayout navigation = new LinearLayout(this);
         navigation.setGravity(Gravity.CENTER_VERTICAL);
-        TextView brand = guideLabel("ChannelCast", TvTheme.EPISODE, TvTheme.PRIMARY);
+        TextView brand = guideLabel("", TvTheme.EPISODE, TvTheme.primary());
+        TvTheme.setWordmark(brand, "");
         brand.setTypeface(TvTheme.MEDIUM);
         android.graphics.drawable.Drawable mark = getDrawable(R.drawable.startup_mark);
         mark.setBounds(0, 0, dp(24), dp(24));
@@ -1379,9 +1704,9 @@ public final class MainActivity extends Activity {
         LinearLayout timeBlock = new LinearLayout(this);
         timeBlock.setOrientation(LinearLayout.VERTICAL);
         timeBlock.setGravity(Gravity.CENTER_VERTICAL);
-        TextView clock = guideLabel("", TvTheme.CHANNEL, TvTheme.PRIMARY);
-        TextView date = guideLabel("", 11, TvTheme.SECONDARY);
-        TextView sleep = guideLabel("", 10, TvTheme.NOW_PLAYING);
+        TextView clock = guideLabel("", TvTheme.CHANNEL, TvTheme.primary());
+        TextView date = guideLabel("", 11, TvTheme.secondary());
+        TextView sleep = guideLabel("", 10, TvTheme.focus());
         for (TextView label : new TextView[]{clock, date, sleep}) {
             label.setGravity(Gravity.CENTER_VERTICAL | Gravity.END);
             label.setPadding(0, 0, 0, 0);
@@ -1418,9 +1743,49 @@ public final class MainActivity extends Activity {
     }
 
     private void showStartupHome() {
-        if (!restoreLiveOnStartup || !foreground || player != null) return;
+        if ((!restoreLiveOnStartup && returnChannel == null) || !foreground || player != null) return;
         restoreLiveOnStartup = false;
-        showWhatsOn();
+        if (!resumePreviousChannel()) showWhatsOn();
+    }
+
+    private boolean resumePreviousChannel() {
+        ReturnChannel previous = returnChannel;
+        if (previous == null || !foreground || active) return false;
+        returnChannel = null;
+        if (!channelPrefsKey().equals(previous.scope()) || !previous.id().matches("[a-f0-9-]{36}") ||
+                studioStationHidden(previous.id())) return false;
+
+        channelId = previous.id();
+        channelName = previous.name();
+        startingLastChannel = true;
+        active = true;
+        restoreLiveOnStartup = false;
+        setScreenAwake(true);
+        long revision = ++tuneRevision;
+        long started = android.os.SystemClock.elapsedRealtime();
+        String auth = token;
+        DirectGuide source = direct;
+        tuneLookup.execute(() -> {
+            JSONObject found = null;
+            Exception failure = null;
+            try { found = lookupProgramme(previous.id(), scheduleNow(), auth); }
+            catch (Exception error) { failure = error; }
+            JSONObject programme = found;
+            Exception error = failure;
+            runOnUiThread(() -> {
+                if (revision != tuneRevision || !foreground || !active || direct != source || isFinishing()) return;
+                if (error instanceof SessionRejected) {
+                    endPlayback();
+                    rememberedSession.clear();
+                    signIn();
+                } else if (programme == null || programme.optLong("endsAt") <= scheduleNow()) {
+                    stopWithPlaybackNotice("The last channel is unavailable right now.");
+                } else {
+                    tuneProgrammeStream(programme, false, true, LIVE_POSITION, revision, started, "resume_channel");
+                }
+            });
+        });
+        return true;
     }
 
     void manageGeneratedChannels(DirectGuide guide) {
@@ -1522,7 +1887,7 @@ public final class MainActivity extends Activity {
         guideShell = layout;
         guideShellPreview = preview;
         layout.setOrientation(LinearLayout.VERTICAL);
-        layout.setBackgroundColor(TvTheme.BACKGROUND);
+        layout.setBackgroundColor(TvTheme.background());
         layout.setPadding(dp(TvTheme.SAFE_HORIZONTAL), dp(TvTheme.SAFE_VERTICAL),
             dp(TvTheme.SAFE_HORIZONTAL), dp(TvTheme.SAFE_VERTICAL));
         if (guideVisible) {
@@ -1558,20 +1923,24 @@ public final class MainActivity extends Activity {
         selectedLogo.setScaleType(ImageView.ScaleType.FIT_CENTER);
         selectedLogo.setVisibility(View.GONE);
         channelLine.addView(selectedLogo, dp(TvTheme.LOGO_SIZE), dp(TvTheme.LOGO_SIZE));
-        TextView selectedChannel = guideLabel("", TvTheme.CHANNEL, TvTheme.PRIMARY);
+        TextView selectedChannel = guideLabel("", TvTheme.CHANNEL, TvTheme.primary());
         selectedChannel.setTypeface(TvTheme.MEDIUM);
         selectedChannel.setMaxWidth((availableWidth - artworkWidth) * 3 / 4);
         channelLine.addView(selectedChannel, new LinearLayout.LayoutParams(-2, -1));
-        TextView liveBadge = guideLabel("●  LIVE", TvTheme.META, TvTheme.LIVE);
+        TextView liveBadge = guideLabel("●  LIVE", TvTheme.META, TvTheme.live());
         liveBadge.setTypeface(TvTheme.MEDIUM);
         liveBadge.setVisibility(View.GONE);
         channelLine.addView(liveBadge, new LinearLayout.LayoutParams(-2, -1));
-        TextView selectedTitle = guideLabel("Choose a programme", TvTheme.TITLE, TvTheme.PRIMARY);
+        TextView reviewScores = guideLabel("", TvTheme.META, TvTheme.secondary());
+        reviewScores.setPadding(dp(TvTheme.GAP), 0, 0, 0);
+        reviewScores.setVisibility(View.GONE);
+        channelLine.addView(reviewScores, new LinearLayout.LayoutParams(-2, -1));
+        TextView selectedTitle = guideLabel("Choose a programme", TvTheme.TITLE, TvTheme.primary());
         selectedTitle.setTypeface(TvTheme.MEDIUM);
-        TextView episode = guideLabel("", TvTheme.EPISODE, TvTheme.PRIMARY);
-        TextView facts = guideLabel("", TvTheme.META, TvTheme.SECONDARY);
-        TextView selectedTime = guideLabel("", TvTheme.TIME, TvTheme.SECONDARY);
-        TextView synopsis = guideLabel("", TvTheme.DESCRIPTION, TvTheme.SECONDARY);
+        TextView episode = guideLabel("", TvTheme.EPISODE, TvTheme.primary());
+        TextView facts = guideLabel("", TvTheme.META, TvTheme.secondary());
+        TextView selectedTime = guideLabel("", TvTheme.TIME, TvTheme.secondary());
+        TextView synopsis = guideLabel("", TvTheme.DESCRIPTION, TvTheme.secondary());
         synopsis.setSingleLine(false);
         synopsis.setGravity(Gravity.TOP);
         synopsis.addOnLayoutChangeListener((view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
@@ -1581,8 +1950,8 @@ public final class MainActivity extends Activity {
         });
         ProgressBar elapsed = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         elapsed.setMax(1000);
-        elapsed.setProgressTintList(android.content.res.ColorStateList.valueOf(TvTheme.ACCENT));
-        elapsed.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(TvTheme.DIVIDER));
+        elapsed.setProgressTintList(android.content.res.ColorStateList.valueOf(TvTheme.accent()));
+        elapsed.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(TvTheme.selection()));
         elapsed.setVisibility(View.GONE);
         summary.addView(channelLine, new LinearLayout.LayoutParams(-1, dp(25)));
         summary.addView(selectedTitle, new LinearLayout.LayoutParams(-1, dp(38)));
@@ -1611,24 +1980,26 @@ public final class MainActivity extends Activity {
         summaryPanel.addView(backdrop, new FrameLayout.LayoutParams(-1, -1));
         View textShade = new View(this);
         textShade.setBackground(new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
-            new int[]{TvTheme.BACKGROUND, 0xbc0b111c, 0x620b111c}));
+            TvTheme.current() == TvTheme.Preset.ORIGINAL
+                ? new int[]{TvTheme.background(), 0xbc0b111c, 0x620b111c}
+                : new int[]{TvTheme.background(), TvTheme.tint(TvTheme.background(), 0xbc), TvTheme.tint(TvTheme.background(), 0x62)}));
         summaryPanel.addView(textShade, new FrameLayout.LayoutParams(-1, -1));
         View edgeShade = new View(this);
         edgeShade.setBackground(new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
-            new int[]{TvTheme.TRANSPARENT, TvTheme.BACKGROUND}));
+            new int[]{TvTheme.transparent(), TvTheme.background()}));
         summaryPanel.addView(edgeShade, new FrameLayout.LayoutParams(dp(16), -1, Gravity.END));
         View bottomShade = new View(this);
         bottomShade.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
-            new int[]{TvTheme.TRANSPARENT, TvTheme.BACKGROUND}));
+            new int[]{TvTheme.transparent(), TvTheme.background()}));
         summaryPanel.addView(bottomShade, new FrameLayout.LayoutParams(-1, dp(56), Gravity.BOTTOM));
         summaryPanel.addView(summary, new FrameLayout.LayoutParams(-1, -1));
         spotlight.addView(summaryPanel, new LinearLayout.LayoutParams(0, -1, 1));
         FrameLayout artworkTile = new FrameLayout(this);
-        GradientDrawable artworkBackground = rounded(TvTheme.SURFACE, 0);
+        GradientDrawable artworkBackground = rounded(TvTheme.surface(), 0);
         artworkBackground.setCornerRadius(dp(TvTheme.ART_RADIUS));
         artworkTile.setBackground(artworkBackground);
         artworkTile.setClipToOutline(true);
-        TextView initials = guideLabel("", TvTheme.TITLE, TvTheme.MUTED);
+        TextView initials = guideLabel("", TvTheme.TITLE, TvTheme.secondary());
         initials.setGravity(Gravity.CENTER);
         initials.setTypeface(TvTheme.MEDIUM);
         artworkTile.addView(initials, new FrameLayout.LayoutParams(-1, -1));
@@ -1649,7 +2020,7 @@ public final class MainActivity extends Activity {
             videoFrame.setLayoutParams(previewBounds);
         }
         layout.addView(spotlight, new LinearLayout.LayoutParams(-1, spotlightHeight));
-        status = heading("", TvTheme.DESCRIPTION, TvTheme.SECONDARY);
+        status = heading("", TvTheme.DESCRIPTION, TvTheme.secondary());
         status.setVisibility(View.GONE);
         FrameLayout schedule = new FrameLayout(this);
         LinearLayout grid = new LinearLayout(this);
@@ -1690,12 +2061,12 @@ public final class MainActivity extends Activity {
             status.setVisibility(View.GONE);
             LinearLayout times = new LinearLayout(this);
             times.setGravity(Gravity.BOTTOM);
-            times.setBackgroundColor(TvTheme.BACKGROUND);
+            times.setBackgroundColor(TvTheme.background());
             DateFormat time = DateFormat.getTimeInstance(DateFormat.SHORT);
             times.addView(guideLabel(DateFormat.getDateInstance(DateFormat.MEDIUM).format(new Date(from)),
-                TvTheme.TIME, TvTheme.MUTED), channelWidth, dp(24));
+                TvTheme.TIME, TvTheme.secondary()), channelWidth, dp(24));
             for (int slot = 0; slot < GUIDE_SLOTS; slot++) {
-                times.addView(guideLabel(time.format(new Date(from + slot * SLOT)), TvTheme.TIME, TvTheme.SECONDARY),
+                times.addView(guideLabel(time.format(new Date(from + slot * SLOT)), TvTheme.TIME, TvTheme.secondary()),
                     columnWidth, dp(24));
             }
             grid.addView(times, -1, dp(TvTheme.TIMELINE_HEIGHT));
@@ -1721,30 +2092,30 @@ public final class MainActivity extends Activity {
                     LinearLayout station = new LinearLayout(this);
                     station.setGravity(Gravity.CENTER_VERTICAL);
                     boolean playingChannel = player != null && channel.optString("id").equals(lastPlayingChannel);
-                    station.setBackground(rounded(TvTheme.STATION, playingChannel ? TvTheme.NOW_PLAYING : channel.optBoolean("seasonal") ? TvTheme.ACCENT : TvTheme.DIVIDER));
+                    station.setBackground(rounded(TvTheme.surface(), playingChannel ? TvTheme.focus() : channel.optBoolean("seasonal") ? TvTheme.accent() : TvTheme.selection()));
                     TextView numberLabel = guideLabel(String.format(java.util.Locale.ROOT, playingChannel ? "▶ %02d" : "%02d",
                         numbers == null ? 0 : numbers.optInt(channel.optString("id"))),
-                        TvTheme.META, playingChannel ? TvTheme.NOW_PLAYING : TvTheme.SECONDARY);
+                        TvTheme.META, playingChannel ? TvTheme.focus() : TvTheme.secondary());
                     numberLabel.setPadding(dp(6), 0, dp(2), 0);
                     station.addView(numberLabel, dp(60), -1);
                     LinearLayout stationName = new LinearLayout(this);
                     stationName.setOrientation(LinearLayout.VERTICAL);
                     stationName.setGravity(Gravity.CENTER_VERTICAL);
-                    stationName.addView(guideLabel(name, TvTheme.CHANNEL, TvTheme.PRIMARY));
+                    stationName.addView(guideLabel(name, TvTheme.CHANNEL, TvTheme.primary()));
                     if (playingChannel)
-                        stationName.addView(guideLabel("NOW PLAYING", 10, TvTheme.NOW_PLAYING));
+                        stationName.addView(guideLabel("NOW PLAYING", 10, TvTheme.focus()));
                     station.addView(stationName, new LinearLayout.LayoutParams(0, -1, 1));
                     row.addView(station, channelWidth, dp(TvTheme.ROW_HEIGHT));
                     FrameLayout programmes = new FrameLayout(this);
-                    programmes.setBackgroundColor(TvTheme.SURFACE);
+                    programmes.setBackgroundColor(TvTheme.surface());
                     row.addView(programmes, columnWidth * GUIDE_SLOTS, dp(TvTheme.ROW_HEIGHT));
                     View separator = new View(this);
-                    separator.setBackgroundColor(TvTheme.DIVIDER);
+                    separator.setBackgroundColor(TvTheme.selection());
                     FrameLayout.LayoutParams rule = new FrameLayout.LayoutParams(-1, dp(1), Gravity.BOTTOM);
                     programmes.addView(separator, rule);
                     JSONArray entries = channel.optJSONArray("programmes");
                     if (entries == null || entries.length() == 0) {
-                        programmes.addView(guideLabel("No scheduled programmes", TvTheme.META, TvTheme.MUTED));
+                        programmes.addView(guideLabel("No scheduled programmes", TvTheme.META, TvTheme.secondary()));
                         return;
                     }
                     for (int j = 0; j < entries.length(); j++) {
@@ -1757,8 +2128,8 @@ public final class MainActivity extends Activity {
                         boolean past = entry.optLong("endsAt") <= currentTime;
                         boolean lastPlayed = playingChannel && entry.optString("id").equals(lastPlayedProgramme);
                         boolean television = televisionProgramme(entry);
-                        int fill = television ? TvTheme.TV_PROGRAMME : TvTheme.MOVIE_PROGRAMME;
-                        int border = lastPlayed ? TvTheme.NOW_PLAYING : television ? TvTheme.TV_BORDER : TvTheme.MOVIE_BORDER;
+                        int fill = television ? TvTheme.tile() : TvTheme.surface();
+                        int border = lastPlayed ? TvTheme.focus() : television ? TvTheme.selection() : TvTheme.selection();
                         Button tile = programmeTile(resolution.isEmpty() || right - left < dp(125) ?
                             title : title + "  ·  " + resolution, fill, past, () -> {
                             channelId = channel.optString("id");
@@ -1766,10 +2137,10 @@ public final class MainActivity extends Activity {
                             tuneProgramme(entry);
                         });
                         StateListDrawable state = new StateListDrawable();
-                        android.graphics.drawable.Drawable focusOutline = rounded(fill, TvTheme.REMOTE_FOCUS);
+                        android.graphics.drawable.Drawable focusOutline = rounded(fill, TvTheme.focus());
                         if (lastPlayed) {
                             android.graphics.drawable.LayerDrawable outlines = new android.graphics.drawable.LayerDrawable(
-                                new android.graphics.drawable.Drawable[]{rounded(fill, TvTheme.NOW_PLAYING), focusOutline});
+                                new android.graphics.drawable.Drawable[]{rounded(fill, TvTheme.focus()), focusOutline});
                             outlines.setLayerInset(1, dp(3), dp(3), dp(3), dp(3));
                             focusOutline = outlines;
                         }
@@ -1804,6 +2175,7 @@ public final class MainActivity extends Activity {
                             highlightedChannel = channel.optString("id");
                             focusEntry[0] = entry;
                             selectedChannel.setText(name);
+                            showText(reviewScores, entry.optString("reviewScores"));
                             selectedTitle.setText(title);
                             showText(selectedTime, timeRange(entry));
                             long occurrenceRevision = ++detailsRevision;
@@ -1812,7 +2184,7 @@ public final class MainActivity extends Activity {
                             showText(facts, resolution);
                             showText(synopsis, entry.optString("summary"));
                             setLogo(null, programmeImage, null);
-                            showProgrammeDetails(entry, occurrenceRevision, selectedTitle, episode, facts, synopsis, programmeImage, backdrop);
+                            showProgrammeDetails(entry, occurrenceRevision, selectedTitle, episode, facts, synopsis, reviewScores, programmeImage, backdrop);
                             updateLiveDisplay(entry, liveBadge, elapsed, scheduleNow());
                             showChannelArtwork(channel, art, initials, selectedLogo);
                         });
@@ -1859,10 +2231,10 @@ public final class MainActivity extends Activity {
                 returnFocus[0] != null ? returnFocus[0] : currentChannelLive[0] != null ? currentChannelLive[0] :
                     firstLive[0] != null ? firstLive[0] : first[0];
             if (initial == null) {
-                Button earlier = programmeTile("Previous time window", TvTheme.SURFACE, false,
+                Button earlier = programmeTile("Previous time window", TvTheme.surface(), false,
                     () -> navigateGuideWindow(from - GUIDE_SLOTS * SLOT));
                 grid.addView(earlier);
-                grid.addView(programmeTile("Next time window", TvTheme.SURFACE, false, () -> navigateGuideWindow(to)));
+                grid.addView(programmeTile("Next time window", TvTheme.surface(), false, () -> navigateGuideWindow(to)));
                 earlier.requestFocus();
             }
             if (initial != null) {
@@ -1930,14 +2302,14 @@ public final class MainActivity extends Activity {
     private void attachTimeIndicator(FrameLayout schedule, int channelWidth, int columnWidth, long from, long to,
                                      JSONObject[] focus, TextView liveBadge, ProgressBar elapsed) {
         View marker = new View(this);
-        marker.setBackgroundColor(TvTheme.ACCENT);
+        marker.setBackgroundColor(TvTheme.accent());
         marker.setAlpha(0.65f);
         FrameLayout.LayoutParams line = new FrameLayout.LayoutParams(dp(1), -1);
         line.topMargin = dp(TvTheme.TIMELINE_HEIGHT);
         schedule.addView(marker, line);
-        TextView clock = guideLabel("", TvTheme.TIME, TvTheme.BACKGROUND);
+        TextView clock = guideLabel("", TvTheme.TIME, TvTheme.background());
         clock.setTypeface(TvTheme.MEDIUM);
-        clock.setBackground(rounded(TvTheme.ACCENT, 0));
+        clock.setBackground(rounded(TvTheme.accent(), 0));
         FrameLayout.LayoutParams clockBounds = new FrameLayout.LayoutParams(-2, dp(21));
         schedule.addView(clock, clockBounds);
         long generation = viewGeneration;
@@ -1992,13 +2364,14 @@ public final class MainActivity extends Activity {
     }
 
     private void showProgrammeDetails(JSONObject entry, long revision, TextView title, TextView episodeTitle,
-                                      TextView facts, TextView synopsis, ImageView image, ImageView backdrop) {
+                                      TextView facts, TextView synopsis, TextView reviewScores, ImageView image, ImageView backdrop) {
         String programmeId = entry.optString("id");
         if (!programmeId.matches("[a-f0-9-]{36}/[0-9]+/[0-9]+")) return;
         String itemId = entry.optString("itemId", programmeId);
         JSONObject cached = guideDetails.get(itemId);
         if (cached != null) {
             bindProgrammeDetails(cached, title, episodeTitle, facts, synopsis);
+            showText(reviewScores, cached.optString("reviewScores", entry.optString("reviewScores")));
             Bitmap bitmap = programmeArtwork.get(itemId);
             if (bitmap != null || !cached.optBoolean("artAvailable")) {
                 setLogo(bitmap, image, null);
@@ -2028,6 +2401,7 @@ public final class MainActivity extends Activity {
                         if (bitmap != null) programmeArtwork.put(itemId, bitmap);
                         setLogo(bitmap, image, null);
                         bindProgrammeDetails(details, title, episodeTitle, facts, synopsis);
+                        showText(reviewScores, details.optString("reviewScores", entry.optString("reviewScores")));
                         queueGuideBackdrop(details, revision, backdrop);
                     });
                 } catch (Exception ignored) {
@@ -2129,7 +2503,7 @@ public final class MainActivity extends Activity {
         }
         if (active && startingLastChannel && player == null) endPlayback();
         if (active) return;
-        openProgramme(programme, false, live, position);
+        requestPlayback(programme, false, live, position);
     }
 
     private void returnToVideo() {
@@ -2164,18 +2538,10 @@ public final class MainActivity extends Activity {
             " position_ms=" + player.getCurrentPosition() + " playing=" + player.isPlaying());
     }
 
-    private void openProgramme(JSONObject programme, boolean conversion, boolean live, long position) {
-        screen(programme.optString("title"), this::showChannels);
-        button("Try again", () -> requestPlayback(programme, conversion, live, position));
-        button("Programme guide", this::onBackPressed).requestFocus();
-        requestPlayback(programme, conversion, live, position);
-    }
-
     private void requestPlayback(JSONObject programme, boolean conversion, boolean live, long position) {
         if (active || !foreground) return;
         active = true;
         setScreenAwake(true);
-        playbackNotice(showStartupPreview ? "Resuming live television…" : "Tuning…");
         tuneProgrammeStream(programme, conversion, live, position, ++tuneRevision,
             android.os.SystemClock.elapsedRealtime(), "initial");
     }
@@ -2245,7 +2611,8 @@ public final class MainActivity extends Activity {
                         return;
                     }
                     long offset = position == LIVE_POSITION ?
-                        Math.max(0, scheduleNow() - programme.optLong("startsAt")) : position;
+                        Math.max(0, scheduleNow() - programme.optLong("startsAt")) + programme.optLong("mediaOffsetMs") :
+                        "restart".equals(reason) ? position : Math.max(position, programme.optLong("mediaOffsetMs"));
                     if (direct != null && position == 0 && !live && reason.equals("initial") &&
                         programme.optLong("endsAt") <= scheduleNow()) offset = result.optLong("resumeMs");
                     progressId = live ? null : result.optString("playbackId", null);
@@ -2281,21 +2648,10 @@ public final class MainActivity extends Activity {
     }
 
     private void stopWithPlaybackNotice(String message) {
-        stopWithPlaybackNotice(message, null);
-    }
-
-    private void stopWithPlaybackNotice(String message, Runnable retry) {
-        diagnosticEvent("Player exited to retry screen");
+        diagnosticEvent("Playback stopped; returning to the programme browser");
         endPlayback();
-        screen("Playback unavailable", this::showWhatsOn);
-        status.setVisibility(View.VISIBLE);
-        status.setText(message);
-        if (retry != null) button("Retry playback", retry).requestFocus();
-        button("Programme guide", this::showChannels);
-    }
-
-    private void showRecoveryFailure(String message, JSONObject item, boolean conversion, boolean live, long position) {
-        stopWithPlaybackNotice(message, () -> requestPlayback(item, conversion, live, position));
+        showWhatsOn();
+        android.widget.Toast.makeText(this, message, android.widget.Toast.LENGTH_LONG).show();
     }
 
     private void setScreenAwake(boolean awake) {
@@ -2367,18 +2723,7 @@ public final class MainActivity extends Activity {
         diagnostics.record(detail);
     }
 
-    private void aboutTv() {
-        Runnable updates = () -> { if (updater != null) updater.check(); };
-        if (BuildConfig.TRENDING_ORIGIN.isEmpty()) {
-            settingsMenu("About ChannelCast TV", new String[]{"Diagnostics", "Check for updates"},
-                java.util.Arrays.asList(this::showTvDiagnostics, updates), this::showTvSettings);
-        } else {
-            settingsMenu("About ChannelCast TV", new String[]{"Diagnostics", "Check for updates", "TMDB credits"},
-                java.util.Arrays.asList(this::showTvDiagnostics, updates, this::showTmdbCredits), this::showTvSettings);
-        }
-    }
-
-    private void showTmdbCredits() {
+    private View tmdbCredits() {
         LinearLayout credits = new LinearLayout(this);
         credits.setOrientation(LinearLayout.VERTICAL);
         credits.setPadding(dp(24), dp(12), dp(24), dp(12));
@@ -2393,11 +2738,11 @@ public final class MainActivity extends Activity {
         notice.setText("This product uses the TMDB API but is not endorsed or certified by TMDB.");
         notice.setPadding(0, dp(12), 0, 0);
         credits.addView(notice);
-        new android.app.AlertDialog.Builder(this).setTitle("The Movie Database").setView(credits)
-            .setPositiveButton("Back", (dialog, button) -> aboutTv()).setOnCancelListener(dialog -> aboutTv()).show();
+        notice.setTextColor(TvTheme.secondary());
+        return credits;
     }
 
-    private void showTvDiagnostics() {
+    private String diagnosticHeader() {
         String mode = direct != null ? direct.provider.kind : "ChannelCast server";
         boolean local = false;
         try {
@@ -2432,15 +2777,7 @@ public final class MainActivity extends Activity {
                 .append(" · ").append(validMime(video.sampleMimeType));
             if (audio != null) report.append("\nAudio: ").append(validMime(audio.sampleMimeType));
         }
-        String header = report.toString();
-        readDiagnosticReport(header, value -> new android.app.AlertDialog.Builder(this).setTitle("Diagnostics").setMessage(value)
-            .setNeutralButton("Copy report", (dialog, button) -> readDiagnosticReport(header, fresh -> {
-                android.content.ClipboardManager clipboard =
-                    (android.content.ClipboardManager)getSystemService(CLIPBOARD_SERVICE);
-                if (clipboard != null) clipboard.setPrimaryClip(android.content.ClipData.newPlainText("ChannelCast diagnostics", fresh));
-                aboutTv();
-            })).setPositiveButton("Done", (dialog, button) -> aboutTv())
-            .setOnCancelListener(dialog -> aboutTv()).show());
+        return report.toString();
     }
 
     private void readDiagnosticReport(String header, DiagnosticStore.Callback<String> callback) {
@@ -2498,7 +2835,7 @@ public final class MainActivity extends Activity {
             return;
         }
         if (category.equals("sign_in")) {
-            showRecoveryFailure(direct == null ? "Sign in again to continue playback." : "Reconnect your media account in Settings.", item, conversion, live, position);
+            stopWithPlaybackNotice(direct == null ? "Sign in again to continue playback." : "Reconnect your media account in Settings.");
             return;
         }
         String id = item.optString("id");
@@ -2511,7 +2848,7 @@ public final class MainActivity extends Activity {
         }
         if (now - recoveryStarted >= 45000 || recoveryAttempts >= 6) {
             diagnosticEvent("Recovery exhausted attempts=" + recoveryAttempts + " elapsed_ms=" + (now - recoveryStarted));
-            showRecoveryFailure("Playback could not be restored.", item, conversion, live, position);
+            stopWithPlaybackNotice("Playback could not be restored.");
             return;
         }
         boolean unsupported = category.equals("unsupported");
@@ -2522,9 +2859,9 @@ public final class MainActivity extends Activity {
         boolean invalidRange = category.equals("range");
         if (category.equals("request") || (expiredSession || invalidRange) && recoveryAttempts >= 1 ||
             missing && recoveryAttempts >= 1 && (!live || consecutiveSkips >= 2)) {
-            showRecoveryFailure(invalidRange ? "The stream rejected the requested position." :
+            stopWithPlaybackNotice(invalidRange ? "The stream rejected the requested position." :
                 expiredSession ? "The server rejected the refreshed playback session." :
-                "The server rejected the playback request.", item, conversion, live, position);
+                "The server rejected the playback request.");
             return;
         }
         long resumeAt = invalidRange ? 0 : position;
@@ -2544,7 +2881,7 @@ public final class MainActivity extends Activity {
                 advanceAfterFailure(item, ++tuneRevision);
                 return;
             }
-            showRecoveryFailure("The stream is temporarily unavailable.", item, conversion, live, position);
+            stopWithPlaybackNotice("The stream is temporarily unavailable.");
             return;
         }
         boolean compatibilityFailure = category.equals("media") || unsupported;
@@ -2553,7 +2890,7 @@ public final class MainActivity extends Activity {
         boolean lowerQuality = conversion && compatibilityFailure && compatibilityProfile > 0;
         if (lowerQuality) compatibilityProfile--;
         if (conversion && compatibilityFailure && !lowerQuality && consecutiveSkips >= 2) {
-            showRecoveryFailure("Several programmes could not be played.", item, conversion, live, position);
+            stopWithPlaybackNotice("Several programmes could not be played.");
             return;
         }
         boolean skip = live && consecutiveSkips < 2 &&
@@ -2562,7 +2899,7 @@ public final class MainActivity extends Activity {
         long delay = category.equals("rate_limit") ? Math.max(2000, retryAfter == 0 ? 10000 : retryAfter) :
             skip || fallback || lowerQuality ? 0 : Math.max(retryAfter, slow ? 2000 : 500);
         if (delay >= 45000 - (now - recoveryStarted)) {
-            showRecoveryFailure("The server asked the player to wait before retrying.", item, conversion, live, position);
+            stopWithPlaybackNotice("The server asked the player to wait before retrying.");
             return;
         }
         boolean revalidate = !alternatePlexTried && !conversion && transport && recoveryAttempts >= 1 &&
@@ -2641,10 +2978,30 @@ public final class MainActivity extends Activity {
         });
     }
 
-    private void transportAction(Button action, String label, int icon) {
-        action.setContentDescription(label);
-        action.setText("");
-        action.setCompoundDrawables(new PlayerActionIcon(icon, dp(24)), null, null, null);
+    private void styleTransportFocus(View control) {
+        StateListDrawable outline = new StateListDrawable();
+        outline.addState(new int[]{android.R.attr.state_focused}, rounded(0x335CB5FF, TvTheme.accent()));
+        outline.addState(new int[0], rounded(android.graphics.Color.TRANSPARENT, 0));
+        control.setForeground(outline);
+    }
+
+    private View programmeSkipButton(boolean forward) {
+        android.widget.ImageButton button = new android.widget.ImageButton(this);
+        button.setId(View.generateViewId());
+        button.setScaleType(ImageView.ScaleType.CENTER);
+        android.graphics.drawable.LayerDrawable icon = new android.graphics.drawable.LayerDrawable(
+            new android.graphics.drawable.Drawable[]{new PlayerActionIcon(10, dp(24))});
+        icon.setLayerSize(0, dp(24), dp(24));
+        icon.setLayerGravity(0, Gravity.CENTER);
+        button.setImageDrawable(icon);
+        button.setBackgroundTintList(null);
+        button.setBackground(focusBackground(android.graphics.Color.TRANSPARENT));
+        button.setStateListAnimator(null);
+        button.setPadding(0, 0, 0, 0);
+        button.setContentDescription(forward ? "Skip to next programme" : "Skip to previous programme");
+        if (!forward) button.setScaleX(-1f);
+        button.setOnClickListener(control -> adjacentProgramme(forward));
+        return button;
     }
 
     private void createPlayer() {
@@ -2670,15 +3027,9 @@ public final class MainActivity extends Activity {
             speedSettings.setVisibility(View.GONE);
             speedSettings.setFocusable(false);
         }
-        for (int id : new int[]{androidx.media3.ui.R.id.exo_play_pause, androidx.media3.ui.R.id.exo_rew,
-                androidx.media3.ui.R.id.exo_ffwd, androidx.media3.ui.R.id.exo_subtitle}) {
-            View control = view.findViewById(id);
-            if (control != null) {
-                StateListDrawable outline = new StateListDrawable();
-                outline.addState(new int[]{android.R.attr.state_focused}, rounded(0x335CB5FF, TvTheme.ACCENT));
-                outline.addState(new int[0], rounded(android.graphics.Color.TRANSPARENT, 0));
-                control.setForeground(outline);
-            }
+        View playPause = view.findViewById(androidx.media3.ui.R.id.exo_play_pause);
+        for (View control : new View[]{rewind, playPause, forward, subtitleButton}) {
+            if (control != null) styleTransportFocus(control);
         }
         view.setControllerAutoShow(false);
         view.setKeepContentOnPlayerReset(true);
@@ -2687,16 +3038,16 @@ public final class MainActivity extends Activity {
         if (controls != null && controls.getLayoutParams() instanceof FrameLayout.LayoutParams) {
             FrameLayout.LayoutParams placement = (FrameLayout.LayoutParams)controls.getLayoutParams();
             placement.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
-            placement.bottomMargin = dp(67);
+            placement.bottomMargin = dp(76);
             controls.setLayoutParams(placement);
         }
         View timeline = view.findViewById(androidx.media3.ui.R.id.exo_progress);
         if (timeline instanceof DefaultTimeBar) {
             DefaultTimeBar bar = (DefaultTimeBar)timeline;
-            bar.setPlayedColor(TvTheme.ACCENT);
-            bar.setScrubberColor(TvTheme.PRIMARY);
-            bar.setOnFocusChangeListener((control, focused) -> control.setBackground(
-                focused ? rounded(TvTheme.SURFACE, TvTheme.ACCENT) : null));
+            bar.setPlayedColor(TvTheme.accent());
+            bar.setScrubberColor(TvTheme.primary());
+            bar.setOnFocusChangeListener((control, focused) ->
+                bar.setScrubberColor(focused ? TvTheme.focus() : TvTheme.primary()));
         }
         FrameLayout frame = new FrameLayout(this);
         playbackRoot = new FrameLayout(this);
@@ -2710,18 +3061,13 @@ public final class MainActivity extends Activity {
         LinearLayout overlay = new LinearLayout(this);
         overlay.setOrientation(LinearLayout.VERTICAL);
         overlay.setPadding(dp(34), dp(24), dp(30), dp(12));
-        overlay.setBackground(new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
-            new int[]{0xc0000000, 0x70000000, 0x00000000}));
-        playerMode = guideLabel("", TvTheme.META, TvTheme.ACCENT);
-        playerTitle = guideLabel("", TvTheme.TITLE, TvTheme.PRIMARY);
-        playerTime = guideLabel("", TvTheme.DESCRIPTION, TvTheme.SECONDARY);
-        for (TextView label : new TextView[]{playerMode, playerTitle, playerTime})
-            label.setShadowLayer(dp(3), 0, dp(1), android.graphics.Color.BLACK);
+        playerMode = guideLabel("", TvTheme.META, TvTheme.accent());
+        playerTitle = guideLabel("", TvTheme.TITLE, TvTheme.primary());
+        playerTime = guideLabel("", TvTheme.DESCRIPTION, TvTheme.secondary());
         overlay.addView(playerMode);
         overlay.addView(playerTitle);
         overlay.addView(playerTime);
-        View playPause = view.findViewById(androidx.media3.ui.R.id.exo_play_pause);
-        Button restart = programmeTile("Play from start", TvTheme.SURFACE, false, () -> {
+        Button restart = programmeTile("Play from start", TvTheme.surface(), false, () -> {
             if (restartAction != null && !switching) restartAction.run();
         });
         restartPlayback = restart;
@@ -2729,26 +3075,23 @@ public final class MainActivity extends Activity {
         if (playPause != null) {
             playPause.setNextFocusDownId(androidx.media3.ui.R.id.exo_progress);
         }
-        Button scale = programmeTile("Quality / resolution", TvTheme.SURFACE, false, this::qualityOptions);
+        Button scale = programmeTile("Quality / resolution", TvTheme.surface(), false, this::qualityOptions);
         scale.setId(View.generateViewId());
-        Button live = programmeTile("Return to live", TvTheme.SURFACE, false, () -> {
+        Button live = programmeTile("Return to live", TvTheme.surface(), false, () -> {
             if (returnToLive != null && !switching) returnToLive.run();
         });
         live.setId(View.generateViewId());
-        Button audio = programmeTile("Audio tracks", TvTheme.SURFACE, false, () -> chooseAudio(view));
+        Button audio = programmeTile("Audio tracks", TvTheme.surface(), false, () -> chooseAudio(view));
         audio.setId(View.generateViewId());
-        Button timer = programmeTile("Sleep timer", TvTheme.SURFACE, false, this::sleepTimer);
-        Button manage = programmeTile("Options", TvTheme.SURFACE, false, this::playbackOptions);
+        Button timer = programmeTile("Sleep timer", TvTheme.surface(), false, this::sleepTimer);
+        Button manage = programmeTile("Options", TvTheme.surface(), false, this::playbackOptions);
         timer.setId(View.generateViewId());
         manage.setId(View.generateViewId());
         LinearLayout actions = new LinearLayout(this);
         actions.setGravity(Gravity.CENTER_VERTICAL);
         Button previousAction = null;
-        TextView actionHint = guideLabel("", TvTheme.META, TvTheme.PRIMARY);
+        TextView actionHint = guideLabel("", TvTheme.META, TvTheme.primary());
         actionHint.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
-        actionHint.setShadowLayer(dp(3), 0, dp(1), android.graphics.Color.BLACK);
-        Button skip = programmeTile("Skip to next programme", TvTheme.SURFACE, false, () -> adjacentProgramme(true));
-        skip.setId(View.generateViewId());
         Button[] playerActions = {restart, scale, live, audio, timer, manage};
         int[] icons = {0, 1, 2, 3, 4, 5};
         if (controls instanceof LinearLayout) {
@@ -2757,18 +3100,29 @@ public final class MainActivity extends Activity {
             if (next != null) next.setVisibility(View.GONE);
             View previous = view.findViewById(androidx.media3.ui.R.id.exo_prev);
             if (previous != null) previous.setVisibility(View.GONE);
-            Button prior = programmeTile("Skip to previous programme", TvTheme.SURFACE, false, () -> adjacentProgramme(false));
-            transportAction(prior, "Skip to previous programme", 10);
-            prior.setScaleX(-1f);
+            View prior = programmeSkipButton(false);
+            View skip = programmeSkipButton(true);
             transport.addView(prior, 0, new LinearLayout.LayoutParams(dp(52), dp(48)));
-            transportAction(skip, "Skip to next programme", 10);
             transport.addView(skip, dp(52), dp(48));
+            View left = null;
+            for (View control : new View[]{prior, rewind, playPause, forward, skip}) {
+                if (control == null) continue;
+                control.setFocusable(true);
+                if (timeline != null) control.setNextFocusDownId(timeline.getId());
+                if (left != null) {
+                    left.setNextFocusRightId(control.getId());
+                    control.setNextFocusLeftId(left.getId());
+                }
+                left = control;
+            }
         }
         for (int icon = 0; icon < playerActions.length; icon++) {
             Button action = playerActions[icon];
             String label = action.getText().toString();
             action.setContentDescription(label);
             action.setText("");
+            action.setBackgroundTintList(null);
+            action.setStateListAnimator(null);
             action.setCompoundDrawables(new PlayerActionIcon(icons[icon], dp(20)), null, null, null);
             action.setOnFocusChangeListener((control, focused) -> {
                 if (focused) actionHint.setText(label);
@@ -2817,16 +3171,40 @@ public final class MainActivity extends Activity {
             ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM);
         information.bottomMargin = dp(187);
         frame.addView(overlay, information);
-        previewLabel = guideLabel("", TvTheme.META, TvTheme.PRIMARY);
-        previewLabel.setBackgroundColor(TvTheme.OVERLAY);
+        previewLabel = guideLabel("", TvTheme.META, TvTheme.primary());
+        previewLabel.setBackgroundColor(TvTheme.overlay());
         previewLabel.setVisibility(View.GONE);
         frame.addView(previewLabel, new FrameLayout.LayoutParams(-1, dp(29), Gravity.BOTTOM));
-        playbackNotice = guideLabel("", TvTheme.META, TvTheme.PRIMARY);
-        playbackNotice.setBackground(rounded(TvTheme.OVERLAY, 0));
+        playbackNotice = guideLabel("", TvTheme.META, TvTheme.primary());
+        playbackNotice.setBackground(rounded(TvTheme.overlay(), 0));
         FrameLayout.LayoutParams noticeBounds = new FrameLayout.LayoutParams(-2, dp(32), Gravity.TOP | Gravity.CENTER_HORIZONTAL);
         noticeBounds.topMargin = dp(24);
         frame.addView(playbackNotice, noticeBounds);
         playbackNotice.setVisibility(View.GONE);
+        refreshPlayerPalette = () -> {
+            int shadow = TvTheme.current().light() ? android.graphics.Color.WHITE : android.graphics.Color.BLACK;
+            overlay.setBackground(new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
+                TvTheme.current() == TvTheme.Preset.ORIGINAL
+                    ? new int[]{0xc0000000, 0x70000000, 0x00000000}
+                    : new int[]{TvTheme.tint(TvTheme.background(), 0xe0),
+                        TvTheme.tint(TvTheme.background(), 0x9c), TvTheme.transparent()}));
+            playerMode.setTextColor(TvTheme.accent());
+            playerTitle.setTextColor(TvTheme.primary());
+            playerTime.setTextColor(TvTheme.secondary());
+            actionHint.setTextColor(TvTheme.primary());
+            for (TextView label : new TextView[]{playerMode, playerTitle, playerTime, actionHint})
+                label.setShadowLayer(dp(3), 0, dp(1), shadow);
+            if (timeline instanceof DefaultTimeBar bar) {
+                bar.setPlayedColor(TvTheme.accent());
+                bar.setScrubberColor(bar.hasFocus() ? TvTheme.focus() : TvTheme.primary());
+            }
+            for (Button action : playerActions) action.setBackground(playbackActionBackground());
+            previewLabel.setTextColor(TvTheme.primary());
+            previewLabel.setBackgroundColor(TvTheme.overlay());
+            playbackNotice.setTextColor(TvTheme.primary());
+            playbackNotice.setBackground(rounded(TvTheme.overlay(), 0));
+        };
+        refreshPlayerPalette.run();
         playerInformation = overlay;
         playerControls = controller;
         playerActionHint = actionHint;
@@ -2963,7 +3341,7 @@ public final class MainActivity extends Activity {
         if (!captions) {
             TextView help = new TextView(this);
             help.setText("If no audio is available, try transcoding.");
-            help.setTextColor(TvTheme.SECONDARY);
+            help.setTextColor(TvTheme.secondary());
             help.setTextSize(TvTheme.META);
             help.setPadding(dp(22), dp(12), dp(22), dp(6));
             builder.setView(help).setNeutralButton("Transcoding Options", (audio, which) -> {
@@ -2983,7 +3361,7 @@ public final class MainActivity extends Activity {
             keepPlayerOptionsOpen();
         });
         dialog.show();
-        if (dialog.getListView() != null) dialog.getListView().setSelector(focusBackground(TvTheme.SURFACE));
+        if (dialog.getListView() != null) dialog.getListView().setSelector(focusBackground(TvTheme.surface()));
     }
 
     private static boolean availableTrack(Tracks tracks, androidx.media3.common.TrackSelectionOverride choice) {
@@ -3444,8 +3822,7 @@ public final class MainActivity extends Activity {
                     return;
                 }
                 if (usePlexRanges) {
-                    stopWithPlaybackNotice("Original Plex playback stopped. Try this programme again.",
-                        () -> requestPlayback(programme, false, live, retryAt));
+                    stopWithPlaybackNotice("Original Plex playback stopped. Select the programme again to retry.");
                     return;
                 }
                 recoverPlayback(programme, conversion, live, retryAt, playbackErrorCategory(error), revision, retryAfterMillis(error));
@@ -3474,10 +3851,7 @@ public final class MainActivity extends Activity {
         player.prepare();
         player.play();
         if (channelChanged && !guideVisible) openMiniGuide();
-        if (showStartupPreview) {
-            showStartupPreview = false;
-            showChannels();
-        } else if (initial) playerView.showController();
+        if (initial) playerView.showController();
         if (progressId != null) progress.postDelayed(saveProgress, 15000);
         progress.postDelayed(keepPlayback, 20000);
         ExoPlayer playing = player;
@@ -3520,7 +3894,7 @@ public final class MainActivity extends Activity {
                             " playing=" + playing.isPlaying() + " state=" + playing.getPlaybackState());
                     }
                 }
-                long lag = scheduleNow() - programme.optLong("startsAt") - playing.getCurrentPosition();
+                long lag = scheduleNow() - programme.optLong("startsAt") + programme.optLong("mediaOffsetMs") - playing.getCurrentPosition();
                 String label = live ? (lag > 12000 ? "TIME SHIFT" : "LIVE") : "ON DEMAND";
                 int displayedNumber = studioStationNumber(playerChannel);
                 String badge = (displayedNumber > 0 ? String.format(java.util.Locale.ROOT, "%02d  ", displayedNumber) : "") + channelName + "  ·  " + label + "  ·  " + (conversion ? "Server transcoding" : "Original");
@@ -3553,7 +3927,7 @@ public final class MainActivity extends Activity {
         long now = scheduleNow();
         if (player != null && live && player.isCurrentMediaItemSeekable()
             && now < programme.optLong("endsAt") && now >= programme.optLong("startsAt")) {
-            long offset = now - programme.optLong("startsAt");
+            long offset = now - programme.optLong("startsAt") + programme.optLong("mediaOffsetMs");
             if (player.getDuration() > offset) {
                 player.seekTo(offset);
                 player.play();
@@ -3561,6 +3935,55 @@ public final class MainActivity extends Activity {
             }
         }
         followLive(now, true);
+    }
+
+    private long managedPreferencesRevision;
+
+    private void syncManagedPreferences(Runnable complete) {
+        if (localPreview || direct != null || token == null) { complete.run(); return; }
+        String origin = base, auth = token, scope = channelPrefsKey();
+        long revision = ++managedPreferencesRevision, generation = viewGeneration;
+        network.execute(() -> {
+            JSONObject shared = null;
+            try { shared = (JSONObject)requestTo(origin, "GET", "/viewer/channel-preferences", null, auth, false); }
+            catch (Exception ignored) { }
+            JSONObject result = shared;
+            runOnUiThread(() -> {
+                if (isFinishing() || direct != null || !java.util.Objects.equals(auth, token) ||
+                        !scope.equals(channelPrefsKey()) || generation != viewGeneration) return;
+                if (result != null && revision == managedPreferencesRevision) {
+                    JSONObject preferences = channelPreferences();
+                    try {
+                        for (String field : new String[]{"order", "favourites"}) {
+                            JSONArray values = result.optJSONArray(field);
+                            if (values == null) continue;
+                            preferences.put(field, values);
+                            if ("order".equals(field)) preferences.put("orderMode", values.length() == 0 ? "alphabetical" : "custom");
+                        }
+                        saveChannelPreferences(preferences);
+                    } catch (org.json.JSONException ignored) { }
+                }
+                complete.run();
+            });
+        });
+    }
+
+    private void shareManagedChannelChoice(String field, JSONArray values) {
+        if (localPreview || direct != null || token == null) return;
+        if (!"favourites".equals(field) && !"order".equals(field)) return;
+        ++managedPreferencesRevision;
+        String origin = base, auth = token;
+        JSONObject body = DirectProvider.json(field, values);
+        network.execute(() -> {
+            try { requestTo(origin, "PUT", "/viewer/channel-preferences", body, auth, false); }
+            catch (GatewayRejected failure) {
+                if (failure.status == 404 || failure.status == 403) return;
+                runOnUiThread(() -> {
+                    if (!isFinishing() && java.util.Objects.equals(auth, token))
+                        android.widget.Toast.makeText(this, "Could not share channel preferences.", android.widget.Toast.LENGTH_SHORT).show();
+                });
+            } catch (Exception ignored) { }
+        });
     }
 
     private String channelPrefsKey() {
@@ -3646,22 +4069,23 @@ public final class MainActivity extends Activity {
                 () -> new StationStudio(this, direct, 1).show());
             page.option("↻", DirectSchedule.SMART_CHANNELS_LABEL, "Manage channels that update with your library.",
                 this::channelServerName, () -> directSetup.chooseChannel(direct, true));
-            page.option("≡", "Edit existing channels", "Edit channel lineups, favourites, artwork and scheduling options.",
+            page.option("≡", "Manage created channels", "Edit the channels you created, including lineups, artwork and schedules.",
                 this::channelServerName, () -> new StationStudio(this, direct, 2).show());
             page.option("▦", "Manage generated channels", "Control generated lineups, guide filters and generation rules.",
                 this::channelServerName, () -> directSetup.manage(direct));
         }
         page.group("Programme guide and library");
         page.option("↻", "Refresh entire guide", "Update future programme schedules for your channels.",
-            this::channelServerName, () -> refreshChannelSchedules(null));
+            this::guideRefreshDetails, () -> refreshChannelSchedules(null));
         page.option("↻", "Refresh current channel schedule", "Update the schedule for the selected channel.",
-            this::channelServerName, () -> {
+            this::guideRefreshDetails, () -> {
                 String station = playerChannel == null || guideVisible ? highlightedChannel : playerChannel;
                 if (station != null) refreshChannelSchedules(station);
                 else channelManagementMessage("Tune to a channel first.");
             });
         page.option("⇄", "Synchronise media library", "Check the media server for new or updated titles.",
-            () -> direct == null ? "Managed by your ChannelCast server administrator." : directSetup.syncSummary(direct),
+            () -> direct == null ? "Managed by your ChannelCast server administrator." :
+                guideRefreshProgress.isEmpty() ? directSetup.syncSummary(direct) : guideRefreshProgress,
             () -> {
                 if (direct != null) directSetup.update(direct, true);
                 else channelManagementMessage("Media library sync is managed by your server administrator.");
@@ -3713,10 +4137,25 @@ public final class MainActivity extends Activity {
                 try { prefs.put("orderMode", "alphabetical"); }
                 catch (org.json.JSONException invalid) { throw new IllegalStateException(invalid); }
                 saveChannelPreferences(prefs);
+                shareManagedChannelChoice("order", new JSONArray());
                 applyChannelPreferences();
                 channelManagementMessage("Channels sorted A–Z.");
             }).show();
     }
+    private boolean guideRefreshRunning;
+    private String guideRefreshProgress = "";
+
+    boolean guideRefreshRunning() { return guideRefreshRunning; }
+
+    void showGuideProgress(String progress) {
+        guideRefreshProgress = progress;
+        if (channelManagementPage != null) channelManagementPage.refreshDetails();
+    }
+
+    private String guideRefreshDetails() {
+        return guideRefreshProgress.isEmpty() ? channelServerName() : guideRefreshProgress;
+    }
+
     private void refreshChannelSchedules(String id) {
         refreshChannelSchedules(id, null);
     }
@@ -3731,15 +4170,32 @@ public final class MainActivity extends Activity {
 
     private void replaceGuideWindow(String id, String order, boolean manual) {
         DirectGuide connection = direct;
+        if (guideRefreshRunning || manual && connection != null && directSetup.isRefreshing()) {
+            if (manual) channelManagementMessage("A guide or library update is already running.");
+            return;
+        }
+        guideRefreshRunning = true;
+        if (manual) showGuideProgress(connection == null ? "Connecting to ChannelCast Server…" : "Reading saved schedules…");
         String origin = base, auth = token;
         long now = scheduleNow();
         long from = gridStart == 0 ? now - now % SLOT : gridStart;
-        long requestId = ++guideWindowGeneration;
+        long requestId = guideWindowGeneration;
+        long screen = viewGeneration;
         boolean hadPlayableGuide = GuideWindowCheck.hasPlayable(unfilteredRows);
         String kind = connection == null ? "managed" : connection.provider.kind;
         guideNetwork.execute(() -> {
+            long started = android.os.SystemClock.elapsedRealtime();
+            DirectGuide.ScheduleRefresh result = new DirectGuide.ScheduleRefresh(0, 0);
+            String operation = manual ? id == null ? "refresh-all" : "refresh-channel" : "reload-window";
+            String stage = "schedule-generation";
             try {
-                int updated = manual && connection != null ? connection.refreshSchedules(id, order) : 0;
+                if (manual && connection != null) result = connection.refreshSchedules(id, order, (message, done, total) -> {
+                    if (done == 1 || done == total || done % 10 == 0) runOnUiThread(() -> {
+                        if (!isFinishing() && direct == connection)
+                            showGuideProgress(message + (total > 0 ? " · " + done + "/" + total : ""));
+                    });
+                });
+                stage = "guide-window";
                 String path = "/channels/grid?from=" + from + "&to=" + (from + GUIDE_SLOTS * SLOT);
                 Object response = connection == null ? requestTo(origin, "GET", path, null, auth, false)
                     : connection.request("GET", path, null);
@@ -3747,8 +4203,13 @@ public final class MainActivity extends Activity {
                     (manual || connection == null) && hadPlayableGuide && !GuideWindowCheck.hasPlayable((JSONArray)response))
                     throw new IllegalStateException("The replacement guide contained no usable schedules. The previous guide was kept.");
                 JSONArray candidate = (JSONArray)response;
+                int updated = result.updated(), failed = result.failed();
+                if (manual) diagnosticEvent("Guide " + operation + " complete (" + kind + ") elapsedMs=" +
+                    (android.os.SystemClock.elapsedRealtime() - started) + " updated=" + updated + " failed=" + failed +
+                    " cachedMetadata=" + (connection != null) + " retainedSchedules=" + failed);
                 runOnUiThread(() -> {
-                    if (isFinishing() || requestId != guideWindowGeneration || direct != connection || !base.equals(origin)) return;
+                    guideRefreshRunning = false;
+                    if (isFinishing() || direct != connection || !java.util.Objects.equals(base, origin)) return;
                     ++guideCacheRevision;
                     guideWindows.evictAll();
                     guideWindows.put(from, candidate);
@@ -3757,16 +4218,26 @@ public final class MainActivity extends Activity {
                     nextProgramme = null;
                     if (player != null && playingLive && playingProgramme != null)
                         lookupNextProgramme(playingProgramme, tuneRevision);
-                    if (player == null || guideVisible) showGrid(from);
+                    if (guideVisible && screen == viewGeneration && requestId == guideWindowGeneration) showGrid(from);
                     else if (miniGuide != null) openMiniGuide();
-                    if (manual) channelManagementMessage(connection == null ? "Guide reloaded from ChannelCast Server."
-                        : updated == 0 ? "Guide is current. No alternate schedules were available." : "Future schedules updated.");
+                    if (manual) {
+                        String message = failed > 0 ? updated + " schedules updated. " + failed + " previous schedules kept."
+                            : connection == null ? "Guide reloaded from ChannelCast Server."
+                            : updated == 0 ? "Guide is current. No alternate schedules were available." : updated + " future schedules updated.";
+                        showGuideProgress(message);
+                        channelManagementMessage(message);
+                    }
                 });
             } catch (Exception error) {
-                logGuideFailure("refresh", kind, error);
+                logGuideFailure(operation + " stage=" + stage + " elapsedMs=" +
+                    (android.os.SystemClock.elapsedRealtime() - started) + " updated=" + result.updated() +
+                    " failed=" + result.failed() + " cachedMetadata=" + (connection != null) + " previousWindowRetained=true", kind, error);
                 runOnUiThread(() -> {
-                    if (manual && !isFinishing() && direct == connection && base.equals(origin) && requestId == guideWindowGeneration)
-                        showGuideRefreshFailure(error, kind, () -> replaceGuideWindow(id, order, true));
+                    guideRefreshRunning = false;
+                    if (manual && !isFinishing() && direct == connection && java.util.Objects.equals(base, origin)) {
+                        showGuideProgress(guideFailureMessage(error, kind));
+                        if (screen == viewGeneration) showGuideRefreshFailure(error, kind, () -> replaceGuideWindow(id, order, true));
+                    }
                 });
             }
         });
@@ -3797,12 +4268,16 @@ public final class MainActivity extends Activity {
         if (error instanceof DirectProvider.Rejected) {
             int code = ((DirectProvider.Rejected)error).status;
             if (code == 401 || code == 403) return name + " rejected access. Check the saved connection in Settings.";
+            return name + " returned HTTP " + code + " while reading library metadata.";
         }
         if (error instanceof GatewayRejected) return name + " returned HTTP " + ((GatewayRejected)error).status + ".";
         if (error instanceof java.net.SocketTimeoutException) return name + " took too long to respond.";
         if (error instanceof javax.net.ssl.SSLException) return name + " could not establish a trusted HTTPS connection.";
+        if (error instanceof android.database.sqlite.SQLiteException) return "The TV could not read or write its guide database.";
+        if (error instanceof org.json.JSONException) return "The guide or library metadata could not be read.";
+        if (error instanceof java.io.IOException) return "Could not connect to " + name + ". Check the saved address and network.";
         if (error instanceof IllegalStateException) return error.getMessage();
-        return "Could not load schedules from " + name + ". Check the saved connection and try again.";
+        return "ChannelCast could not generate the replacement guide. See Diagnostics for the failure stage.";
     }
 
     void showGuideRefreshFailure(Exception error, String kind, Runnable retry) {
@@ -3864,6 +4339,7 @@ public final class MainActivity extends Activity {
         }
         catch (org.json.JSONException error) { throw new IllegalStateException(error); }
         saveChannelPreferences(preferences);
+        shareManagedChannelChoice(field, values);
         applyChannelPreferences();
     }
 
@@ -3948,24 +4424,26 @@ public final class MainActivity extends Activity {
         miniGuide.setOrientation(LinearLayout.HORIZONTAL);
         miniGuide.setPadding(dp(26), dp(8), dp(26), dp(10));
         miniGuide.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
-            new int[]{0xD9111722, 0xF0090C12}));
+            TvTheme.current() == TvTheme.Preset.ORIGINAL
+                ? new int[]{0xD9111722, 0xF0090C12}
+                : new int[]{TvTheme.tint(TvTheme.surface(), 0xd9), TvTheme.tint(TvTheme.background(), 0xf0)}));
         LinearLayout header = new LinearLayout(this);
         miniLogo = new ImageView(this);
         miniLogo.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        miniLogo.setBackground(rounded(TvTheme.SURFACE, TvTheme.DIVIDER));
+        miniLogo.setBackground(rounded(TvTheme.surface(), TvTheme.selection()));
         miniGuide.addView(miniLogo, dp(66), dp(98));
         LinearLayout information = new LinearLayout(this);
         information.setOrientation(LinearLayout.VERTICAL);
         information.setPadding(dp(12), 0, 0, 0);
         miniGuide.addView(information, new LinearLayout.LayoutParams(0, -2, 1));
-        miniChannel = guideLabel("", TvTheme.CHANNEL, TvTheme.ACCENT);
+        miniChannel = guideLabel("", TvTheme.CHANNEL, TvTheme.accent());
         header.addView(miniChannel, new LinearLayout.LayoutParams(0, dp(25), 1));
         information.addView(header);
-        miniNow = guideLabel("", TvTheme.EPISODE, TvTheme.PRIMARY);
+        miniNow = guideLabel("", TvTheme.EPISODE, TvTheme.primary());
         miniNow.setTypeface(TvTheme.MEDIUM);
-        miniNext = guideLabel("", TvTheme.META, TvTheme.SECONDARY);
+        miniNext = guideLabel("", TvTheme.META, TvTheme.secondary());
         information.addView(miniNow, -1, dp(24));
-        miniSummary = guideLabel("", TvTheme.META, TvTheme.SECONDARY);
+        miniSummary = guideLabel("", TvTheme.META, TvTheme.secondary());
         miniSummary.setPadding(dp(9), dp(5), dp(8), 0);
         miniSummary.setLineSpacing(dp(2), 1f);
         miniSummary.setSingleLine(false);
@@ -3974,7 +4452,7 @@ public final class MainActivity extends Activity {
         information.addView(miniSummary, -1, -2);
         miniProgress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         miniProgress.setMax(100);
-        miniProgress.setProgressTintList(android.content.res.ColorStateList.valueOf(TvTheme.ACCENT));
+        miniProgress.setProgressTintList(android.content.res.ColorStateList.valueOf(TvTheme.accent()));
         information.addView(miniProgress, -1, dp(5));
         information.addView(miniNext, -1, dp(22));
         playbackRoot.addView(miniGuide, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
@@ -4236,7 +4714,58 @@ public final class MainActivity extends Activity {
         tuneChannel(guideChannels.optJSONObject(direction > 0 ? 0 : guideChannels.length() - 1));
     }
 
+    private final android.util.SparseBooleanArray remappedRemoteKeys = new android.util.SparseBooleanArray();
+
+    private boolean handleRemoteOverride(KeyEvent event) {
+        int key = event.getKeyCode();
+        if (event.getAction() == KeyEvent.ACTION_UP) {
+            boolean handled = remappedRemoteKeys.get(key);
+            remappedRemoteKeys.delete(key);
+            return handled;
+        }
+        if (event.getAction() != KeyEvent.ACTION_DOWN) return false;
+        if (event.getRepeatCount() != 0) return remappedRemoteKeys.get(key);
+        remappedRemoteKeys.delete(key);
+        if (player == null || playerView == null || guideVisible) return false;
+        boolean navigation = miniGuide != null || playerView.isControllerFullyVisible() ||
+            channelDigits.length() != 0 || pendingSeek != C.TIME_UNSET;
+        RemoteControls.Action action = RemoteControls.override(getPreferences(MODE_PRIVATE), key, navigation);
+        if (action == RemoteControls.Action.DEFAULT) return false;
+        remappedRemoteKeys.put(key, true);
+        switch (action) {
+            case CONTROLS -> {
+                closeMiniGuide();
+                playerView.showController();
+                View playPause = playerView.findViewById(androidx.media3.ui.R.id.exo_play_pause);
+                if (playPause != null) playPause.requestFocus();
+            }
+            case GUIDE -> { finishSeek(false); showChannels(); }
+            case MINI_GUIDE -> { if (miniGuide == null) openMiniGuide(); else closeMiniGuide(); }
+            case TOGGLE_PLAY -> { if (player.getPlayWhenReady()) player.pause(); else player.play(); }
+            case PLAY -> player.play();
+            case PAUSE -> player.pause();
+            case REWIND -> seekRelative(-30000);
+            case FORWARD -> seekRelative(30000);
+            case PREVIOUS -> adjacentProgramme(false);
+            case NEXT -> adjacentProgramme(true);
+            case CHANNEL_UP -> changeChannel(1);
+            case CHANNEL_DOWN -> changeChannel(-1);
+            case LAST_CHANNEL -> {
+                int previous = indexOfChannel(guideChannels, previousChannel);
+                if (previous >= 0) tuneChannel(guideChannels.optJSONObject(previous));
+            }
+            case LIVE -> { if (returnToLive != null && !switching) returnToLive.run(); }
+            case OPTIONS -> playbackOptions();
+            case AUDIO -> { closeMiniGuide(); playerView.showController(); chooseAudio(playerView); }
+            case CAPTIONS -> { closeMiniGuide(); playerView.showController(); chooseTracks(playerView, C.TRACK_TYPE_TEXT); }
+            case STOP -> { endPlayback(); showChannels(); }
+            case NONE, DEFAULT -> { }
+        }
+        return true;
+    }
+
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
+        if (handleRemoteOverride(event)) return true;
         int key = event.getKeyCode();
         boolean pressed = event.getAction() == KeyEvent.ACTION_DOWN;
         boolean first = pressed && event.getRepeatCount() == 0;
@@ -4445,10 +4974,10 @@ public final class MainActivity extends Activity {
         feedbackTarget = target;
         progress.removeCallbacks(dismissSeekFeedback);
         if (seekPreview == null) {
-            seekPreview = guideLabel("", TvTheme.CHANNEL, TvTheme.PRIMARY);
+            seekPreview = guideLabel("", TvTheme.CHANNEL, TvTheme.primary());
             seekPreview.setGravity(Gravity.CENTER);
             seekPreview.setAlpha(0);
-            seekPreview.setBackground(rounded(TvTheme.OVERLAY, 0));
+            seekPreview.setBackground(rounded(TvTheme.overlay(), 0));
             FrameLayout.LayoutParams bounds = new FrameLayout.LayoutParams(dp(100), dp(38),
                 Gravity.TOP | Gravity.CENTER_HORIZONTAL);
             bounds.topMargin = dp(22);
@@ -4597,7 +5126,7 @@ public final class MainActivity extends Activity {
             channelName = guideChannels.optJSONObject(index).optString("name");
         }
         queuedSeries = null;
-        if (player == null) openProgramme(entry, false, false, 0);
+        if (player == null) requestPlayback(entry, false, false, 0);
         else {
             if (guideVisible) returnToVideo();
             switchProgramme(entry, false, false, 0, "episode", android.os.SystemClock.elapsedRealtime());
@@ -4763,8 +5292,7 @@ public final class MainActivity extends Activity {
                 runOnUiThread(() -> {
                     if (revision != tuneRevision || !foreground) return;
                     if (next != null) tuneProgrammeStream(next, false, scheduledLive, position, revision, startedAt, reason);
-                    else stopWithPlaybackNotice("The next programme could not be loaded.",
-                        () -> openStudioStation(channel, channelName, true));
+                    else stopWithPlaybackNotice("The next programme could not be loaded.");
                 });
             });
         };
@@ -4796,7 +5324,6 @@ public final class MainActivity extends Activity {
             dialog.dismiss();
         }
         clearSeekFeedback();
-        showStartupPreview = false;
         startingLastChannel = false;
         if (!active) return;
         stopGuideBackdrop();
@@ -4837,6 +5364,7 @@ public final class MainActivity extends Activity {
         restartAction = null;
         restartPlayback = null;
         playerView = null;
+        refreshPlayerPalette = null;
         playbackRoot = null;
         videoFrame = null;
         guideLayer = null;
@@ -4878,6 +5406,13 @@ public final class MainActivity extends Activity {
     }
 
     @Override public void onBackPressed() {
+        if (startup != null && startup.failure != null) {
+            closeStartup();
+            viewGeneration++;
+            FrameLayout root = findViewById(android.R.id.content);
+            if (root.getChildCount() == 0) showWhatsOn();
+            return;
+        }
         closeStartup();
         if (player != null) {
             finishSeek(false);
@@ -4896,14 +5431,26 @@ public final class MainActivity extends Activity {
         foreground = true;
     }
 
+    @Override protected void onSaveInstanceState(Bundle state) {
+        super.onSaveInstanceState(state);
+        ReturnChannel previous = channelToResume();
+        if (previous == null || isFinishing()) return;
+        Bundle savedReturn = new Bundle();
+        savedReturn.putString("scope", previous.scope());
+        savedReturn.putString("id", previous.id());
+        savedReturn.putString("name", previous.name());
+        state.putBundle(RETURN_CHANNEL, savedReturn);
+    }
+
     @Override protected void onStop() {
+        if (!isFinishing()) returnChannel = channelToResume();
         foreground = false;
         super.onStop();
-        if (player != null) {
+        if (active || player != null || mpvPlayer != null) {
+            viewGeneration++;
             endPlayback();
-            if (!isFinishing()) showChannels();
+            if (returnChannel == null && !isFinishing()) showChannels();
         }
-        else if (active) { viewGeneration++; endPlayback(); }
     }
 
     @Override protected void onDestroy() {

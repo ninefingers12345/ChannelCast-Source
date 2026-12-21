@@ -218,3 +218,67 @@ button.channel-name .channel-logo {width:1.4rem;height:1.4rem;font-size:.65rem}
   .channel-row,.directory-columns {grid-template-columns:minmax(0,1fr) 4.1rem}
   .directory-columns span:nth-child(2),.channel-row .programme-count,.channel-row .channel-status {display:none}
 }
+/* ChannelCast TV palettes. Keep launcher branding colour independent of theme. */
+:root {
+  --background:#080f1c;--surface:#101c2e;--elevated:#1c2b40;--line:#344154;
+  --text:#f4f6f9;--muted:#a4adbb;--accent:#e0c99e;--primary:#c5a46d;
+  --on-primary:#080f1c;--brand-gold:#c5a46d;--error:#ffd0d2;
+  --midnight:var(--background);--deep:var(--surface);--slate:var(--elevated);
+  --steel:var(--line);--silver:var(--muted);--soft-white:var(--text);--gold:var(--primary);--light-gold:var(--accent);
+}
+:root[data-theme=white] {
+  color-scheme:light;--background:#f5f7fa;--surface:#fff;--elevated:#e7ebf0;--line:#ced7e1;
+  --text:#182336;--muted:#495769;--accent:#193f70;--primary:#315786;--on-primary:#fff;
+  --good:#146445;--error:#98282e;--brand-gold:#76591f;
+}
+:root[data-theme=grey] {
+  --background:#272a2e;--surface:#33373c;--elevated:#40454c;--line:#535c66;
+  --text:#f6f7f9;--muted:#d1d6dd;--accent:#eaf2ff;--primary:#ced7e4;
+}
+:root[data-theme=light-blue] {
+  color-scheme:light;--background:#d7ebfa;--surface:#eff8ff;--elevated:#c4dff1;--line:#a9cce4;
+  --text:#142c43;--muted:#375469;--accent:#123f70;--primary:#185987;--on-primary:#fff;
+  --good:#146445;--error:#98282e;--brand-gold:#76591f;
+}
+:root[data-theme=dark-blue] {
+  --background:#071b32;--surface:#0e2846;--elevated:#163a61;--line:#244d77;
+  --text:#f0f7ff;--muted:#b5cce4;--accent:#9bd8ff;--primary:#77c6ff;
+}
+:root[data-theme=dark-green] {
+  --background:#0b2019;--surface:#142d24;--elevated:#1d4032;--line:#305848;
+  --text:#effaf2;--muted:#b4d3c0;--accent:#b0f3ba;--primary:#8ce1a7;
+}
+:root[data-theme=purple] {
+  --background:#1e132c;--surface:#2d1c42;--elevated:#402858;--line:#53386f;
+  --text:#f7efff;--muted:#d3bde8;--accent:#eac7ff;--primary:#d3a2ff;
+}
+:root[data-theme=black] {
+  --background:#000;--surface:#111;--elevated:#202020;--line:#373737;
+  --text:#f6f6f6;--muted:#bfbfbf;--accent:#f1f1f1;--primary:#d7d7d7;
+}
+.sidebar-brand {display:flex;gap:.5rem;align-items:center}
+.sidebar-brand img {border-radius:.4rem;flex:none}
+.brand {color:var(--text)}
+.brand span {color:var(--brand-gold)}
+#channel-tabs [aria-pressed=true],.subnav [aria-pressed=true] {border-color:var(--accent);color:var(--text)}
+.channel-select:hover,.channel-select[aria-pressed=true],.library-choice:focus-within,.programme {background:var(--elevated)}
+.channel-logo {color:var(--text)}
+.primary,.programme.on-air,#schedule-week [aria-pressed=true] {background:var(--primary);color:var(--on-primary)}
+#status[data-tone=error] {color:var(--error);border-color:var(--error)}
+input:not([type=checkbox]),select,fieldset {border-color:var(--line)}
+.schedule-now-marker {border-color:var(--accent)}
+#auto-build-tab {margin-left:auto}
+#auto-build-tab:not([hidden]) + .primary {margin-left:0}
+.appearance-settings select {max-width:20rem}
+#setup-plan {margin-bottom:1rem}
+#setup-candidates {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,15rem),1fr));gap:.5rem 1rem}
+#setup-candidates fieldset {min-width:0;margin:0}
+#viewer-channel-order {max-height:22rem;overflow:auto;margin:.7rem 0;padding-right:.45rem}
+.preference-row,.weekly-slot {display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:.4rem;align-items:center}
+.weekly-slot {grid-template-columns:minmax(0,1fr) auto}
+.preference-row label {min-width:0}
+.preference-row span {overflow-wrap:anywhere}
+@media (max-width:720px) {
+  .app-header {flex-wrap:wrap}
+  #auto-build-tab {margin-left:0}
+}

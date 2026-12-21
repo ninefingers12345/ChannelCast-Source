@@ -22,6 +22,7 @@ final class DirectSchedule {
         final long duration, added;
         final int year, season, episode;
         volatile String summary = "";
+        volatile String reviewScores = "";
         String resolution = "";
         String tmdbId = "";
         Item(String id, String title, String series, String seriesTitle, String genres, String studio,
@@ -342,6 +343,15 @@ final class DirectSchedule {
     }
 
     static List<Item> rotate(List<Item> items, boolean tv, String order, long seed) {
+        return rotate(items, tv, order, seed, false);
+    }
+
+    static List<Item> rotateFullSchedule(List<Item> items, boolean tv, String order, long seed) {
+        return rotate(items, tv, order, seed, true);
+    }
+
+    private static List<Item> rotate(List<Item> items, boolean tv, String order, long seed, boolean complete) {
+        if (items.isEmpty()) return items;
         Random random = new Random(seed);
         if (order.equals("source")) return items;
         if (order.equals("chronological")) {
@@ -372,7 +382,17 @@ final class DirectSchedule {
             if (order.equals("sequential")) Collections.sort(queue, DirectSchedule::compareEpisodes);
             else Collections.shuffle(queue, random);
         }
-        List<Item> result = new ArrayList<>();
+        List<Item> result = new ArrayList<>(complete ? items.size() : rounds * queues.size());
+        if (complete) {
+            java.util.ArrayDeque<java.util.Iterator<Item>> active = new java.util.ArrayDeque<>();
+            for (List<Item> queue : queues) active.addLast(queue.iterator());
+            while (!active.isEmpty()) {
+                java.util.Iterator<Item> queue = active.removeFirst();
+                result.add(queue.next());
+                if (queue.hasNext()) active.addLast(queue);
+            }
+            return result;
+        }
         for (int round = 0; round < rounds; round++)
             for (List<Item> queue : queues) result.add(queue.get(round % queue.size()));
         return result;

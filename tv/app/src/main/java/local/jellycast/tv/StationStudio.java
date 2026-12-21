@@ -121,13 +121,13 @@ final class StationStudio extends Dialog {
         GradientDrawable shape = new GradientDrawable();
         shape.setColor(color);
         shape.setCornerRadius(dp(10));
-        shape.setStroke(dp(focus ? 3 : 1), focus ? TvTheme.ACCENT : TvTheme.DIVIDER);
+        shape.setStroke(dp(focus ? 3 : 1), focus ? TvTheme.accent() : TvTheme.selection());
         return shape;
     }
 
     private StateListDrawable states(int color) {
         StateListDrawable draw = new StateListDrawable();
-        draw.addState(new int[]{android.R.attr.state_focused}, surface(TvTheme.SELECTED, true));
+        draw.addState(new int[]{android.R.attr.state_focused}, surface(TvTheme.selection(), true));
         draw.addState(new int[]{}, surface(color, false));
         return draw;
     }
@@ -142,13 +142,15 @@ final class StationStudio extends Dialog {
         generation++;
         back = previous;
         LinearLayout root = column();
-        root.setBackgroundColor(TvTheme.BACKGROUND);
+        root.setBackgroundColor(TvTheme.background());
         root.setPadding(dp(34), dp(20), dp(34), dp(15));
-        root.addView(text("ChannelCast  /  " + section, 14, TvTheme.ACCENT));
-        TextView heading = text(title, 32, TvTheme.PRIMARY);
+        TextView brand = text("", 14, TvTheme.secondary());
+        TvTheme.setWordmark(brand, "  /  " + section);
+        root.addView(brand);
+        TextView heading = text(title, 32, TvTheme.primary());
         heading.setPadding(0, dp(4), 0, dp(4));
         root.addView(heading);
-        if (!subtitle.isEmpty()) root.addView(text(subtitle, 15, TvTheme.SECONDARY));
+        if (!subtitle.isEmpty()) root.addView(text(subtitle, 15, TvTheme.secondary()));
         ScrollView scroll = new ScrollView(getContext());
         scroll.setFocusable(false);
         body = column();
@@ -163,7 +165,7 @@ final class StationStudio extends Dialog {
             columns.addView(actionPanel, new LinearLayout.LayoutParams(dp(230), -1));
             root.addView(columns, new LinearLayout.LayoutParams(-1, 0, 1));
         } else root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
-        status = text("", 14, TvTheme.SECONDARY);
+        status = text("", 14, TvTheme.secondary());
         status.setVisibility(View.GONE);
         root.addView(status);
         setContentView(root);
@@ -201,8 +203,8 @@ final class StationStudio extends Dialog {
         button.setAllCaps(false);
         button.setText(name);
         button.setTextSize(14);
-        button.setTextColor(TvTheme.PRIMARY);
-        button.setBackground(states(primary ? 0xff164b80 : TvTheme.TILE));
+        button.setTextColor(TvTheme.primary());
+        button.setBackground(states(primary ? (TvTheme.current() == TvTheme.Preset.ORIGINAL ? 0xff164b80 : TvTheme.selection()) : TvTheme.tile()));
         button.setPadding(dp(12), 0, dp(12), 0);
         button.setOnClickListener(view -> { if (!saving) run.run(); });
         LinearLayout.LayoutParams size = new LinearLayout.LayoutParams(parent.getOrientation() == LinearLayout.HORIZONTAL ? -2 : -1, dp(38));
@@ -221,7 +223,7 @@ final class StationStudio extends Dialog {
         view.setContentDescription(name);
         view.setOnClickListener(tile -> { if (!saving) run.run(); });
         FrameLayout visual = new FrameLayout(getContext());
-        TextView mark = text(icon, 25, TvTheme.ACCENT);
+        TextView mark = text(icon, 25, TvTheme.accent());
         mark.setGravity(poster.isEmpty() ? Gravity.START | Gravity.CENTER_VERTICAL : Gravity.CENTER);
         visual.addView(mark, new FrameLayout.LayoutParams(-1, -1));
         if (!poster.isEmpty()) {
@@ -232,12 +234,12 @@ final class StationStudio extends Dialog {
         }
         if (!icon.isEmpty() || !poster.isEmpty())
             view.addView(visual, new LinearLayout.LayoutParams(-1, poster.isEmpty() ? dp(30) : 0, poster.isEmpty() ? 0 : 1));
-        TextView label = text(name, 16, TvTheme.PRIMARY);
+        TextView label = text(name, 16, TvTheme.primary());
         label.setMaxLines(2);
         label.setEllipsize(android.text.TextUtils.TruncateAt.END);
         view.addView(label);
         if (!description.isEmpty()) {
-            TextView detail = text(description, 12, TvTheme.SECONDARY);
+            TextView detail = text(description, 12, TvTheme.secondary());
             detail.setMaxLines(description.contains("\n") ? 5 : 2);
             view.addView(detail);
         }
@@ -266,10 +268,10 @@ final class StationStudio extends Dialog {
     }
 
     private void landing() {
-        screen("Channel Builder", "Build Your Own Channel",
+        screen("Channel Builder", "Build a channel",
             "Turn your favourite movies and television shows into personalised channels that are always playing.", this::dismiss);
         if (guide == null) {
-            body.addView(text("Stations on this connection are managed in the ChannelCast web portal.", 17, TvTheme.SECONDARY));
+            body.addView(text("Stations on this connection are managed in the ChannelCast web portal.", 17, TvTheme.secondary()));
             button(body, "Return to TV", false, this::dismiss).requestFocus();
             return;
         }
@@ -283,7 +285,7 @@ final class StationStudio extends Dialog {
             LinearLayout cards = row(body);
             for (int col = 0; col < 3 && i < titles.length; col++, i++) {
                 int index = i;
-                View tile = card(cards, "", titles[i], details[i], TvTheme.SURFACE, 108, "", () -> {
+                View tile = card(cards, "", titles[i], details[i], TvTheme.surface(), 108, "", () -> {
                     focused = titles[index];
                     actions[index].run();
                 });
@@ -292,12 +294,12 @@ final class StationStudio extends Dialog {
         }
         LinearLayout footer = row(body);
         button(footer, "Audio stations", false, () -> unavailable("Audio stations", "The station catalogue currently supports movies and television programmes."));
-        Button manage = button(footer, "Manage existing stations", false, this::manage);
-        if (focused.equals("Manage existing stations")) manage.requestFocus();
+        Button manage = button(footer, "Manage created channels", false, this::manage);
+        if (focused.equals("Manage created channels")) manage.requestFocus();
     }
 
     private void unavailable(String name, String explanation) {
-        screen("Station Builder", name, explanation, this::landing);
+        screen("Channel Builder", name, explanation, this::landing);
         button(body, "Back to Channel Builder", false, this::landing).requestFocus();
     }
 
@@ -396,17 +398,17 @@ final class StationStudio extends Dialog {
                         tile.setPadding(dp(5), dp(5), dp(5), dp(5));
                         ImageView poster = new ImageView(getContext());
                         poster.setScaleType(ImageView.ScaleType.FIT_CENTER);
-                        poster.setBackgroundColor(TvTheme.BACKGROUND);
+                        poster.setBackgroundColor(TvTheme.background());
                         tile.addView(poster, -1, dp(138));
-                        TextView name = text("", 14, TvTheme.PRIMARY);
+                        TextView name = text("", 14, TvTheme.primary());
                         name.setSingleLine(true);
                         name.setEllipsize(android.text.TextUtils.TruncateAt.END);
                         tile.addView(name);
-                        tile.addView(text("", 12, TvTheme.SECONDARY));
+                        tile.addView(text("", 12, TvTheme.secondary()));
                     }
                     JSONObject entry = getItem(index);
                     boolean checked = selected.containsKey(entry.optString("key"));
-                    tile.setBackground(states(checked ? TvTheme.SELECTED : TvTheme.TILE));
+                    tile.setBackground(states(checked ? TvTheme.selection() : TvTheme.tile()));
                     ImageView poster = (ImageView)tile.getChildAt(0);
                     String id = entry.optString("artId");
                     if (!id.equals(poster.getTag())) {
@@ -436,14 +438,14 @@ final class StationStudio extends Dialog {
     }
 
     private EditText field(String label, String value, int kind) {
-        body.addView(text(label, 13, TvTheme.SECONDARY));
+        body.addView(text(label, 13, TvTheme.secondary()));
         EditText input = new EditText(getContext());
         input.setSingleLine();
         input.setInputType(kind);
         input.setText(value);
-        input.setTextColor(TvTheme.PRIMARY);
+        input.setTextColor(TvTheme.primary());
         input.setPadding(dp(10), 0, dp(10), 0);
-        input.setBackground(states(TvTheme.SURFACE));
+        input.setBackground(states(TvTheme.surface()));
         body.addView(input, new LinearLayout.LayoutParams(-1, dp(42)));
         return input;
     }
@@ -489,7 +491,7 @@ final class StationStudio extends Dialog {
                 JSONObject item = choices.optJSONObject(i);
                 if (!group.equals(item.optString("group"))) {
                     group = item.optString("group");
-                    body.addView(text(group, 19, TvTheme.NOW_PLAYING));
+                    body.addView(text(group, 19, TvTheme.focus()));
                     column = 0;
                 }
                 if (column++ % 2 == 0) cards = row(body);
@@ -648,10 +650,10 @@ final class StationStudio extends Dialog {
     private void showSummary(LinearLayout parent, JSONObject summary) {
         long minutes = summary.optLong("duration") / 60000;
         parent.addView(text(summary.optInt("movies") + " movies  ·  " + summary.optInt("series") + " series  ·  " +
-            summary.optInt("episodes") + " episodes\n" + minutes / 60 + " h " + minutes % 60 + " min of programming", 19, TvTheme.PRIMARY));
+            summary.optInt("episodes") + " episodes\n" + minutes / 60 + " h " + minutes % 60 + " min of programming", 19, TvTheme.primary()));
         JSONArray samples = DirectProvider.array(summary, "sample");
         for (int i = 0; i < samples.length(); i++) {
-            TextView sample = text(samples.optString(i), 14, TvTheme.SECONDARY);
+            TextView sample = text(samples.optString(i), 14, TvTheme.secondary());
             sample.setPadding(0, dp(4), 0, 0);
             parent.addView(sample);
         }
@@ -668,7 +670,7 @@ final class StationStudio extends Dialog {
 
     private void complete(String id, JSONObject definition) {
         String name = definition.optString("name");
-        screen("Station Builder", "Your station is ready", name + " is scheduled and available in the programme guide.", this::landing);
+        screen("Channel Builder", "Your station is ready", name + " is scheduled and available in the programme guide.", this::landing);
         LinearLayout options = row(body);
         button(options, "Watch station now", true, () -> { dismiss(); activity.openStudioStation(id, name, true); }).requestFocus();
         button(options, "View in programme guide", false, () -> { dismiss(); activity.openStudioStation(id, name, false); });
@@ -677,8 +679,9 @@ final class StationStudio extends Dialog {
     }
 
     private void manage() {
-        focused = "Manage existing stations";
-        screen("Station Builder", "Manage existing stations", "Custom stations on this connection.", entryPage == 2 ? this::dismiss : this::landing);
+        focused = "Manage created channels";
+        Runnable previous = entryPage == 2 ? this::dismiss : this::landing;
+        screen("Channel Builder", "Manage created channels", "Channels you created on this connection.", previous);
         load("Loading stations…", guide::customDirectory, entries -> {
             LinearLayout cards = null;
             for (int i = 0; i < entries.length(); i++) {
@@ -693,8 +696,8 @@ final class StationStudio extends Dialog {
                     rule.optInt("artStyle") == 0 ? summary.optString("artId") : "", () -> manageOne(id, rule));
                 if (i == 0) tile.requestFocus();
             }
-            if (entries.length() == 0) notice("You have no custom stations yet.");
-            button(body, "Back to Channel Builder", false, this::landing);
+            if (entries.length() == 0) notice("You have no created channels yet.");
+            button(body, entryPage == 2 ? "Back to Channel management" : "Back to Channel Builder", false, previous);
         });
     }
 
@@ -717,7 +720,8 @@ final class StationStudio extends Dialog {
             browse();
         });
         if (mode.equals("filter")) button(body, "Edit filters", false, () -> metadata(id, definition));
-        if (mode.equals("playlist")) button(body, "Reload playlist contents", false, () ->
+        if (mode.equals("playlist") && !definition.optString("playlist").isEmpty())
+            button(body, "Reload playlist contents", false, () ->
             load("Reloading playlist…", () -> guide.provider.videoPlaylistItems(definition.optString("playlist")), ids -> {
                 put(definition, "selected", new JSONArray(ids));
                 preview(id, definition, () -> manageOne(id, definition), false);

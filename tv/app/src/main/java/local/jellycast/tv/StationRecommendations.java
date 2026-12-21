@@ -20,6 +20,7 @@ final class StationRecommendations {
     private static final String COLLECTION = "Based on your collections";
     private static final String SMART = "Dynamic recommendations";
     private static final String FRANCHISE = "Film series";
+    private static final String CATEGORY = "Top categories";
     private static final int LIMIT = 180;
 
     private static final class Candidate {
@@ -138,10 +139,13 @@ final class StationRecommendations {
                 continue;
             }
             boolean seasonal = DirectSchedule.activeSeason(channel.category, date);
-            if (!seasonal && !channel.category.equals("Playlist") && !channel.category.equals("Collection")) continue;
+            boolean category = "Categories".equals(channel.category);
+            if (!category && !seasonal && !channel.category.equals("Playlist") && !channel.category.equals("Collection")) continue;
             String id = "source:" + row.getKey();
-            Candidate candidate = new Candidate(id, seasonal ? SMART : COLLECTION, channel.name,
-                seasonal ? "Seasonal programmes already available in your library." : "Uses an existing playlist or collection.",
+            String group = category ? CATEGORY : seasonal ? SMART : COLLECTION;
+            String reason = category ? "Uses titles in this generated category." : seasonal ?
+                "Seasonal programmes already available in your library." : "Uses an existing playlist or collection.";
+            Candidate candidate = new Candidate(id, group, channel.name, reason,
                 "playlist", DirectProvider.json("mode", "playlist", "order", "source"));
             candidate.sourceOrder = new JSONArray();
             for (DirectSchedule.Item item : channel.lineup) {
@@ -154,9 +158,20 @@ final class StationRecommendations {
             choices.put(id, candidate);
         }
         List<Candidate> ranked = new ArrayList<>(choices.values());
-        Collections.sort(ranked, (left, right) -> Double.compare(right.score(), left.score()));
+        Collections.sort(ranked, (left, right) -> {
+            if (CATEGORY.equals(left.group) != CATEGORY.equals(right.group))
+                return CATEGORY.equals(left.group) ? -1 : 1;
+            if (CATEGORY.equals(left.group)) {
+                int breadth = Integer.compare(right.films + right.series.cardinality(), left.films + left.series.cardinality());
+                if (breadth != 0) return breadth;
+                int runtime = Long.compare(right.duration, left.duration);
+                if (runtime != 0) return runtime;
+                return String.CASE_INSENSITIVE_ORDER.compare(left.name, right.name);
+            }
+            return Double.compare(right.score(), left.score());
+        });
         JSONArray result = new JSONArray();
-        for (String group : new String[]{FRANCHISE, LIBRARY, TELEVISION, COLLECTION, SMART}) {
+        for (String group : new String[]{CATEGORY, FRANCHISE, LIBRARY, TELEVISION, COLLECTION, SMART}) {
             int count = 0;
             for (Candidate item : ranked) {
                 if (!item.group.equals(group) || !item.enough() || hiddenSuggestions.contains(item.id) ||

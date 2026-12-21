@@ -1,4 +1,15 @@
 const find = id => document.getElementById(id);
+const themePicker = find('portal-theme');
+function applyTheme(value) {
+    if (![...themePicker.options].some(option => option.value === value)) value = 'original';
+    document.documentElement.dataset.theme = value;
+    themePicker.value = value;
+}
+try { applyTheme(localStorage.getItem('channelcast-portal-theme')); } catch { applyTheme('original'); }
+themePicker.addEventListener('change', () => {
+    applyTheme(themePicker.value);
+    try { localStorage.setItem('channelcast-portal-theme', themePicker.value); } catch {}
+});
 const status = (message, tone = 'info') => {
     find('status').textContent = message;
     find('status').dataset.tone = tone;
@@ -81,6 +92,8 @@ async function channels() {
 function channelCategory(row) {
     if (row.source?.[0] === 'plex-playlist') return 'Plex playlist';
     if (row.source?.[3] === 'station') return 'TV network';
+    if (row.source?.[3] === 'recent') return 'Smart channels';
+    if (row.source?.[3] === 'collection') return 'Collection';
     if (row.source?.[2]) return row.source[2];
     return 'Custom';
 }
@@ -88,10 +101,12 @@ function channelCategory(row) {
 function matchingChannels() {
     const search = find('channel-search').value.trim().toLowerCase();
     const enabled = find('channel-filter').value;
+    const origin = find('channel-origin').value;
     const category = find('channel-category').value;
     const order = find('channel-sort').value;
     return channelRows.filter(row => (!search || row.name.toLowerCase().includes(search)) &&
-        (!enabled || row.enabled === (enabled === 'on')) && (!category || channelCategory(row) === category))
+        (!enabled || row.enabled === (enabled === 'on')) && (!origin || Boolean(row.source) === (origin === 'generated')) &&
+        (!category || channelCategory(row) === category))
         .sort((a, b) => order === 'number' ? a.number - b.number :
             order === 'programmes' ? (b.programmes ?? 0) - (a.programmes ?? 0) || a.name.localeCompare(b.name) :
                 a.name.localeCompare(b.name));
@@ -209,9 +224,11 @@ function selectDetail(active) {
         find(tab + '-detail-tab').setAttribute('aria-pressed', String(active === tab));
     }
     find('channel-overview').hidden = active !== 'overview';
+    find('rename-channel').hidden = active !== 'overview';
     find('channel-rules').hidden = !['lineup','scheduling'].includes(active);
     find('channel-content-fields').hidden = active !== 'lineup';
     find('channel-scheduling-fields').hidden = active !== 'scheduling';
+    if (active === 'scheduling') showWeekly().catch(error => status(error.message, 'error'));
     find('channel-art').hidden = active !== 'art';
     find('channel-access-panel').hidden = active !== 'access';
     find('channel-stats').hidden = active !== 'stats';
@@ -231,6 +248,7 @@ function selectDetail(active) {
     }
     if (active === 'overview') {
         const row = channelRows.find(channel => channel.id === find('channels').value);
+        if (row) find('rename-channel').elements.name.value = row.name;
         if (row) valuesList('channel-overview', [['Channel number', row.number], ['Category', channelCategory(row)],
             ['Status', row.enabled ? 'Enabled' : 'Disabled'], ['Programmes', row.programmes ?? 'Unavailable'],
             ['Current programme', row.current ?? 'None']]);
@@ -284,6 +302,7 @@ async function refreshChannelView() {
     draftModified = false;
     draft = [];
     find('lineup-start').textContent = '';
+    find('planned-lineups').replaceChildren();
     find('refresh-lineup-source').hidden = true;
     renderLineup();
     if (!id) return;
@@ -299,13 +318,17 @@ async function refreshChannelView() {
         const refresh = find('refresh-lineup-source');
         refresh.hidden = !lineup.source;
         refresh.textContent = lineup.source?.[0] === 'plex-playlist' ? 'Refresh from Plex playlist' :
-            lineup.source?.[3] === 'station' ? 'Refresh from TV station' : 'Refresh from genre';
+            lineup.source?.[3] === 'station' ? 'Refresh from TV station' : lineup.source?.[3] === 'recent' ? 'Refresh recently added titles' :
+            lineup.source?.[3] === 'collection' ? 'Refresh from collection' : 'Refresh from genre';
         const form = find('channel-rules');
         form.elements.repeat.value = lineup.repeat ? 'repeat' : 'once';
         form.elements.startsAt.value = '';
-        find('lineup-start').textContent = lineup.startsAt > Date.now()
-            ? 'Planned lineup starts ' + new Date(lineup.startsAt).toLocaleString() + '.'
-            : 'Leave the start time blank to use the next programme boundary.';
+        form.elements.startMode.value = 'boundary';
+        form.elements.startsAt.required = false;
+        find('lineup-start').textContent = 'Times use this browser’s local time zone. Exact starts can end the current programme early.';
+        find('planned-lineups').replaceChildren(...(lineup.planned ?? []).map(change =>
+            node('li', new Date(change.startsAt).toLocaleString() + ' · ' + change.programmes +
+                ' programmes · ' + (change.repeat ? 'Repeats' : 'Plays once'))));
         channelRules();
         renderLineup();
     } catch (error) {
@@ -568,6 +591,11 @@ async function refreshViewers(selectedName = find('viewer-grant-name').value) {
         list.append(row);
     }
     find('viewer-list').replaceChildren(viewers.length ? list : 'No user accounts yet.');
+    const preferencesUser = find('viewer-preferences-name');
+    const preferenceName = preferencesUser.value || selectedName;
+    options(preferencesUser, viewers.map(row => ({ id: row.name, label: row.name })), 'label');
+    if (viewers.some(row => row.name === preferenceName)) preferencesUser.value = preferenceName;
+    await refreshSharedPreferences();
     const viewerSelect = find('viewer-grant-name');
     viewerSelect.replaceChildren(...viewers.map(viewer => new Option(viewer.name, viewer.name)));
     if (viewers.some(viewer => viewer.name === selectedName)) viewerSelect.value = selectedName;
@@ -592,7 +620,8 @@ function switchTab(view, keepDraft = false) {
         if (tab !== 'create') find(tab + '-tab').setAttribute('aria-pressed', String(tab === active || tab === 'view' && active === 'create'));
     }
     find('create-tab').hidden = active !== 'view';
-    find('page-title').textContent = {view:'Channels',create:addingToLineup ? 'Add programmes' : 'Create channel',
+    find('auto-build-tab').hidden = active !== 'view';
+    find('page-title').textContent = {view:'Channels',create:addingToLineup ? 'Add programmes' : 'Channel Builder',
         schedule:'TV guide',activity:'Activity',viewers:'Users',dashboard:'Dashboard',media:'Media library',
         servers:'Media servers',settings:'Settings'}[active];
     if (['dashboard','servers','settings'].includes(active)) refreshDashboard();
@@ -921,7 +950,7 @@ find('clear-selection').addEventListener('click', action(async () => {
     selectionCount();
     for (const input of find('items').querySelectorAll('input')) input.checked = false;
 }));
-for (const id of ['channel-search','channel-sort','channel-filter','channel-category']) {
+for (const id of ['channel-search','channel-sort','channel-filter','channel-origin','channel-category']) {
     find(id).addEventListener('input', () => { channelPage = 0; renderDirectory(); });
 }
 find('channel-prev').onclick = () => { channelPage--; renderDirectory(); };
@@ -973,6 +1002,80 @@ for (const mode of ['manual','genre','playlist']) find(mode + '-method').addEven
 find('activity-tab').addEventListener('click', () => switchTab('activity'));
 find('viewers-tab').addEventListener('click', () => switchTab('viewers'));
 find('manage-viewers').addEventListener('click', () => switchTab('viewers'));
+let sharedPreferences;
+let preferencesRevision = 0;
+async function refreshSharedPreferences() {
+    const revision = ++preferencesRevision;
+    const name = find('viewer-preferences-name').value;
+    sharedPreferences = null;
+    renderSharedPreferences();
+    if (!name) return;
+    const saved = await api('/accounts/' + name + '/channel-preferences');
+    if (revision !== preferencesRevision) return;
+    const denied = new Set(viewers.find(viewer => viewer.name === name)?.removedChannels ?? []);
+    const available = channelRows.filter(row => row.enabled && !denied.has(row.id))
+        .sort((a,b) => a.name.localeCompare(b.name));
+    const index = new Map(available.map(row => [row.id, row]));
+    const order = (saved.order ?? []).map(id => index.get(id)).filter(Boolean);
+    const ordered = new Set(order.map(row => row.id));
+    sharedPreferences = { name, available, rows: [...order, ...available.filter(row => !ordered.has(row.id))],
+        favourites: new Set(saved.favourites ?? []), custom: Boolean(saved.order?.length) };
+    renderSharedPreferences();
+}
+
+function renderSharedPreferences(focusId, direction) {
+    const list = find('viewer-channel-order');
+    list.replaceChildren();
+    const state = sharedPreferences;
+    find('viewer-preferences-save').disabled = !state?.rows.length;
+    find('viewer-order-reset').disabled = !state?.custom;
+    if (!state) return;
+    state.rows.forEach((row, index) => {
+        const line = node('li', '', 'preference-row');
+        const label = node('label', '', 'check');
+        const favourite = node('input');
+        favourite.type = 'checkbox';
+        favourite.checked = state.favourites.has(row.id);
+        favourite.addEventListener('change', () => {
+            if (favourite.checked) state.favourites.add(row.id);
+            else state.favourites.delete(row.id);
+        });
+        label.append(favourite, node('span', row.name));
+        favourite.setAttribute('aria-label', 'Favourite ' + row.name);
+        line.append(label);
+        for (const [delta, text] of [[-1,'Up'], [1,'Down']]) {
+            const button = node('button',text);
+            button.type = 'button';
+            button.disabled = index + delta < 0 || index + delta >= state.rows.length;
+            button.setAttribute('aria-label', 'Move ' + row.name + ' ' + text.toLowerCase());
+            button.addEventListener('click', () => {
+                [state.rows[index], state.rows[index + delta]] = [state.rows[index + delta], state.rows[index]];
+                state.custom = true;
+                renderSharedPreferences(row.id, delta);
+            });
+            line.append(button);
+            if (focusId === row.id && (direction === delta && !button.disabled || direction !== delta && !line.contains(document.activeElement))) {
+                queueMicrotask(() => { if (line.isConnected && !button.disabled) button.focus(); });
+            }
+        }
+        list.append(line);
+    });
+}
+find('viewer-preferences-name').addEventListener('change', action(refreshSharedPreferences));
+find('viewer-order-reset').addEventListener('click', () => {
+    if (!sharedPreferences) return;
+    sharedPreferences.rows = [...sharedPreferences.available];
+    sharedPreferences.custom = false;
+    renderSharedPreferences();
+});
+find('viewer-preferences').addEventListener('submit', action(async () => {
+    const state = sharedPreferences;
+    if (!state) return;
+    await api('/accounts/' + state.name + '/channel-preferences', {
+        favourites: [...state.favourites], order: state.custom ? state.rows.map(row => row.id) : [],
+    }, 'PUT');
+    status('Shared channel preferences saved.');
+}));
 find('viewer-grant-name').addEventListener('change', syncViewerGrant);
 find('viewer-grant-channel').addEventListener('change', syncViewerGrant);
 find('open-channel-schedule').addEventListener('click', event => {
@@ -1084,14 +1187,64 @@ find('remove-thumbnail').addEventListener('click', action(async () => {
     }
     status('Thumbnail removed.');
 }));
+const weekdays = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+async function showWeekly() {
+    const id = find('channels').value;
+    const list = find('weekly-slots');
+    list.replaceChildren();
+    if (!id) return;
+    const slots = await api('/channels/' + id + '/weekly');
+    if (find('channels').value !== id) return;
+    list.replaceChildren(...slots.map(slot => {
+        const time = new Date(slot.minute * 60000).toISOString().slice(11,16);
+        const label = weekdays[slot.weekday] + ' ' + time + ' UTC · ' + slot.programmes + ' programmes';
+        const row = node('li', '', 'weekly-slot');
+        const remove = node('button', 'Remove');
+        remove.type = 'button';
+        remove.setAttribute('aria-label', 'Remove ' + label);
+        remove.addEventListener('click', action(async () => {
+            await api('/channels/' + id + '/weekly/' + slot.id, undefined, 'DELETE');
+            await showWeekly();
+            status('Weekly slot removed.');
+        }));
+        row.append(node('span', label), remove);
+        return row;
+    }));
+    if (!slots.length) list.append(node('li', 'No weekly slots.'));
+}
+find('weekly-add').addEventListener('click', action(async () => {
+    const id = draftId;
+    if (!id || id !== find('channels').value || !draft.length) throw new Error('Choose a channel with a lineup.');
+    const time = find('weekly-time').value;
+    if (!/^\d{2}:\d{2}$/.test(time)) throw new Error('Enter a weekly start time in UTC.');
+    const [hours, minutes] = time.split(':').map(Number);
+    await api('/channels/' + id + '/weekly', { weekday: Number(find('weekly-day').value),
+        minute: hours * 60 + minutes, lineup: draft });
+    await showWeekly();
+    status('Weekly slot added.');
+}));
+
+find('rename-channel').addEventListener('submit', action(async event => {
+    const id = find('channels').value;
+    if (!id) return;
+    await api('/channels/' + id + '/options', { name: event.currentTarget.elements.name.value });
+    await channels();
+    selectDetail('overview');
+    status('Channel renamed.');
+}));
+find('channel-rules').elements.startMode.addEventListener('change', event => {
+    find('channel-rules').elements.startsAt.required = event.target.value === 'exact';
+});
 find('channel-rules').addEventListener('submit', action(async event => {
     const id = draftId;
     if (!id || id !== find('channels').value) throw new Error('Select a channel to edit.');
     const form = new FormData(event.currentTarget);
     const starts = form.get('startsAt');
     const order = form.get('order');
+    if (form.get('startMode') === 'boundary' && find('planned-lineups').childElementCount &&
+        !window.confirm('Replace the upcoming lineup changes with this schedule?')) return;
     const result = await api('/channels/' + id + '/lineup', { lineup: draft, repeat: form.get('repeat') === 'repeat',
-        startsAt: starts ? new Date(starts).getTime() : undefined,
+        startsAt: starts ? new Date(starts).getTime() : undefined, startMode: form.get('startMode'),
         rules: { episodesPerRun: Number(form.get('episodesPerRun')),
             randomEpisodes: order === 'shuffle', preserveOrder: order === 'manual' },
     });
@@ -1449,18 +1602,25 @@ find('select-matches').onclick = action(async event => {
     } finally { button.disabled = false; }
 });
 const setupForm = find('library-setup-form');
-const selectedLibraries = () => [...setupForm.querySelectorAll('input:checked')].map(input => input.value);
+const selectedLibraries = () => [...find('setup-libraries').querySelectorAll('input:checked')].map(input => input.value);
+let setupPlan;
 
 function updateSetupCount() {
     const count = selectedLibraries().length;
     find('setup-count').textContent = count + (count === 1 ? ' library selected' : ' libraries selected');
-    find('confirm-library-setup').disabled = count === 0;
+    find('confirm-library-setup').disabled = setupPlan
+        ? !find('setup-candidates').querySelector('input:checked') : count === 0;
 }
 
 function showLibrarySetup(open) {
     find('library-setup').hidden = !open;
     find('workspace').hidden = open;
     find('channel-tabs').hidden = open;
+    find('auto-build-tab').hidden = open;
+    setupPlan = null;
+    find('setup-plan').hidden = true;
+    find('scan-libraries-again').hidden = true;
+    find('confirm-library-setup').textContent = 'Scan libraries';
     if (!open) {
         switchTab(activePage, true);
         return;
@@ -1488,13 +1648,31 @@ function showLibrarySetup(open) {
     (find('setup-libraries').querySelector('input') ?? find('close-library-setup')).focus();
 }
 
-setupForm.addEventListener('change', updateSetupCount);
-find('open-library-setup').addEventListener('click', action(async () => {
+setupForm.addEventListener('change', event => {
+    if (find('setup-libraries').contains(event.target)) {
+        setupPlan = null;
+        find('setup-plan').hidden = true;
+        find('scan-libraries-again').hidden = true;
+        find('confirm-library-setup').textContent = 'Scan libraries';
+    }
+    updateSetupCount();
+});
+const openAutoBuild = action(async () => {
     setLibraries(await api('/libraries'));
     showLibrarySetup(true);
     status('Choose the libraries to use for automatic channels.');
-}));
+});
+find('open-library-setup').addEventListener('click', openAutoBuild);
+find('auto-build-tab').addEventListener('click', openAutoBuild);
 find('close-library-setup').addEventListener('click', () => showLibrarySetup(false));
+find('scan-libraries-again').addEventListener('click', () => {
+    setupPlan = null;
+    find('setup-plan').hidden = true;
+    find('scan-libraries-again').hidden = true;
+    find('confirm-library-setup').textContent = 'Scan libraries';
+    updateSetupCount();
+    setupForm.requestSubmit();
+});
 setupForm.addEventListener('submit', action(async () => {
     const selection = selectedLibraries();
     if (!selection.length) return;
@@ -1504,7 +1682,37 @@ setupForm.addEventListener('submit', action(async () => {
     submit.disabled = choices.disabled = close.disabled = true;
     status('Reading library metadata and building channels…');
     try {
-        const result = await api('/setup/channels', { libraries: selection });
+        if (!setupPlan) {
+            const plan = await api('/setup/channels', { libraries: selection, preview: true });
+            setupPlan = plan;
+            const list = find('setup-candidates');
+            list.replaceChildren();
+            for (const category of ['Smart channels', 'Film genres', 'TV genres', 'Plex playlists', 'Collections', 'Networks']) {
+                const entries = plan.channels.filter(row => row.category === category);
+                if (!entries.length) continue;
+                const group = node('fieldset');
+                group.append(node('legend', category));
+                for (const entry of entries) {
+                    const choice = node('label', '', 'check');
+                    const input = node('input');
+                    input.type = 'checkbox';
+                    input.value = entry.key;
+                    input.checked = entry.selected;
+                    choice.append(input, node('span', entry.name + ' · ' + entry.titles +
+                        (category === 'Plex playlists' ? ' titles' : entry.films ? ' films' : ' TV series')));
+                    group.append(choice);
+                }
+                list.append(group);
+            }
+            find('setup-plan').hidden = false;
+            find('scan-libraries-again').hidden = false;
+            submit.textContent = 'Build selected channels';
+            status('Review your suggested channels before creating them.' +
+                (plan.unavailable.length ? ' Some linked lists were unavailable for ' + plan.unavailable.join(', ') + '.' : ''));
+            return;
+        }
+        const keys = [...find('setup-candidates').querySelectorAll('input:checked')].map(input => input.value);
+        const result = await api('/setup/channels', { plan: setupPlan.id, keys });
         configuredLibraries = [...new Set([...configuredLibraries, ...selection])];
         find('libraries').value = selection[0];
         showLibrarySetup(false);
@@ -1515,7 +1723,7 @@ setupForm.addEventListener('submit', action(async () => {
             result.existing + ' channels already existed.' + empty);
     } finally {
         choices.disabled = close.disabled = false;
-        submit.disabled = selectedLibraries().length === 0;
+        updateSetupCount();
     }
 }));
 
