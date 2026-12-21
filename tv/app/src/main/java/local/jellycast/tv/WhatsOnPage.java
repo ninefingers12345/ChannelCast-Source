@@ -44,7 +44,9 @@ final class WhatsOnPage extends Dialog {
     private LinearLayout applicationRow;
     private View featured;
     private ImageView backdrop;
-    private ScrollView pageScroll, expanded;
+    private ScrollView pageScroll;
+    private LinearLayout expanded;
+    private boolean closingDetails, consumedDetailsDown;
     private FrameLayout banner;
     private LinearLayout spotlight;
     private ProgrammeCard expandedCard;
@@ -374,42 +376,63 @@ final class WhatsOnPage extends Dialog {
     private void showProgrammeDetails(ProgrammeCard card) {
         JSONObject entry = card.item.entry;
         if (expanded != null) return;
-        ScrollView scroll = new ScrollView(getContext());
-        expanded = scroll;
+        LinearLayout overlay = new LinearLayout(getContext());
+        expanded = overlay;
         expandedCard = card;
-        scroll.setFocusableInTouchMode(true);
+        overlay.setOrientation(LinearLayout.HORIZONTAL);
+        overlay.setFocusableInTouchMode(true);
+        overlay.setBackground(TvTheme.panel(getContext(), TvTheme.tint(TvTheme.background(), 0xe2), 0, 10));
+        overlay.setPadding(dp(16), dp(10), dp(16), dp(10));
         LinearLayout content = new LinearLayout(getContext());
         content.setOrientation(LinearLayout.VERTICAL);
-        content.setPadding(0, 0, dp(22), dp(12));
-        scroll.addView(content);
-        FrameLayout.LayoutParams panel = new FrameLayout.LayoutParams(
-            Math.min(dp(540), Math.round(banner.getWidth() * 0.56f)), -1, Gravity.START);
-        panel.setMargins(dp(INSET), dp(51), 0, dp(8));
-        spotlight.setVisibility(View.INVISIBLE);
-        banner.addView(scroll, panel);
-        scroll.requestFocus();
+        content.setPadding(0, 0, dp(24), 0);
+        overlay.addView(content, new LinearLayout.LayoutParams(0, -1, 2));
+        LinearLayout castPane = new LinearLayout(getContext());
+        castPane.setOrientation(LinearLayout.VERTICAL);
+        overlay.addView(castPane, new LinearLayout.LayoutParams(0, -1, 1));
+        FrameLayout.LayoutParams panel = new FrameLayout.LayoutParams(-1, -1);
+        panel.setMargins(dp(INSET), dp(43), dp(INSET), dp(6));
+        overlay.setAlpha(0f);
+        banner.addView(overlay, panel);
+        spotlight.animate().alpha(0f).setDuration(160).start();
+        overlay.animate().alpha(1f).setDuration(180).start();
+        overlay.requestFocus();
         pageScroll.scrollTo(0, 0);
         java.util.function.Consumer<JSONObject> display = details -> {
             content.removeAllViews();
+            castPane.removeAllViews();
             JSONObject data = details == null ? entry : details;
-            TextView heading = text(programmeTitle(data), 27, TvTheme.primary());
+            TextView heading = caption(programmeTitle(data), 26, TvTheme.primary(), 1, content);
             heading.setTypeface(TvTheme.MEDIUM);
-            content.addView(heading);
             String episode = episodeName(data);
-            if (!episode.isEmpty()) content.addView(text(episode, 19, TvTheme.primary()));
-            if (data.optInt("year", entry.optInt("year")) > 0 && !episode.isEmpty())
-                content.addView(text(Integer.toString(data.optInt("year", entry.optInt("year"))), 15, TvTheme.secondary()));
+            if (!episode.isEmpty()) caption(episode, 17, TvTheme.primary(), 1, content);
+            java.util.List<String> facts = new java.util.ArrayList<>();
+            int year = data.optInt("year", entry.optInt("year"));
+            if (year > 0 && !episode.isEmpty()) facts.add(Integer.toString(year));
             long duration = data.optLong("durationMs", entry.optLong("durationMs"));
-            if (duration > 0) content.addView(text(Math.max(1, (duration + 59999) / 60000) + " min", 15, TvTheme.secondary()));
-            for (String key : new String[]{"rating", "genres", "summary"}) {
-                String label = data.optString(key, entry.optString(key)).trim();
-                if (label.isEmpty()) continue;
-                TextView line = text(label, 16, TvTheme.primary());
-                line.setPadding(0, dp(7), 0, dp(7));
-                content.addView(line);
+            if (duration > 0) facts.add(Math.max(1, (duration + 59999) / 60000) + " min");
+            for (String key : new String[]{"rating", "genres"}) {
+                String value = data.optString(key, entry.optString(key)).trim();
+                if (!value.isEmpty()) facts.add(value);
+            }
+            if (!facts.isEmpty()) caption(android.text.TextUtils.join("  ·  ", facts), 14, TvTheme.secondary(), 1, content);
+            String director = data.optString("director");
+            if (!director.isEmpty() && episode.isEmpty()) caption("Directed by " + director, 15, TvTheme.primary(), 1, content);
+            String description = data.optString("summary", entry.optString("summary")).trim();
+            if (!description.isEmpty()) {
+                TextView synopsis = text(description, 16, TvTheme.primary());
+                synopsis.setPadding(0, dp(6), 0, 0);
+                synopsis.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                LinearLayout.LayoutParams remaining = new LinearLayout.LayoutParams(-1, 0, 1);
+                content.addView(synopsis, remaining);
+                synopsis.addOnLayoutChangeListener((view, left, top, right, bottom, l, t, r, b) -> {
+                    int lines = Math.max(1, (bottom - top - synopsis.getCompoundPaddingTop()
+                        - synopsis.getCompoundPaddingBottom()) / synopsis.getLineHeight());
+                    if (synopsis.getMaxLines() != lines) synopsis.setMaxLines(lines);
+                });
             }
             JSONArray cast = DirectProvider.array(data, "cast");
-            if (cast.length() > 0) content.addView(text("Cast", 18, TvTheme.primary()));
+            if (cast.length() > 0) caption("Cast", 17, TvTheme.primary(), 1, castPane).setTypeface(TvTheme.MEDIUM);
             for (int i = 0; i < Math.min(cast.length(), 5); i++) {
                 JSONObject actor = cast.optJSONObject(i);
                 if (actor == null || actor.optString("name").isEmpty()) continue;
@@ -439,27 +462,33 @@ final class WhatsOnPage extends Dialog {
                         }
                     } catch (IllegalArgumentException ignored) { }
                 }
-                row.addView(text(actor.optString("name") + (character.isEmpty() ? "" : "  ·  " + character),
-                    15, TvTheme.secondary()));
-                content.addView(row);
+                LinearLayout names = new LinearLayout(getContext());
+                names.setOrientation(LinearLayout.VERTICAL);
+                row.addView(names, new LinearLayout.LayoutParams(0, -2, 1));
+                caption(actor.optString("name"), 14, TvTheme.primary(), 1, names);
+                if (!character.isEmpty()) caption(character, 12, TvTheme.secondary(), 1, names);
+                castPane.addView(row, new LinearLayout.LayoutParams(-1, 0, 1));
             }
         };
         display.accept(null);
         if (detailsLoader != null) detailsLoader.load(entry, true, detail -> {
-            if (expanded == scroll && detail != null) display.accept(detail);
+            if (expanded == overlay && !closingDetails && detail != null) display.accept(detail);
         });
     }
 
     @Override public boolean dispatchKeyEvent(android.view.KeyEvent event) {
-        if (expanded != null) {
-            int key = event.getKeyCode();
-            if (key >= android.view.KeyEvent.KEYCODE_DPAD_UP && key <= android.view.KeyEvent.KEYCODE_DPAD_CENTER) {
-                if (event.getAction() == android.view.KeyEvent.ACTION_DOWN) {
-                    if (key == android.view.KeyEvent.KEYCODE_DPAD_UP) expanded.smoothScrollBy(0, -dp(64));
-                    else if (key == android.view.KeyEvent.KEYCODE_DPAD_DOWN) expanded.smoothScrollBy(0, dp(64));
-                }
-                return true;
+        int key = event.getKeyCode();
+        if (key == android.view.KeyEvent.KEYCODE_DPAD_DOWN && consumedDetailsDown) {
+            if (event.getAction() == android.view.KeyEvent.ACTION_UP) consumedDetailsDown = false;
+            return true;
+        }
+        if (expanded != null && key >= android.view.KeyEvent.KEYCODE_DPAD_UP &&
+            key <= android.view.KeyEvent.KEYCODE_DPAD_CENTER) {
+            if (key == android.view.KeyEvent.KEYCODE_DPAD_DOWN && event.getAction() == android.view.KeyEvent.ACTION_DOWN) {
+                consumedDetailsDown = true;
+                closeProgrammeDetails();
             }
+            return true;
         }
         return super.dispatchKeyEvent(event);
     }
@@ -473,9 +502,15 @@ final class WhatsOnPage extends Dialog {
     }
 
     private void closeProgrammeDetails() {
-        banner.removeView(expanded);
-        expanded = null;
-        spotlight.setVisibility(View.VISIBLE);
+        if (closingDetails) return;
+        closingDetails = true;
+        LinearLayout outgoing = expanded;
+        spotlight.animate().alpha(1f).setDuration(160).start();
+        outgoing.animate().alpha(0f).setDuration(160).withEndAction(() -> {
+            banner.removeView(outgoing);
+            expanded = null;
+            closingDetails = false;
+        }).start();
         ProgrammeCard card = expandedCard;
         expandedCard = null;
         card.requestFocus();

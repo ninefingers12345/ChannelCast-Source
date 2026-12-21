@@ -1017,9 +1017,19 @@ final class DirectProvider {
                 cast = principalCast(parent);
             } catch (Exception ignored) { }
         }
+        List<String> directors = new ArrayList<>();
+        if (expanded && !item.tv()) {
+            JSONArray people = array(data, plex() ? "Director" : "People");
+            for (int i = 0; i < people.length(); i++) {
+                JSONObject person = people.optJSONObject(i);
+                if (!plex() && !"Director".equalsIgnoreCase(field(person, "Type"))) continue;
+                String name = field(person, plex() ? "tag" : "Name");
+                if (!name.isEmpty()) directors.add(name);
+            }
+        }
         return json("title",item.title,"series",item.seriesTitle,"season",item.season,"episode",item.episode,
             "rating",item.rating,"year",item.year,"summary",summary,"durationMs",item.duration,
-            "genres",item.genres.replaceAll("[|]+", " ").trim(),"cast",cast,"reviewScores",plexReviewScores(plex() ? data : null),
+            "genres",item.genres.replaceAll("[|]+", " ").trim(),"cast",cast,"director",android.text.TextUtils.join(", ", directors),"reviewScores",plexReviewScores(plex() ? data : null),
             "mediaType",item.tv() ? "episode" : "movie",
             "backdrop",art,"parentBackdrop",parentArt,"backdropSeries",item.tv() ? item.series : "",
             "resolution",item.tv() ? "" : movieResolution(data == null ? new JSONObject() : data));

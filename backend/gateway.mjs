@@ -1095,6 +1095,9 @@ export function gateway({ upstream, token, key, provider = 'plex', extraSources 
                         rating: text(item.OfficialRating ?? item.contentRating),
                         summary,
                         ...(cast ? { cast: await castDetails(source, cast), durationMs: occurrence.durationMs,
+                            director: /^movie$/i.test(item.Type ?? item.type ?? '') ? (item.Director?.map(person => person.tag) ??
+                                item.People?.filter(person => person.Type === 'Director').map(person => person.Name) ?? [])
+                                .filter(Boolean).join(', ') : undefined,
                             genres: (item.Genres ?? item.Genre?.map(row => row.tag) ?? []).filter(Boolean).join(' · ') } : {}),
                         resolution: item.SeriesName || item.grandparentTitle ? undefined :
                             source.jellyfin ? jellyfinResolution(item.MediaStreams) : plexResolution(item.Media, true),

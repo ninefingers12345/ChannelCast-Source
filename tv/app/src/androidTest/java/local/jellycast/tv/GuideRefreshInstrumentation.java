@@ -101,8 +101,14 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             runOnMainSync(() -> page[0].dispatchKeyEvent(new android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN,
                 android.view.KeyEvent.KEYCODE_DPAD_UP)));
             require(expanded[0] == 1, "Second Up must expand the banner details.");
-            runOnMainSync(() -> page[0].onBackPressed());
-            require(page[0].isShowing(), "Back must collapse the banner without leaving What's On.");
+            runOnMainSync(() -> {
+                page[0].dispatchKeyEvent(new android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN,
+                    android.view.KeyEvent.KEYCODE_DPAD_DOWN));
+                page[0].dispatchKeyEvent(new android.view.KeyEvent(android.view.KeyEvent.ACTION_UP,
+                    android.view.KeyEvent.KEYCODE_DPAD_DOWN));
+            });
+            require(page[0].isShowing() && initial[0].hasFocus(),
+                "Down must collapse the banner and return focus to the original card.");
         } finally {
             runOnMainSync(() -> {
                 if (page[0] != null) page[0].dismiss();

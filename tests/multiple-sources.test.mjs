@@ -39,7 +39,7 @@ test('one lineup can resolve Plex and Jellyfin media with separate upstream cred
             { ratingKey: '1', type: 'movie', title: playlistTitle, duration: 3600000 },
         ] };
         else if (req.url.startsWith('/library/parts/')) return res.writeHead(200, { 'Content-Type': 'video/mp4' }).end('plex');
-        else container = { Metadata: [{ type: 'movie', title: 'Plex film', year: 1997, contentRating: 'PG', summary: 'Plex synopsis', Role: Array.from({length: 7}, (_, index) => ({ tag: 'Actor ' + index, role: 'Character' })), Genre: [{ tag: 'Comedy' }], art: '/library/metadata/1/art/12', Media: [{ Part: [{ key: '/library/parts/1/1/movie.mp4', Stream: [{ index: 2, streamType: 3, languageCode: 'eng' }] }] }] }] };
+        else container = { Metadata: [{ type: 'movie', title: 'Plex film', year: 1997, contentRating: 'PG', summary: 'Plex synopsis', Director: [{ tag: 'Fixture director' }], Role: Array.from({length: 7}, (_, index) => ({ tag: 'Actor ' + index, role: 'Character' })), Genre: [{ tag: 'Comedy' }], art: '/library/metadata/1/art/12', Media: [{ Part: [{ key: '/library/parts/1/1/movie.mp4', Stream: [{ index: 2, streamType: 3, languageCode: 'eng' }] }] }] }] };
         res.end(JSON.stringify({ MediaContainer: container }));
     }));
     const jelly = await listen(t, createServer((req, res) => {
@@ -131,6 +131,7 @@ test('one lineup can resolve Plex and Jellyfin media with separate upstream cred
     assert.equal(queryStrings.jellyfin.at(-2).get('ids'), jellyId);
     const extended = await (await admin(detailsBase + '0/details?text=2')).json();
     assert.equal(extended.cast.length, 5);
+    assert.equal(extended.director, 'Fixture director');
     assert.equal(extended.cast[0].name, 'Actor 0');
     assert.equal(extended.durationMs, 3600000);
     assert.equal(extended.genres, 'Comedy');
