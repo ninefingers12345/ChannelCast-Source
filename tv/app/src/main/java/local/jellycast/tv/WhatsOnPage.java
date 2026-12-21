@@ -93,6 +93,13 @@ final class WhatsOnPage extends Dialog {
         ProgrammeAction play = item -> { dismiss(); tune.programme(item.channel, item.entry); };
         addActions(actions);
         addRow(opening, "On Now", current, true, now, artwork, play);
+        if (!actions.isEmpty() && !current.isEmpty()) {
+            ImageView down = new ImageView(activity);
+            down.setImageDrawable(themedIcon(PlayerActionIcon.DOWN, 18, TvTheme.secondary()));
+            down.setScaleType(ImageView.ScaleType.CENTER);
+            down.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            opening.addView(down, new LinearLayout.LayoutParams(-1, dp(23)));
+        }
         if (first == null) first = applicationRow.getChildAt(0);
         addRow(body, "Starting Soon", upcoming, false, now, artwork, item -> { dismiss(); openGuide.run(); });
         addRow(body, "Films On Now", films, true, now, artwork, play);
@@ -136,7 +143,21 @@ final class WhatsOnPage extends Dialog {
             Button tile = new Button(getContext());
             tile.setAllCaps(false);
             tile.setText(entry.getKey());
-            tile.setTextSize(20);
+            tile.setTextSize(15);
+            tile.setTypeface(TvTheme.MEDIUM);
+            tile.setGravity(Gravity.CENTER);
+            tile.setPadding(dp(8), dp(16), dp(8), dp(16));
+            tile.setCompoundDrawablePadding(dp(9));
+            tile.setIncludeFontPadding(false);
+            int icon = switch (entry.getKey()) {
+                case "TV Guide" -> 7;
+                case "Channel Builder" -> 8;
+                case "Settings" -> 9;
+                case "Server and Libraries" -> PlayerActionIcon.SERVER;
+                case "Favourite channels", "All visible channels" -> PlayerActionIcon.FAVOURITE;
+                default -> PlayerActionIcon.CHANNEL_LIST;
+            };
+            tile.setCompoundDrawables(null, themedIcon(icon, 29, TvTheme.primary()), null, null);
             tile.setTextColor(TvTheme.primary());
             StateListDrawable focus = new StateListDrawable();
             focus.addState(new int[]{android.R.attr.state_focused}, panel(TvTheme.surface(), TvTheme.focus()));
@@ -147,6 +168,12 @@ final class WhatsOnPage extends Dialog {
             addHorizontalCard(row, tile, bounds);
             tile.setOnClickListener(view -> { dismiss(); entry.getValue().run(); });
         }
+    }
+
+    private PlayerActionIcon themedIcon(int icon, int size, int color) {
+        PlayerActionIcon drawable = new PlayerActionIcon(icon, dp(size));
+        drawable.setColorFilter(new android.graphics.PorterDuffColorFilter(color, android.graphics.PorterDuff.Mode.SRC_IN));
+        return drawable;
     }
 
     private void addHorizontalCard(LinearLayout row, View card, LinearLayout.LayoutParams bounds) {

@@ -49,7 +49,7 @@ final class TvTheme {
         boolean light() { return this == WHITE || this == LIGHT_BLUE; }
     }
 
-    private static Preset selected = Preset.ORIGINAL;
+    private static Preset selected = Preset.BLACK;
 
     static Preset current() { return selected; }
 
@@ -57,7 +57,7 @@ final class TvTheme {
         if (name != null) {
             for (Preset value : Preset.values()) if (value.name().equals(name)) return value;
         }
-        return Preset.ORIGINAL;
+        return Preset.BLACK;
     }
 
     static void apply(Preset preset) { selected = preset; }

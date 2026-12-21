@@ -8,6 +8,11 @@ import android.graphics.PixelFormat;
 import android.graphics.drawable.Drawable;
 
 final class PlayerActionIcon extends Drawable {
+    static final int CHANNEL_LIST = 11;
+    static final int SERVER = 12;
+    static final int FAVOURITE = 13;
+    static final int DOWN = 14;
+
     private final int icon;
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
 
@@ -80,6 +85,25 @@ final class PlayerActionIcon extends Drawable {
             case 10:
                 line(canvas, 5, 5, 16, 12, 5, 19, 5, 5);
                 line(canvas, 19, 5, 19, 19);
+                break;
+            case CHANNEL_LIST:
+                for (int y = 6; y <= 18; y += 6) {
+                    canvas.drawCircle(5, y, 0.8f, paint);
+                    line(canvas, 10, y, 21, y);
+                }
+                break;
+            case SERVER:
+                canvas.drawRoundRect(3, 4, 21, 10, 2, 2, paint);
+                canvas.drawRoundRect(3, 14, 21, 20, 2, 2, paint);
+                line(canvas, 7, 7, 9, 7);
+                line(canvas, 7, 17, 9, 17);
+                break;
+            case FAVOURITE:
+                line(canvas, 12, 3, 15, 9, 22, 10, 17, 15, 18, 22, 12, 19,
+                    6, 22, 7, 15, 2, 10, 9, 9, 12, 3);
+                break;
+            case DOWN:
+                line(canvas, 5, 9, 12, 16, 19, 9);
                 break;
             default:
                 for (int x = 5; x <= 19; x += 7) canvas.drawCircle(x, 12, 1, paint);

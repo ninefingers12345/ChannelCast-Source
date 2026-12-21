@@ -3,10 +3,10 @@
         <item name="android:fontFamily">sans-serif</item>
         <item name="android:colorAccent">#C5A46D</item>
         <item name="android:colorControlHighlight">#66E0C99E</item>
-        <item name="android:windowBackground">#080F1C</item>
-        <item name="android:colorBackground">#080F1C</item>
-        <item name="android:statusBarColor">#080F1C</item>
-        <item name="android:navigationBarColor">#080F1C</item>
+        <item name="android:windowBackground">#000000</item>
+        <item name="android:colorBackground">#000000</item>
+        <item name="android:statusBarColor">#000000</item>
+        <item name="android:navigationBarColor">#000000</item>
     </style>
     <style name="ChannelCastDialogDark" parent="@android:style/Theme.Material.Dialog.Alert">
         <item name="android:colorBackground">#182336</item>
