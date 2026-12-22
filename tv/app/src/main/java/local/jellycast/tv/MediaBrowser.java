@@ -49,6 +49,7 @@ final class MediaBrowser {
     private int heroHeight;
     private final Map<String, Integer> activeRows = new LinkedHashMap<>();
     private final Map<String, Integer> activeItems = new LinkedHashMap<>();
+    private final Map<String, Integer> shelfScroll = new LinkedHashMap<>();
     private final android.util.LruCache<String, DirectProvider.BrowserArtwork> heroCache =
         new android.util.LruCache<String, DirectProvider.BrowserArtwork>(26 * 1024 * 1024) {
             @Override protected int sizeOf(String key, DirectProvider.BrowserArtwork value) {
@@ -112,25 +113,33 @@ final class MediaBrowser {
         bar.setTag("media.sidebar");
         bar.setOrientation(LinearLayout.VERTICAL);
         bar.setPadding(dp(7), dp(36), dp(7), dp(12));
-        bar.setBackgroundColor(TvTheme.surface());
+        bar.setBackgroundColor(TvTheme.background());
         bar.setClipChildren(true);
         bar.setElevation(dp(10));
         String[] names = {"Home", "Library", "Search", "What’s On"};
         String[] icons = {"⌂", "▤", "⌕", "◀"};
         Runnable[] actions = {this::home, this::openLibrary, () -> section("Search"), exit};
-        Button initial = null;
+        View initial = null;
+        List<TextView> labels = new ArrayList<>();
         for (int i = 0; i < names.length; i++) {
-            Button button = new Button(activity);
-            if (initial == null || names[i].equals(section)) initial = button;
-            button.setAllCaps(false);
-            button.setTextColor(TvTheme.primary());
-            button.setTextSize(16);
+            LinearLayout button = row();
             button.setGravity(Gravity.CENTER_VERTICAL);
-            button.setPadding(dp(12), 0, dp(8), 0);
-            button.setText(activity.getString(R.string.media_sidebar_label, icons[i], names[i]));
+            button.setFocusable(true);
+            if (initial == null || names[i].equals(section)) initial = button;
+            boolean selected = names[i].equals(section);
+            TextView icon = label(icons[i], 23, selected ? TvTheme.accent() : TvTheme.secondary());
+            icon.setGravity(Gravity.CENTER);
+            button.addView(icon, new LinearLayout.LayoutParams(dp(48), -1));
+            TextView name = label(names[i], 16, TvTheme.primary());
+            name.setTag("media.sidebar.label");
+            name.setSingleLine(true);
+            name.setVisibility(View.GONE);
+            button.addView(name, new LinearLayout.LayoutParams(dp(120), -2));
+            labels.add(name);
             button.setContentDescription(names[i]);
-            button.setBackground(focus(section.equals(names[i])));
-            LinearLayout.LayoutParams size = new LinearLayout.LayoutParams(dp(172), dp(48));
+            button.setOnFocusChangeListener((view, focused) ->
+                view.setBackground(focused ? TvTheme.panel(activity, TvTheme.surface(), 0, 6) : null));
+            LinearLayout.LayoutParams size = new LinearLayout.LayoutParams(-1, dp(48));
             size.bottomMargin = dp(6);
             bar.addView(button, size);
             Runnable action = actions[i];
@@ -144,6 +153,11 @@ final class MediaBrowser {
         }
         sidebarTarget = initial;
         FrameLayout frame = activity.mediaBrowserScreen(title, previous, bar);
+        View contentScrim = new View(activity);
+        contentScrim.setBackgroundColor(TvTheme.background());
+        contentScrim.setAlpha(0f);
+        contentScrim.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        frame.addView(contentScrim, 1, new FrameLayout.LayoutParams(-1, -1));
         android.animation.ValueAnimator[] animation = new android.animation.ValueAnimator[1];
         android.view.ViewTreeObserver.OnGlobalFocusChangeListener focus = (oldFocus, newFocus) -> {
             if (newFocus == null || !frame.isAttachedToWindow()) return;
@@ -152,12 +166,24 @@ final class MediaBrowser {
             boolean wasSidebar = oldFocus != null && oldFocus.getParent() == bar;
             if (inSidebar == wasSidebar) return;
             if (animation[0] != null) animation[0].cancel();
+            contentScrim.animate().alpha(inSidebar ? 0.80f : 0f).setDuration(170).start();
             animation[0] = android.animation.ValueAnimator.ofInt(bar.getLayoutParams().width, dp(inSidebar ? 190 : 62));
             animation[0].setDuration(170);
             animation[0].setInterpolator(new android.view.animation.DecelerateInterpolator());
             animation[0].addUpdateListener(value -> {
                 bar.getLayoutParams().width = (int)value.getAnimatedValue();
                 bar.requestLayout();
+            });
+            if (!inSidebar) for (TextView name : labels) name.setVisibility(View.GONE);
+            animation[0].addListener(new android.animation.AnimatorListenerAdapter() {
+                @Override public void onAnimationEnd(android.animation.Animator ended) {
+                    if (!inSidebar || !bar.hasFocus() || bar.getLayoutParams().width != dp(190)) return;
+                    for (TextView name : labels) {
+                        name.setAlpha(0f);
+                        name.setVisibility(View.VISIBLE);
+                        name.animate().alpha(1f).setDuration(100).start();
+                    }
+                }
             });
             animation[0].start();
         };
@@ -183,11 +209,18 @@ final class MediaBrowser {
         final JSONArray items;
         final boolean continuing;
         final List<View> cards = new ArrayList<>();
+        final java.util.Set<String> ids = new java.util.HashSet<>();
+        final String route;
+        int offset, rendered;
+        boolean loading;
+        LinearLayout row;
         HorizontalScrollView view;
 
         Shelf(JSONObject row) {
             title = row.optString("title");
             items = DirectProvider.array(row, "items");
+            route = row.optString("route");
+            offset = route.isEmpty() ? -1 : row.optInt("offset");
             continuing = row.optBoolean("continuing") || title.equalsIgnoreCase("Continue Watching");
         }
     }
@@ -239,7 +272,7 @@ final class MediaBrowser {
         List<JSONObject> recent = new ArrayList<>(source.browserTitles());
         recent.sort((left, right) -> Long.compare(right.optLong("added"), left.optLong("added")));
         if (!recent.isEmpty()) rows.put(DirectProvider.json("title", "Recently Added",
-            "items", new JSONArray(recent.subList(0, Math.min(16, recent.size())))));
+            "items", new JSONArray(recent)));
         return rows;
     }
 
@@ -251,7 +284,7 @@ final class MediaBrowser {
     private void showShelves(JSONArray rows, Runnable previous, String emptyMessage) {
         shelves.clear();
         activeShelf = -1;
-        shelfContext = "Home".equals(section) ? "home" : "library:" + selectedLibrary.optString("id");
+        shelfContext = "Home".equals(section) ? "home" : "library:" + selectedLibrary.optString("id") + (rows.optJSONObject(0) == null ? "" : "/" + rows.optJSONObject(0).optString("title"));
         for (int i = 0; i < rows.length(); i++) {
             JSONObject row = rows.optJSONObject(i);
             if (row == null) continue;
@@ -277,12 +310,21 @@ final class MediaBrowser {
         activeShelf = index;
         activeRows.put(shelfContext, index);
         shelfHeading.setText(next.title);
-        if (next.view == null) createShelf(next, index, previous);
+        boolean firstLayout = next.view == null;
+        if (firstLayout) createShelf(next, index, previous);
         next.view.setVisibility(View.VISIBLE);
-        int column = Math.min(next.cards.size() - 1, activeItems.getOrDefault(shelfContext + "/" + index, 0));
+        int column = Math.min(next.cards.size() - 1, activeItems.getOrDefault(positionKey(next), 0));
         View target = column < 0 ? null : next.cards.get(column);
         if (target != null) target.requestFocus();
         if (old != null) old.view.setVisibility(View.INVISIBLE);
+        if (firstLayout && target != null) {
+            Integer x = shelfScroll.get(positionKey(next));
+            if (x != null) next.view.post(() -> {
+                if (!target.hasFocus()) return;
+                next.view.scrollTo(x, 0);
+                reveal(target);
+            });
+        }
         if (target != null && !target.hasFocus()) target.post(() -> {
             if (activeShelf == index && carousel.isAttachedToWindow() && !target.hasFocus()) target.requestFocus();
         });
@@ -298,6 +340,10 @@ final class MediaBrowser {
         scroll.setClipToPadding(false);
         scroll.setClipChildren(false);
         shelf.view = scroll;
+        String key = positionKey(shelf);
+        scroll.setOnScrollChangeListener((view, x, y, oldX, oldY) -> {
+            if (scroll.hasFocus()) shelfScroll.put(key, x);
+        });
         LinearLayout row = row();
         row.setGravity(Gravity.TOP);
         row.setClipChildren(false);
@@ -305,23 +351,32 @@ final class MediaBrowser {
         row.setPadding(dp(3), dp(5), dp(4), dp(5));
         scroll.addView(row);
         carousel.addView(scroll, new FrameLayout.LayoutParams(-1, -2));
-        int usableHeight = Math.max(96, activity.getResources().getConfiguration().screenHeightDp - heroHeight -
-            (section.equals("Library") ? 132 : 82));
-        int posterHeight = Math.min(dp(194), dp(usableHeight));
-        int posterWidth = posterHeight * 2 / 3;
-        for (int i = 0; i < shelf.items.length(); i++) {
-            JSONObject item = shelf.items.optJSONObject(i);
-            if (item == null) continue;
+        shelf.row = row;
+        int remembered = activeItems.getOrDefault(positionKey(shelf), 0);
+        appendShelf(shelf, index, previous, Math.max(24, remembered + 8));
+    }
+
+    private String positionKey(Shelf shelf) {
+        return shelfContext + "/" + shelf.title;
+    }
+
+    private void appendShelf(Shelf shelf, int index, Runnable previous, int limit) {
+        LinearLayout row = shelf.row;
+        int height = Math.min((browserWidth() - dp(80)) / 4,
+            dp(Math.max(110, activity.getResources().getConfiguration().screenHeightDp - heroHeight -
+                (section.equals("Library") ? 122 : 80))));
+        int width = height * 2 / 3;
+        while (shelf.rendered < shelf.items.length() && limit-- > 0) {
+            JSONObject item = shelf.items.optJSONObject(shelf.rendered++);
+            if (item == null || !shelf.ids.add(item.optString("itemId", item.optString("id")))) continue;
             int column = shelf.cards.size();
-            boolean landscape = shelf.continuing || "episode".equals(item.optString("mediaType"));
-            int width = landscape ? Math.min(dp(222), Math.max(dp(148), browserWidth() / 5)) : posterWidth;
-            int height = landscape ? width * 9 / 16 : posterHeight;
+            boolean landscape = false;
             PosterTile tile = new PosterTile(item, width, height, landscape, shelf.continuing);
             tile.setOnClickListener(view -> {
                 long resume = item.optLong("resumeMs"), duration = item.optLong("durationMs");
                 if (shelf.continuing && resume > 0 && duration > resume)
-                    activity.playBrowserMedia(source, item, false, previous);
-                else openTitle(item, previous);
+                    activity.playBrowserMedia(source, item, false, "Home".equals(section) ? this::refreshHome : previous);
+                else openTitle(item, "Home".equals(section) ? this::home : previous);
             });
             shelf.cards.add(tile);
             LinearLayout.LayoutParams size = new LinearLayout.LayoutParams(width, -2);
@@ -330,7 +385,10 @@ final class MediaBrowser {
             tile.setOnFocusChangeListener((view, focused) -> {
                 tile.showFocus(focused);
                 if (!focused) return;
-                activeItems.put(shelfContext + "/" + index, column);
+                activeItems.put(positionKey(shelf), column);
+                if (column + 5 >= shelf.cards.size() && shelf.rendered < shelf.items.length())
+                    appendShelf(shelf, index, previous, 24);
+                reveal(tile);
                 highlight(item, shelf.title);
                 for (int nearby = Math.max(0, column - 2); nearby < Math.min(shelf.cards.size(), column + 8); nearby++)
                     ((PosterTile)shelf.cards.get(nearby)).loadArt();
@@ -342,6 +400,7 @@ final class MediaBrowser {
                         return column == 0 ? sidebarTarget.requestFocus() : shelf.cards.get(column - 1).requestFocus();
                     case android.view.KeyEvent.KEYCODE_DPAD_RIGHT:
                         if (column + 1 < shelf.cards.size()) shelf.cards.get(column + 1).requestFocus();
+                        else loadShelfPage(shelf, index, previous, tile);
                         return true;
                     case android.view.KeyEvent.KEYCODE_DPAD_UP:
                         if (index == 0 && section.equals("Library")) return false;
@@ -354,6 +413,30 @@ final class MediaBrowser {
                 }
             });
         }
+    }
+
+    private void loadShelfPage(Shelf shelf, int index, Runnable previous, View from) {
+        if (shelf.offset < 0 || shelf.loading) return;
+        int next = shelf.cards.size();
+        shelf.loading = true;
+        activity.load(() -> {
+            try { return source.provider.plexShelfPage(shelf.route, shelf.offset); }
+            catch (Exception unavailable) { return new DirectProvider.LibraryPage(java.util.Collections.emptyList(), -1); }
+        }, data -> {
+            DirectProvider.LibraryPage page = (DirectProvider.LibraryPage)data;
+            shelf.loading = false;
+            shelf.offset = page.items.stream().anyMatch(item -> !shelf.ids.contains(item.optString("itemId"))) ? page.next : -1;
+            for (JSONObject item : page.items) shelf.items.put(item);
+            appendShelf(shelf, index, previous, 24);
+            if (from.hasFocus() && next < shelf.cards.size()) shelf.cards.get(next).requestFocus();
+        });
+    }
+
+    private void reveal(View tile) {
+        tile.post(() -> {
+            if (tile.hasFocus()) tile.requestRectangleOnScreen(
+                new android.graphics.Rect(-dp(3), 0, tile.getWidth() + dp(4), tile.getHeight()), false);
+        });
     }
 
     private void openTitle(JSONObject title, Runnable previous) {
@@ -411,6 +494,13 @@ final class MediaBrowser {
                 progress.setContentDescription(Math.round(watched / 10f) + "% watched");
                 art.addView(progress, new FrameLayout.LayoutParams(-1, dp(4), Gravity.BOTTOM));
             }
+            if (landscape && "episode".equals(item.optString("mediaType"))) {
+                String number = Integer.toString(item.optInt("episode"));
+                TextView status = label(item.optBoolean("watched") ? number + "  \u2713" : number, 13, 0xffffffff);
+                status.setPadding(dp(6), dp(2), dp(6), dp(2));
+                status.setBackground(TvTheme.panel(activity, 0xb0000000, 0, 4));
+                art.addView(status, new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END));
+            }
             TextView title = label(name, 14, TvTheme.primary());
             title.setMaxLines(2);
             title.setEllipsize(TextUtils.TruncateAt.END);
@@ -444,7 +534,7 @@ final class MediaBrowser {
     private void buildHero(String title) {
         highlightedArt = "";
         heroHeight = Math.max(160, Math.round(activity.getResources().getConfiguration().screenHeightDp *
-            (section.equals("Library") ? 0.47f : 0.55f)));
+            (section.equals("Library") ? 0.43f : 0.46f)));
         FrameLayout frame = new FrameLayout(activity);
         frame.setTag("media.hero");
         frame.setBackgroundColor(TvTheme.background());
@@ -452,8 +542,12 @@ final class MediaBrowser {
         frame.addView(heroVisual, new FrameLayout.LayoutParams(-1, -1));
         heroArt = new ImageView(activity);
         heroVisual.addView(heroArt, new FrameLayout.LayoutParams(-1, -1));
-        shade(frame, android.graphics.drawable.GradientDrawable.Orientation.LEFT_RIGHT,
-            TvTheme.tint(TvTheme.background(), 0xec), TvTheme.tint(TvTheme.background(), 0x87), TvTheme.transparent());
+        View horizontalShade = new View(activity);
+        horizontalShade.setBackground(new android.graphics.drawable.GradientDrawable(
+            android.graphics.drawable.GradientDrawable.Orientation.LEFT_RIGHT,
+            new int[] {TvTheme.background(), TvTheme.tint(TvTheme.background(), 0xb5),
+                TvTheme.tint(TvTheme.background(), 0x39), TvTheme.transparent(), TvTheme.transparent()}));
+        frame.addView(horizontalShade, heroImageBounds());
         shade(frame, android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM,
             TvTheme.transparent(), TvTheme.tint(TvTheme.background(), 0x12), TvTheme.background());
 
@@ -486,7 +580,7 @@ final class MediaBrowser {
         String title = displayTitle(item);
         heroTitle.setText(title);
         List<String> metadata = new ArrayList<>();
-        metadata.add(row);
+        if (!row.isEmpty()) metadata.add(row);
         if (item.optInt("year") > 0) metadata.add(item.optString("year"));
         if (!item.optString("rating").isEmpty()) metadata.add(item.optString("rating"));
         if ("episode".equals(item.optString("mediaType")) && item.optInt("episode") > 0) {
@@ -494,13 +588,18 @@ final class MediaBrowser {
             if (!item.optString("title").isEmpty()) metadata.add(item.optString("title"));
         }
         if (item.optLong("durationMs") >= 60000) metadata.add(item.optLong("durationMs") / 60000 + " min");
-        heroMeta.setText(TextUtils.join("  ·  ", metadata));
         String summary = item.optString("summary");
+        if (!item.optString("airDate").isEmpty()) metadata.add(item.optString("airDate"));
+        if (!item.optString("reviewScores").isEmpty()) metadata.add(item.optString("reviewScores"));
+        if (!item.optString("director").isEmpty()) metadata.add("Directed by " + item.optString("director"));
+        heroMeta.setText(TextUtils.join("  \u00b7  ", metadata));
         heroSummary.setText(summary);
         String art = artId(item);
-        boolean changed = !art.equals(highlightedArt);
-        highlightedArt = art;
-        DirectProvider.BrowserArtwork cached = heroCache.get(art);
+        String still = row.isEmpty() && "episode".equals(item.optString("mediaType")) ? item.optString("itemId") : "";
+        String key = still.isEmpty() ? art : art + "/" + still;
+        boolean changed = !key.equals(highlightedArt);
+        highlightedArt = key;
+        DirectProvider.BrowserArtwork cached = heroCache.get(key);
         if (cached != null) {
             if (changed) showHeroArt(cached, title);
             if (summary.isEmpty()) heroSummary.setText(cached.summary);
@@ -513,10 +612,10 @@ final class MediaBrowser {
         if (heroRequest != null) heroRequest.cancel(true);
         if (art.isEmpty()) return;
         updateHeroArtwork = () -> {
-            if (visual != heroVisual || !visual.isAttachedToWindow() || !highlightedArt.equals(art)) return;
-            heroRequest = activity.loadBrowserHero(source, art, artwork -> {
-                if (visual != heroVisual || !highlightedArt.equals(art) || !visual.isAttachedToWindow()) return;
-                heroCache.put(art, artwork);
+            if (visual != heroVisual || !visual.isAttachedToWindow() || !highlightedArt.equals(key)) return;
+            heroRequest = activity.loadBrowserHero(source, art, still, artwork -> {
+                if (visual != heroVisual || !highlightedArt.equals(key) || !visual.isAttachedToWindow()) return;
+                heroCache.put(key, artwork);
                 showHeroArt(artwork, heroTitle.getText().toString());
                 if (heroSummary.length() == 0) heroSummary.setText(artwork.summary);
             });
@@ -529,8 +628,8 @@ final class MediaBrowser {
         ImageView previous = heroArt;
         if (artwork.background != null) {
             ImageView image = new ImageView(activity);
-            image.setScaleType(ImageView.ScaleType.FIT_CENTER);
-            FrameLayout.LayoutParams bounds = new FrameLayout.LayoutParams(-1, -1, Gravity.END | Gravity.TOP);
+            image.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            FrameLayout.LayoutParams bounds = heroImageBounds();
             image.setImageBitmap(artwork.background);
             image.setAlpha(0f);
             visual.addView(image, bounds);
@@ -543,6 +642,10 @@ final class MediaBrowser {
         heroLogo.setContentDescription(title);
         heroLogo.setVisibility(artwork.logo == null ? View.GONE : View.VISIBLE);
         heroTitle.setVisibility(artwork.logo == null ? View.VISIBLE : View.GONE);
+    }
+
+    private FrameLayout.LayoutParams heroImageBounds() {
+        return new FrameLayout.LayoutParams(browserWidth() * 3 / 4, -1, Gravity.END | Gravity.TOP);
     }
 
     private void shade(FrameLayout parent, android.graphics.drawable.GradientDrawable.Orientation direction, int... colors) {
@@ -600,24 +703,21 @@ final class MediaBrowser {
         String name = selectedLibrary.optString("name");
         screen("", this::showLibraryDirectory);
         buildHero(name);
-        libraryTabs(true);
+        libraryTabs("Recommended");
         if (libraryShelves.containsKey(id)) {
-            showShelves(libraryShelves.get(id), this::refreshLibrary, "No recommendations are available. Use Browse to see this library.");
+            showShelves(libraryShelves.get(id), this::libraryHome, "No recommendations are available. Use Browse to see this library.");
             return;
         }
+        FrameLayout pending = placeholders();
         activity.load(() -> {
             activity.awaitBrowserProgress(source);
             return source.provider.plex() ? source.provider.plexLibraryRows(id) : localLibraryRows(id);
         }, data -> {
+            pending.setVisibility(View.GONE);
             JSONArray rows = (JSONArray)data;
             libraryShelves.put(id, rows);
-            showShelves(rows, this::refreshLibrary, "No recommendations are available. Use Browse to see this library.");
+            showShelves(rows, this::libraryHome, "No recommendations are available. Use Browse to see this library.");
         });
-    }
-
-    private void refreshLibrary() {
-        libraryShelves.remove(selectedLibrary.optString("id"));
-        libraryHome();
     }
 
     private JSONArray localLibraryRows(String id) throws Exception {
@@ -626,12 +726,12 @@ final class MediaBrowser {
         if (items.isEmpty()) return rows;
         items.sort(java.util.Comparator.comparingLong((JSONObject item) -> item.optLong("added")).reversed());
         rows.put(DirectProvider.json("title", "Recently Added",
-            "items", new JSONArray(items.subList(0, Math.min(16, items.size())))));
+            "items", new JSONArray(items)));
         items.removeIf(item -> item.optInt("year") <= 0);
         items.sort(java.util.Comparator.comparingInt((JSONObject item) -> item.optInt("year")).reversed());
         if (!items.isEmpty())
             rows.put(DirectProvider.json("title", "Recently Released",
-                "items", new JSONArray(items.subList(0, Math.min(16, items.size())))));
+                "items", new JSONArray(items)));
         return rows;
     }
 
@@ -649,20 +749,45 @@ final class MediaBrowser {
         return items;
     }
 
-    private LinearLayout libraryTabs(boolean recommended) {
+    private void libraryTabs(String active) {
         LinearLayout tabs = row();
         activity.addSetupControl(tabs);
-        action(tabs, "Change library", false, this::showLibraryDirectory);
-        Button selected = action(tabs, "Recommended", recommended, this::libraryHome);
-        Button browse = action(tabs, "Browse", !recommended, this::browseLibrary);
-        (recommended ? selected : browse).requestFocus();
-        return tabs;
+        tab(tabs, "Change library", false, this::showLibraryDirectory);
+        TextView recommended = tab(tabs, "Recommended", active.equals("Recommended"), this::libraryHome);
+        TextView browse = tab(tabs, "Library", active.equals("Library"), this::browseLibrary);
+        TextView collections = tab(tabs, "Collections", active.equals("Collections"), this::libraryCollections);
+        switch (active) {
+            case "Library" -> browse.requestFocus();
+            case "Collections" -> collections.requestFocus();
+            default -> recommended.requestFocus();
+        }
+    }
+
+    private void libraryCollections() {
+        section = "Library";
+        String id = selectedLibrary.optString("id");
+        screen("", this::libraryHome);
+        buildHero(selectedLibrary.optString("name"));
+        libraryTabs("Collections");
+        String key = "collections:" + id;
+        JSONArray cached = libraryShelves.get(key);
+        if (cached != null) {
+            showShelves(cached, this::libraryCollections, "No collections are available in this library.");
+            return;
+        }
+        FrameLayout pending = placeholders();
+        activity.load(() -> source.provider.browserLibraryCollections(id), result -> {
+            pending.setVisibility(View.GONE);
+            JSONArray rows = new JSONArray().put(DirectProvider.json("title", "Collections", "items", new JSONArray((List<?>)result)));
+            libraryShelves.put(key, rows);
+            showShelves(rows, this::libraryCollections, "No collections are available in this library.");
+        });
     }
 
     private void browseLibrary() {
         section = "Library";
         screen(selectedLibrary.optString("name"), this::libraryHome);
-        libraryTabs(false);
+        libraryTabs("Library");
         LinearLayout controls = row();
         activity.addSetupControl(controls);
         String[] order = {"Title A–Z", "Recently released", "Recently added", "Title Z–A"};
@@ -821,7 +946,8 @@ final class MediaBrowser {
 
     private void openCollection(JSONObject item, Runnable previous) {
         screen(displayTitle(item), previous);
-        activity.load(() -> source.provider.plexBrowserCollection(item.optString("itemId")), data -> {
+        activity.load(() -> source.provider.plex() ? source.provider.plexBrowserCollection(item.optString("itemId")) :
+            source.provider.jellyfinBrowserCollection(item.optString("itemId")), data -> {
             List<?> entries = (List<?>)data;
             List<JSONObject> items = new ArrayList<>();
             for (Object entry : entries) items.add((JSONObject)entry);
@@ -844,41 +970,226 @@ final class MediaBrowser {
         if (focus != null) focus.requestFocus();
     }
 
+    private final android.util.LruCache<String, JSONObject> episodeDetails = new android.util.LruCache<>(16);
+    private final Map<String, Map<Integer, List<JSONObject>>> showSeasons = new LinkedHashMap<>();
+    private final Map<String, Integer> showTabs = new LinkedHashMap<>();
+
     private void series(JSONObject title, Runnable previous) {
-        String name = title.optString("label");
-        String id = title.optString("artId");
-        screen(name, previous);
-        LinearLayout content = detailsLayout(id);
-        if (title.optInt("year") > 0) content.addView(label(title.optInt("year") + "  ·  TV show", 16, TvTheme.secondary()));
-        activity.message("Loading seasons…");
+        String id = artId(title);
+        screen("", previous);
+        buildHero(displayTitle(title));
+        highlight(title, "TV show");
+        Map<Integer, List<JSONObject>> cached = showSeasons.get(id);
+        if (cached != null) {
+            renderSeasons(title, cached, previous);
+            return;
+        }
+        FrameLayout pending = placeholders();
         activity.load(() -> {
             Map<Integer, List<JSONObject>> seasons = new TreeMap<>();
-            List<JSONObject> entries = source.provider.plex() ? source.provider.plexBrowserEpisodes(id) : source.seriesEpisodes(id);
-            for (JSONObject episode : entries)
-                seasons.computeIfAbsent(episode.optInt("season"), key -> new ArrayList<>()).add(episode);
-            return (Runnable)() -> {
-                Button first = null;
-                for (Map.Entry<Integer, List<JSONObject>> season : seasons.entrySet()) {
-                    String seasonName = season.getKey() == 0 ? "Specials" : "Season " + season.getKey();
-                    Button button = action(content, seasonName + "  ·  " + season.getValue().size() + " episodes", false,
-                        () -> episodes(title, seasonName, season.getValue(), previous));
-                    if (first == null) first = button;
-                }
-                if (first != null) first.requestFocus();
-                else activity.message("No numbered episodes are available.");
-            };
-        }, result -> ((Runnable)result).run());
+            activity.awaitBrowserProgress(source);
+            List<JSONObject> entries;
+            if (source.provider.plex()) entries = source.provider.plexBrowserEpisodes(id);
+            else {
+                try { entries = source.provider.jellyfinBrowserEpisodes(id); }
+                catch (Exception unavailable) { entries = source.seriesEpisodes(id); }
+            }
+            for (JSONObject episode : entries) {
+                int season = episode.optInt("season", -1);
+                if (season >= 0) seasons.computeIfAbsent(season, key -> new ArrayList<>()).add(episode);
+            }
+            return seasons;
+        }, result -> {
+            pending.setVisibility(View.GONE);
+            @SuppressWarnings("unchecked")
+            Map<Integer, List<JSONObject>> seasons = (Map<Integer, List<JSONObject>>)result;
+            showSeasons.put(id, seasons);
+            renderSeasons(title, seasons, previous);
+        });
     }
 
-    private void episodes(JSONObject series, String season, List<JSONObject> episodes, Runnable previous) {
-        screen(series.optString("label") + "  ·  " + season, () -> series(series, previous));
-        Button first = null;
-        for (JSONObject episode : episodes) {
-            Button button = activity.button(episode.optInt("episode") + "  ·  " + episode.optString("title"),
-                () -> details(episode.optString("itemId"), series.optString("artId"), () -> episodes(series, season, episodes, previous)));
-            if (first == null) first = button;
+    private FrameLayout placeholders() {
+        FrameLayout placeholder = new FrameLayout(activity);
+        LinearLayout shapes = row();
+        int width = Math.max(dp(55), (browserWidth() - dp(90)) / 7);
+        for (int i = 0; i < 7; i++) {
+            View shape = new View(activity);
+            shape.setBackground(TvTheme.panel(activity, TvTheme.surface(), 0, 4));
+            LinearLayout.LayoutParams size = new LinearLayout.LayoutParams(width, width * 3 / 2);
+            size.setMarginEnd(dp(12));
+            shapes.addView(shape, size);
         }
-        if (first != null) first.requestFocus();
+        placeholder.addView(shapes);
+        activity.addSetupControl(placeholder);
+        return placeholder;
+    }
+
+    private void renderSeasons(JSONObject title, Map<Integer, List<JSONObject>> seasons, Runnable previous) {
+        String id = artId(title);
+        int selected = showTabs.getOrDefault(id, -1);
+        HorizontalScrollView tabs = new HorizontalScrollView(activity);
+        tabs.setHorizontalScrollBarEnabled(false);
+        tabs.setFocusable(false);
+        LinearLayout options = row();
+        tabs.addView(options);
+        activity.pinBrowserSeasonTabs(tabs);
+        TextView show = tab(options, "Show", selected < 0, () -> {
+            showTabs.remove(id);
+            series(title, previous);
+        });
+        View currentTab = show;
+        for (int number : seasons.keySet()) {
+            TextView entry = tab(options, number == 0 ? "Specials" : "Season " + number, number == selected, () -> {
+                showTabs.put(id, number);
+                series(title, previous);
+            });
+            if (number == selected) currentTab = entry;
+        }
+        List<JSONObject> episodeList = seasons.get(selected);
+        if (episodeList == null || episodeList.isEmpty()) {
+            currentTab.requestFocus();
+            if (seasons.isEmpty()) activity.message("No numbered episodes are available.");
+            return;
+        }
+        HorizontalScrollView scroll = new HorizontalScrollView(activity);
+        scroll.setHorizontalScrollBarEnabled(false);
+        scroll.setFocusable(false);
+        LinearLayout strip = row();
+        strip.setPadding(dp(4), dp(6), dp(6), dp(6));
+        strip.setClipChildren(false);
+        scroll.addView(strip);
+        activity.addSetupControl(scroll);
+        LinearLayout controls = row();
+        activity.addSetupControl(controls);
+        TextView format = label("", 14, TvTheme.secondary());
+        activity.addSetupControl(format);
+        HorizontalScrollView people = new HorizontalScrollView(activity);
+        people.setHorizontalScrollBarEnabled(false);
+        people.setFocusable(false);
+        LinearLayout cast = row();
+        people.addView(cast);
+        activity.addSetupControl(people);
+        JSONObject[] focused = {episodeList.get(0)};
+        View[] focusedTile = {null};
+        Runnable reopen = () -> {
+            showSeasons.remove(id);
+            homeRows = null;
+            episodeDetails.remove(focused[0].optString("itemId"));
+            series(title, previous);
+        };
+        TextView play = tab(controls, "Play", false, () -> activity.playBrowserMedia(source, focused[0], false, reopen));
+        TextView watched = tab(controls, "Mark watched", false, () -> {
+            JSONObject item = focused[0];
+            boolean value = !item.optBoolean("watched");
+            activity.load(() -> {
+                source.provider.setBrowserWatched(item.optString("itemId"), value);
+                return item.put("watched", value);
+            }, result -> {
+                episodeDetails.remove(item.optString("itemId"));
+                showSeasons.remove(id);
+                homeRows = null;
+                ((TextView)controls.getChildAt(1)).setText(value ? "Mark unwatched" : "Mark watched");
+            });
+        });
+        TextView favourite = source.provider.plex() ? null : tab(controls, "Favourite", false, () -> {
+            JSONObject item = focused[0];
+            boolean value = !item.optBoolean("favourite");
+            activity.load(() -> {
+                source.provider.setBrowserFavourite(item.optString("itemId"), value);
+                return item.put("favourite", value);
+            }, result -> episodeDetails.remove(item.optString("itemId")));
+        });
+        tab(controls, "Information", false, () ->
+            details(focused[0].optString("itemId"), id, () -> series(title, previous)));
+        int width = Math.max(dp(110), (browserWidth() - dp(55)) / 4);
+        List<PosterTile> tiles = new ArrayList<>();
+        String position = "show:" + id + "/" + selected;
+        for (JSONObject episode : episodeList) {
+            int index = tiles.size();
+            PosterTile tile = new PosterTile(episode, width, width * 9 / 16, true, true);
+            tiles.add(tile);
+            LinearLayout.LayoutParams bounds = new LinearLayout.LayoutParams(width, -2);
+            bounds.setMarginEnd(dp(12));
+            strip.addView(tile, bounds);
+            tile.setOnClickListener(view -> activity.playBrowserMedia(source, episode, false, reopen));
+            tile.setOnFocusChangeListener((view, hasFocus) -> {
+                tile.showFocus(hasFocus);
+                if (!hasFocus) return;
+                activeItems.put(position, index);
+                focused[0] = episode;
+                focusedTile[0] = tile;
+                play.setText(episode.optLong("resumeMs") > 0 ? "Resume" : "Play");
+                format.setText(episode.optString("resolution"));
+                highlight(episode, "");
+                watched.setText(episode.optBoolean("watched") ? "Mark unwatched" : "Mark watched");
+                if (favourite != null) favourite.setText(episode.optBoolean("favourite") ? "Remove favourite" : "Favourite");
+                cast.removeAllViews();
+                String episodeId = episode.optString("itemId");
+                java.util.function.Consumer<JSONObject> display = data -> {
+                    if (focusedTile[0] != tile || !scroll.isAttachedToWindow()) return;
+                    focused[0] = data;
+                    watched.setText(data.optBoolean("watched") ? "Mark unwatched" : "Mark watched");
+                    if (favourite != null) favourite.setText(data.optBoolean("favourite") ? "Remove favourite" : "Favourite");
+                    highlight(data, "");
+                    format.setText(data.optString("format"));
+                    renderCast(cast, DirectProvider.array(data, "cast"), data.optString("director"));
+                };
+                JSONObject cached = episodeDetails.get(episodeId);
+                if (cached != null) display.accept(cached);
+                else tile.postDelayed(() -> {
+                    if (focusedTile[0] != tile || !scroll.isAttachedToWindow()) return;
+                    activity.load(() -> {
+                        try { return source.provider.browserEpisodeDetails(id, episodeId); }
+                        catch (Exception unavailable) { return null; }
+                    }, data -> {
+                        if (!(data instanceof JSONObject details)) return;
+                        episodeDetails.put(episodeId, details);
+                        display.accept(details);
+                    });
+                }, 220);
+                reveal(tile);
+                for (int nearby = Math.max(0, index - 2); nearby < Math.min(tiles.size(), index + 5); nearby++)
+                    tiles.get(nearby).loadArt();
+            });
+        }
+        View target = tiles.get(Math.min(tiles.size() - 1, activeItems.getOrDefault(position, 0)));
+        target.requestFocus();
+        target.post(() -> { if (!scroll.hasFocus() && !tabs.hasFocus()) target.requestFocus(); });
+    }
+
+    private void renderCast(LinearLayout row, JSONArray people, String director) {
+        row.removeAllViews();
+        if (people.length() == 0 && director.isEmpty()) return;
+        TextView heading = label("Cast & Crew", 17, TvTheme.primary());
+        heading.setPadding(0, dp(12), dp(18), 0);
+        row.addView(heading);
+        for (int i = 0; i < people.length(); i++) {
+            JSONObject person = people.optJSONObject(i);
+            if (person == null) continue;
+            LinearLayout tile = new LinearLayout(activity);
+            tile.setOrientation(LinearLayout.VERTICAL);
+            tile.setPadding(dp(5), dp(8), dp(5), dp(8));
+            tile.setFocusable(true);
+            tile.setOnFocusChangeListener((view, focused) -> {
+                view.setBackground(focused ? TvTheme.panel(activity, TvTheme.surface(), 0, 6) : null);
+                if (focused) reveal(view);
+            });
+            ImageView photo = new ImageView(activity);
+            photo.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            photo.setBackground(TvTheme.panel(activity, TvTheme.surface(), 0, 28));
+            photo.setClipToOutline(true);
+            String image = person.optString("image");
+            int split = image.indexOf(',');
+            if (split >= 0) {
+                byte[] bytes = android.util.Base64.decode(image.substring(split + 1), android.util.Base64.DEFAULT);
+                photo.setImageBitmap(android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.length));
+            }
+            tile.addView(photo, new LinearLayout.LayoutParams(dp(56), dp(56)));
+            tile.addView(label(person.optString("name"), 15, TvTheme.primary()));
+            tile.addView(label(person.optString("role"), 12, TvTheme.secondary()));
+            row.addView(tile, new LinearLayout.LayoutParams(dp(118), -2));
+        }
+        if (!director.isEmpty()) row.addView(label("Directed by " + director, 16, TvTheme.secondary()));
     }
 
     private void details(String id, String artwork, Runnable previous) {
@@ -900,7 +1211,10 @@ final class MediaBrowser {
             if (!summary.isEmpty()) info.addView(label(summary, 17, TvTheme.primary()));
             LinearLayout controls = row();
             info.addView(controls);
-            Runnable reopen = () -> details(id, artwork, previous);
+            Runnable reopen = () -> {
+                homeRows = null;
+                details(id, artwork, previous);
+            };
             boolean resume = programme.optLong("resumeMs") > 0;
             action(controls, resume ? "▶  Resume" : "▶  Play", true,
                 () -> activity.playBrowserMedia(source, programme, !resume, reopen)).requestFocus();
@@ -1003,6 +1317,19 @@ final class MediaBrowser {
         LinearLayout row = new LinearLayout(activity);
         row.setGravity(Gravity.CENTER_VERTICAL);
         return row;
+    }
+
+    private TextView tab(LinearLayout parent, String text, boolean selected, Runnable action) {
+        TextView view = label(text, 16, selected ? TvTheme.accent() : TvTheme.primary());
+        view.setGravity(Gravity.CENTER);
+        view.setSingleLine(true);
+        view.setPadding(dp(14), 0, dp(14), 0);
+        view.setFocusable(true);
+        view.setOnClickListener(ignored -> action.run());
+        view.setOnFocusChangeListener((item, focused) -> item.setBackground(focused
+            ? TvTheme.panel(activity, TvTheme.surface(), 0, 14) : null));
+        parent.addView(view, new LinearLayout.LayoutParams(-2, dp(36)));
+        return view;
     }
 
     private Button action(LinearLayout parent, String text, boolean selected, Runnable action) {

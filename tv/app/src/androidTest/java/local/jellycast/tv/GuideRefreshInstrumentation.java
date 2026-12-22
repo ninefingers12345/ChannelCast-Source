@@ -15,9 +15,13 @@ import java.util.UUID;
 
 public final class GuideRefreshInstrumentation extends Instrumentation {
     private String fixturePort;
+    private boolean longCarousel;
+    private boolean captureUi;
     @Override public void onCreate(Bundle arguments) {
         super.onCreate(arguments);
         fixturePort = arguments.getString("fixturePort", "");
+        longCarousel = "true".equals(arguments.getString("longCarousel"));
+        captureUi = "true".equals(arguments.getString("captureUi"));
         start();
     }
 
@@ -378,6 +382,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             if (failure[0] != null) throw failure[0];
             awaitLabel(host, "Continue Watching");
             verifyCarouselNavigation(host, guide.provider.plex());
+            if (guide.provider.plex()) capture("library-home");
             verifyContinueWatchingOffset(host, player);
             pressLabel(host, "Library");
             pressLabel(host, "Films");
@@ -389,12 +394,12 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
                 runOnMainSync(() -> sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_DOWN));
                 awaitLabel(host, "Recommended TV");
             }
-            pressLabel(host, "Browse");
+            pressLabel(host, "Library");
             pressLabel(host, "Comedy series 1");
-            pressLabel(host, "Season 1  ·  3 episodes");
-            pressLabel(host, "1  ·  Episode 1");
+            pressLabel(host, "Season 1");
             awaitLabel(host, "Comedy series 1 | S01 E01");
-            pressLabel(host, "▶  Play");
+            if (guide.provider.plex()) capture("library-season");
+            pressLabel(host, "Play");
             boolean[] playing = {false};
             for (int attempt = 0; attempt < 40 && !playing[0]; attempt++) {
                 runOnMainSync(() -> {
@@ -417,7 +422,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             if (failure[0] != null) throw failure[0];
             awaitLabel(host, "Comedy series 1 | S01 E01");
             runOnMainSync(host::onBackPressed);
-            awaitLabel(host, "1  ·  Episode 1");
+            awaitLabel(host, "Comedy series 1");
             awaitBrowserSessionReports(guide.provider);
         } finally { runOnMainSync(host::finish); }
     }
@@ -437,7 +442,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             first[0] = host.getCurrentFocus();
             require(first[0] != null, "Home did not focus a title.");
             android.view.View art = ((android.view.ViewGroup)first[0]).getChildAt(0);
-            require(Math.abs(art.getWidth() * 9 - art.getHeight() * 16) < 16, "Continue Watching must be 16:9.");
+            require(Math.abs(art.getWidth() * 3 - art.getHeight() * 2) < 6, "Continue Watching must use portrait artwork.");
         });
         if (plex) {
             boolean[] logo = {false};
@@ -471,6 +476,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_LEFT);
         });
         awaitSidebarWidth(host, 190, true);
+        if (plex) capture("library-sidebar");
         runOnMainSync(() -> {
             android.view.View root = host.getWindow().getDecorView();
             android.graphics.Rect expanded = new android.graphics.Rect();
@@ -480,6 +486,37 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             require(host.getCurrentFocus() == first[0], "Right did not return to the selected poster.");
         });
         awaitSidebarWidth(host, 62, false);
+        if (plex && longCarousel) {
+            runOnMainSync(() -> sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_DOWN));
+            for (int i = 0; i < 52; i++) {
+                runOnMainSync(() -> sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_RIGHT));
+                Thread.sleep(65);
+            }
+            Thread.sleep(400);
+            runOnMainSync(() -> {
+                android.view.View current = host.getCurrentFocus();
+                require(current != null && current.getContentDescription().toString().contains("48"),
+                    "The final item in the paginated shelf was not reachable.");
+                android.graphics.Rect visible = new android.graphics.Rect();
+                require(current.getGlobalVisibleRect(visible) && visible.width() == current.getWidth(),
+                    "The final poster is clipped.");
+            });
+            capture("library-posters");
+            runOnMainSync(() -> sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_UP));
+        }
+
+    }
+
+    private void capture(String name) throws Exception {
+        if (!captureUi) return;
+        waitForIdleSync();
+        Thread.sleep(400);
+        android.graphics.Bitmap screenshot = getUiAutomation().takeScreenshot();
+        require(screenshot != null, "Could not capture rendered TV UI.");
+        java.io.File path = new java.io.File(getTargetContext().getCacheDir(), name + ".jpg");
+        try (java.io.OutputStream output = new java.io.FileOutputStream(path)) {
+            require(screenshot.compress(android.graphics.Bitmap.CompressFormat.JPEG, 85, output), "Screenshot compression failed.");
+        } finally { screenshot.recycle(); }
     }
 
     private void awaitSidebarWidth(MainActivity host, int widthDp, boolean focused) throws InterruptedException {
@@ -490,7 +527,9 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             runOnMainSync(() -> {
                 android.view.View sidebar = host.getWindow().getDecorView().findViewWithTag("media.sidebar");
                 width[0] = sidebar.getWidth();
-                complete[0] = width[0] == expected && sidebar.hasFocus() == focused;
+                android.view.View label = sidebar.findViewWithTag("media.sidebar.label");
+                complete[0] = width[0] == expected && sidebar.hasFocus() == focused &&
+                    label != null && label.isShown() == focused;
             });
             if (!complete[0]) Thread.sleep(100);
         }

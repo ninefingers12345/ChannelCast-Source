@@ -1308,6 +1308,13 @@ public final class MainActivity extends Activity {
         layout.setPadding(dp(26), 0, dp(22), 0);
     }
 
+    void pinBrowserSeasonTabs(View tabs) {
+        View scroll = (View)layout.getParent();
+        LinearLayout pane = (LinearLayout)scroll.getParent();
+        tabs.setPadding(dp(26), 0, dp(22), 0);
+        pane.addView(tabs, 0, new LinearLayout.LayoutParams(-1, -2));
+    }
+
     private PlexTimelineSession browserPlexTimeline;
     private record BrowserStop(DirectGuide source, PlexTimelineSession timeline) {}
     private volatile BrowserStop browserStop;
@@ -1374,7 +1381,7 @@ public final class MainActivity extends Activity {
 
     private final ExecutorService browserHeroNetwork = Executors.newSingleThreadExecutor();
 
-    java.util.concurrent.Future<?> loadBrowserHero(DirectGuide source, String id,
+    java.util.concurrent.Future<?> loadBrowserHero(DirectGuide source, String id, String still,
             java.util.function.Consumer<DirectProvider.BrowserArtwork> display) {
         long generation = viewGeneration;
         android.app.ActivityManager memory = getSystemService(android.app.ActivityManager.class);
@@ -1383,7 +1390,7 @@ public final class MainActivity extends Activity {
         return browserHeroNetwork.submit(() -> {
             if (generation != viewGeneration || Thread.currentThread().isInterrupted()) return;
             DirectProvider.BrowserArtwork result;
-            try { result = source.provider.browserHeroArtwork(id, width); }
+            try { result = source.provider.browserHeroArtwork(id, still, width); }
             catch (Exception ignored) { result = new DirectProvider.BrowserArtwork(null, null, ""); }
             if (Thread.currentThread().isInterrupted()) return;
             DirectProvider.BrowserArtwork artwork = result;

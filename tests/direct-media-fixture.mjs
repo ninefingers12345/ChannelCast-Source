@@ -5,6 +5,8 @@ import { once } from 'node:events';
 const port = Number(process.env.JELLYCAST_DIRECT_FIXTURE_PORT ?? 38476);
 const media = await readFile(process.argv[2] ?? 'builds/epg-back-long.mp4');
 const poster = process.env.JELLYCAST_FIXTURE_POSTER ? await readFile(process.env.JELLYCAST_FIXTURE_POSTER) : null;
+const episodeStill = process.env.JELLYCAST_FIXTURE_EPISODE_STILL
+    ? await readFile(process.env.JELLYCAST_FIXTURE_EPISODE_STILL) : null;
 const logo = process.env.JELLYCAST_FIXTURE_LOGO ? await readFile(process.env.JELLYCAST_FIXTURE_LOGO) : null;
 const movieBackdrop = process.env.JELLYCAST_FIXTURE_MOVIE_BACKDROP ? await readFile(process.env.JELLYCAST_FIXTURE_MOVIE_BACKDROP) : null;
 const seriesBackdrop = process.env.JELLYCAST_FIXTURE_SERIES_BACKDROP ? await readFile(process.env.JELLYCAST_FIXTURE_SERIES_BACKDROP) : null;
@@ -122,7 +124,7 @@ const server = createServer(async (req,res) => {
         if (poster && url.pathname === '/photo/:/transcode') {
             const key = Number((url.searchParams.get('url') ?? '').split('/')[3]);
             events.push('poster-' + (key < 200 ? 'series' : key < 300 ? 'episode' : 'movie'));
-            return res.writeHead(200, {'Content-Type':'image/png'}).end(poster);
+            return res.writeHead(200, {'Content-Type':'image/png'}).end(key >= 200 && key < 300 && episodeStill ? episodeStill : poster);
         }
         if (url.pathname === '/library/sections') {
             events.push('plex-libraries');
@@ -184,10 +186,18 @@ const server = createServer(async (req,res) => {
                 {title:'Recently Added Movies', Metadata:plexRows(movies.slice(5))},
             ]});
         }
+        const filmPicks = process.env.CHANNELCAST_FIXTURE_CAROUSEL ? plexRows(movies) : [];
+        if (url.pathname === '/hubs/fixture/film-picks') {
+            const start = Number(url.searchParams.get('X-Plex-Container-Start') ?? 0);
+            const size = Number(url.searchParams.get('X-Plex-Container-Size') ?? 24);
+            return container({Metadata:filmPicks.slice(start, start + size), totalSize:filmPicks.length});
+        }
         if (url.pathname === '/hubs/promoted') {
             return container({Hub:[
                 {title:'Continue Watching', promoted:true, Metadata:[{...plexRows([episodes[1]])[0], viewOffset:45000}]},
-                {title:'Plex Film Picks', promoted:true, hubKey:'/library/metadata/' + plexId(movies[0].Id)},
+                filmPicks.length ? {title:'Plex Film Picks', promoted:true, hubKey:'/hubs/fixture/film-picks',
+                    more:true, Metadata:filmPicks.slice(0, 8)} :
+                    {title:'Plex Film Picks', promoted:true, hubKey:'/library/metadata/' + plexId(movies[0].Id)},
                 {title:'Hidden on Plex', promoted:false, Metadata:plexRows(movies.slice(1, 2))},
             ]});
         }
@@ -247,7 +257,7 @@ const server = createServer(async (req,res) => {
     if (poster && /^\/Items\/[^/]+\/Images\/Primary$/.test(url.pathname)) {
         const key = Number.parseInt(url.pathname.split('/')[2], 16);
         events.push('poster-' + (key < 200 ? 'series' : key < 300 ? 'episode' : 'movie'));
-        return res.writeHead(200, {'Content-Type':'image/png'}).end(poster);
+        return res.writeHead(200, {'Content-Type':'image/png'}).end(key >= 200 && key < 300 && episodeStill ? episodeStill : poster);
     }
     if (url.pathname === '/UserViews') return json(200,{Items:[
         {Id:tv,Name:'TV Programmes',CollectionType:'tvshows'},{Id:films,Name:'Films',CollectionType:'movies'},
