@@ -1297,8 +1297,16 @@ public final class MainActivity extends Activity {
         setContentView(frame);
     }
 
-    void tuneBrowserChannel(JSONObject station) {
-        openStudioStation(station.optString("id"), station.optString("name"), true);
+    void pinBrowserHero(View hero) {
+        View scroll = (View)layout.getParent();
+        LinearLayout outer = (LinearLayout)scroll.getParent();
+        outer.removeView(scroll);
+        LinearLayout pane = new LinearLayout(this);
+        pane.setOrientation(LinearLayout.VERTICAL);
+        pane.addView(hero, new LinearLayout.LayoutParams(-1, dp(230)));
+        pane.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        layout.setPadding(dp(32), 0, dp(26), dp(18));
+        outer.addView(pane, new LinearLayout.LayoutParams(0, -1, 1));
     }
 
     private PlexTimelineSession browserPlexTimeline;
@@ -1338,7 +1346,8 @@ public final class MainActivity extends Activity {
         channelId = "";
         channelName = "Media Browser";
         back = this::finishBrowserPlayback;
-        requestPlayback(programme, false, false, 0, fromStart ? "browser_restart" : "initial");
+        requestPlayback(programme, false, false, fromStart ? 0 : programme.optLong("resumeMs"),
+            fromStart ? "browser_restart" : "initial");
     }
 
     private void finishBrowserPlayback() {

@@ -375,8 +375,23 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
                 } catch (Exception error) { failure[0] = error; }
             });
             if (failure[0] != null) throw failure[0];
-            awaitLabel(host, "Continue Watching");
-            awaitLabel(host, "Recommended Channels");
+            if (guide.provider.plex()) {
+                awaitLabel(host, "Continue Watching");
+                awaitLabel(host, "Plex Film Picks");
+                runOnMainSync(() -> {
+                    require(findLabel(host.getWindow().getDecorView(), "Hidden on Plex") == null, "Hidden hub appeared.");
+                    require(findLabel(host.getWindow().getDecorView(), "Recommended Channels") == null, "Local channel shelf appeared.");
+                    android.view.View first = host.getCurrentFocus();
+                    require(first != null, "Home did not focus a title.");
+                    first.dispatchKeyEvent(new android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN,
+                        android.view.KeyEvent.KEYCODE_DPAD_DOWN));
+                    android.view.View second = host.getCurrentFocus();
+                    require(second != null && second != first, "Down did not focus the next row.");
+                    second.dispatchKeyEvent(new android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN,
+                        android.view.KeyEvent.KEYCODE_DPAD_UP));
+                    require(host.getCurrentFocus() == first, "Up did not restore the previous row.");
+                });
+            } else awaitLabel(host, "Recently Added");
             pressLabel(host, "Expand menu");
             awaitLabel(host, "Collapse menu");
             pressLabel(host, "Library");

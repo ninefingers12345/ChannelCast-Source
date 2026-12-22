@@ -341,6 +341,7 @@ final class DirectGuide {
     }
 
     JSONObject browserProgramme(String id) throws Exception {
+        if (provider.plex()) return provider.plexBrowserProgramme(id);
         try (Cursor selected = cache.getReadableDatabase().rawQuery("SELECT body FROM media WHERE id = ?", new String[]{id})) {
             if (!selected.moveToFirst()) throw new DirectProvider.Rejected(404);
             return browserProgramme(id, new JSONObject(selected.getString(0)), cache.resume(id));
@@ -1201,7 +1202,7 @@ final class DirectGuide {
         Matcher localMedia = LOCAL_MEDIA.matcher(path);
         if (method.equals("POST") && localMedia.matches()) {
             String id = localMedia.group(1);
-            browserProgramme(id);
+            if (!provider.plex()) browserProgramme(id);
             return playItem(id, path.endsWith("/720p"), payload == null ? 0 : payload.optInt("profile"), true);
         }
         Matcher localEpisode = LOCAL_EPISODE.matcher(path);

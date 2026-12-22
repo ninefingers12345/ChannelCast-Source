@@ -743,6 +743,68 @@ final class DirectProvider {
         return items;
     }
 
+    JSONArray plexHomeRows() throws Exception {
+        JSONObject data = get("/hubs/promoted?count=16").optJSONObject("MediaContainer");
+        if (data == null) throw new org.json.JSONException("Missing Plex Home data.");
+        JSONArray hubs = array(data, "Hub");
+        JSONArray result = new JSONArray();
+        for (int i = 0; i < hubs.length(); i++) {
+            JSONObject hub = hubs.optJSONObject(i);
+            if (hub == null || !hub.optBoolean("promoted", true)) continue;
+            String title = field(hub, "title");
+            if (title.isEmpty()) continue;
+            JSONArray rows = array(hub, "Metadata");
+            String key = field(hub, "hubKey");
+            if (rows.length() == 0 && key.matches("/library/metadata/[0-9]+(?:,[0-9]+){0,63}")) {
+                try { rows = array(get(key).optJSONObject("MediaContainer"), "Metadata"); }
+                catch (Exception ignored) { continue; }
+            }
+            JSONArray items = new JSONArray();
+            for (int j = 0; j < rows.length() && items.length() < 16; j++) {
+                JSONObject card = plexBrowserCard(rows.optJSONObject(j));
+                if (card != null) items.put(card);
+            }
+            if (items.length() > 0) result.put(json("title", title, "items", items));
+        }
+        return result;
+    }
+
+    JSONObject plexBrowserProgramme(String id) throws Exception {
+        if (!id.matches("[0-9]{1,36}")) throw new Rejected(404);
+        JSONArray results = array(get("/library/metadata/" + id).optJSONObject("MediaContainer"), "Metadata");
+        JSONObject programme = plexBrowserCard(results.optJSONObject(0));
+        if (programme == null || programme.optBoolean("tv") || !id.equals(programme.optString("itemId"))) throw new Rejected(404);
+        return programme;
+    }
+
+    List<JSONObject> plexBrowserEpisodes(String series) throws Exception {
+        if (!series.matches("[0-9]{1,36}")) throw new Rejected(404);
+        List<JSONObject> episodes = new ArrayList<>();
+        pages("/library/metadata/" + series + "/allLeaves", true, row -> {
+            JSONObject card = plexBrowserCard(row);
+            if (card != null && series.equals(card.optString("seriesId"))) episodes.add(card);
+        });
+        episodes.sort(java.util.Comparator.comparingInt((JSONObject item) -> item.optInt("season"))
+            .thenComparingInt(item -> item.optInt("episode")));
+        return episodes;
+    }
+
+    private JSONObject plexBrowserCard(JSONObject row) {
+        String id = field(row, "ratingKey"), type = field(row, "type"), title = field(row, "title");
+        if (!id.matches("[0-9]{1,36}") || title.isEmpty() ||
+            !("movie".equals(type) || "show".equals(type) || "episode".equals(type) || "clip".equals(type))) return null;
+        boolean episode = "episode".equals(type);
+        String series = episode ? field(row, "grandparentRatingKey") : "";
+        long duration = row.optLong("duration");
+        long offset = row.optLong("viewOffset");
+        return json("id", "media/" + id, "key", type + ":" + id, "itemId", id,
+            "artId", series.matches("[0-9]{1,36}") ? series : id, "label", title, "title", title,
+            "tv", "show".equals(type), "seriesId", series, "seriesTitle", episode ? field(row, "grandparentTitle") : "",
+            "summary", field(row, "summary"), "rating", field(row, "contentRating"), "year", row.optInt("year"),
+            "durationMs", duration, "resumeMs", offset > 0 && (duration <= 0 || offset < duration) ? offset : 0,
+            "season", row.optInt("parentIndex", -1), "episode", row.optInt("index", -1), "mediaType", type);
+    }
+
     android.graphics.Bitmap stationPoster(String id) throws Exception {
         return stationPoster(id, 240, 360);
     }

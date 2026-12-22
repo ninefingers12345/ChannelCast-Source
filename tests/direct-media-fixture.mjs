@@ -165,6 +165,18 @@ const server = createServer(async (req,res) => {
         ]});
         if (url.pathname === '/playlists/96/items') return container({Metadata:plexRows(movies.slice(0,1))});
         if (url.pathname === '/playlists/'+plexId(list)+'/items') return container({Metadata:plexRows(movies.slice(0,4))});
+        if (url.pathname === '/hubs/promoted') {
+            return container({Hub:[
+                {title:'Continue Watching', promoted:true, Metadata:[{...plexRows([episodes[1]])[0], viewOffset:45000}]},
+                {title:'Plex Film Picks', promoted:true, hubKey:'/library/metadata/' + plexId(movies[0].Id)},
+                {title:'Hidden on Plex', promoted:false, Metadata:plexRows(movies.slice(1, 2))},
+            ]});
+        }
+        const leaves = /^\/library\/metadata\/([0-9]+)\/allLeaves$/.exec(url.pathname);
+        if (leaves) {
+            const rows = episodes.filter(item => plexId(item.SeriesId) === leaves[1]);
+            return container({Metadata:plexRows(rows), totalSize:rows.length});
+        }
         if (url.pathname.startsWith('/library/metadata/')) {
             const item = [...series,...episodes,...movies].find(row => plexId(row.Id) === url.pathname.split('/').at(-1));
             if (!item) return json(404,{});
