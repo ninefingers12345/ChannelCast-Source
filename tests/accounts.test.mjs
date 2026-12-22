@@ -234,7 +234,7 @@ test('admin portal assets are available and browser handoff is one-time and same
     const page = await fetch(base + '/admin/');
     assert.equal(page.status, 200);
     assert.match(page.headers.get('content-security-policy'), /frame-ancestors 'none'/);
-    assert.match(await page.text(), /ChannelCast Administration/);
+    assert.match(await page.text(), /<title>ChannelCast Server App<\/title>/);
     for (const file of ['admin.css', 'admin.mjs']) {
         assert.equal((await fetch(base + '/admin/' + file)).status, 200);
     }
