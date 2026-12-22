@@ -1308,11 +1308,14 @@ public final class MainActivity extends Activity {
         layout.setPadding(dp(26), 0, dp(22), 0);
     }
 
-    void pinBrowserSeasonTabs(View tabs) {
+    void mountBrowserCatalogue(View grid) {
         View scroll = (View)layout.getParent();
         LinearLayout pane = (LinearLayout)scroll.getParent();
-        tabs.setPadding(dp(26), 0, dp(22), 0);
-        pane.addView(tabs, 0, new LinearLayout.LayoutParams(-1, -2));
+        scroll.setLayoutParams(new LinearLayout.LayoutParams(-1, -2));
+        LinearLayout.LayoutParams size = new LinearLayout.LayoutParams(-1, 0, 1);
+        size.setMarginStart(dp(26));
+        size.setMarginEnd(dp(22));
+        pane.addView(grid, size);
     }
 
     private PlexTimelineSession browserPlexTimeline;

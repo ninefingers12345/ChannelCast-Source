@@ -877,16 +877,25 @@ final class DirectProvider {
             "season", row.optInt("parentIndex", -1), "episode", row.optInt("index", -1), "mediaType", type);
     }
 
-    List<JSONObject> browserLibraryCollections(String id) throws Exception {
+    LibraryPage browserLibraryCollections(String id, int offset, int limit) throws Exception {
         if (!validId(id)) throw new Rejected(404);
+        String path = plex() ? "/library/sections/" + id + "/collections?X-Plex-Container-Start=" + offset +
+            "&X-Plex-Container-Size=" + limit : "/Items?userId=" + encode(user) +
+            "&recursive=true&parentId=" + id + "&includeItemTypes=BoxSet&startIndex=" + offset + "&limit=" + limit;
+        JSONObject response = cataloguePage(path);
+        JSONObject container = plex() ? response.optJSONObject("MediaContainer") : response;
+        if (container == null) throw new org.json.JSONException("Missing collection catalogue.");
+        JSONArray rows = array(container, plex() ? "Metadata" : "Items");
         List<JSONObject> items = new ArrayList<>();
-        String route = plex() ? "/library/sections/" + id + "/collections" :
-            "/Items?userId=" + encode(user) + "&recursive=true&parentId=" + id + "&includeItemTypes=BoxSet";
-        pages(route, plex(), row -> {
+        for (int i = 0; i < rows.length(); i++) {
+            JSONObject row = rows.optJSONObject(i);
             JSONObject card = plex() ? plexBrowserCard(row) : jellyfinBrowserCard(row);
             if (card != null && "collection".equals(card.optString("mediaType"))) items.add(card);
-        });
-        return items;
+        }
+        int position = offset + rows.length();
+        int total = container.optInt(plex() ? "totalSize" : "TotalRecordCount", -1);
+        boolean more = rows.length() > 0 && (total >= 0 ? position < total : rows.length() >= limit);
+        return new LibraryPage(items, more ? position : -1);
     }
 
     List<JSONObject> jellyfinBrowserEpisodes(String id) throws Exception {

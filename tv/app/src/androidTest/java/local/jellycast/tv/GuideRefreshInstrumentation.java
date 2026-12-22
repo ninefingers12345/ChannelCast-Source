@@ -387,17 +387,50 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             pressLabel(host, "Library");
             pressLabel(host, "Films");
             awaitLabel(host, guide.provider.plex() ? "Recently Released Movies" : "Recently Added");
-            pressLabel(host, "Change library");
+            if (guide.provider.plex() && longCarousel) verifyFilmCatalogue(host);
+            runOnMainSync(host::onBackPressed);
+            awaitLabel(host, "Libraries");
             pressLabel(host, "TV Programmes");
             awaitLabel(host, guide.provider.plex() ? "Recently Added TV" : "Recently Added");
             if (guide.provider.plex()) {
                 runOnMainSync(() -> sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_DOWN));
                 awaitLabel(host, "Recommended TV");
+                Thread.sleep(240);
+                runOnMainSync(() -> {
+                    android.view.View tabs = host.getWindow().getDecorView().findViewWithTag("media.library.tabs");
+                    require(tabs != null && !tabs.isShown(), "Library tabs remained visible on a lower shelf.");
+                    sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_UP);
+                });
+                Thread.sleep(240);
+                runOnMainSync(() -> {
+                    android.view.View tabs = host.getWindow().getDecorView().findViewWithTag("media.library.tabs");
+                    require(tabs.isShown(), "Returning to the top did not restore library tabs.");
+                });
             }
             pressLabel(host, "Library");
             pressLabel(host, "Comedy series 1");
-            pressLabel(host, "Season 1");
             awaitLabel(host, "Comedy series 1 | S01 E01");
+            runOnMainSync(() -> {
+                android.view.View root = host.getWindow().getDecorView();
+                require(findLabel(root, "Show") == null, "Obsolete Show tab remains.");
+                android.view.View episode = host.getCurrentFocus();
+                sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_UP);
+                require(host.getCurrentFocus() == findLabel(root, "Season 1"), "Up did not focus the active season.");
+                sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_DOWN);
+                require(host.getCurrentFocus() == episode, "Down did not restore episode focus.");
+            });
+            if (guide.provider.plex() && longCarousel) {
+                runOnMainSync(() -> {
+                    sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_UP);
+                    sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_RIGHT);
+                    require("Season 2".contentEquals(((android.widget.TextView)host.getCurrentFocus()).getText()),
+                        "Right did not move between season tabs.");
+                    host.getCurrentFocus().performClick();
+                });
+                awaitLabel(host, "Comedy series 1 | S02 E01");
+                pressLabel(host, "Season 1");
+                awaitLabel(host, "Comedy series 1 | S01 E01");
+            }
             if (guide.provider.plex()) capture("library-season");
             pressLabel(host, "Play");
             boolean[] playing = {false};
@@ -427,6 +460,54 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
         } finally { runOnMainSync(host::finish); }
     }
 
+    private void verifyFilmCatalogue(MainActivity host) throws Exception {
+        pressLabel(host, "Collections");
+        awaitLabel(host, "Fixture Collection");
+        capture("library-collections");
+        pressLabel(host, "Fixture Collection");
+        awaitLabel(host, "Action film 1");
+        runOnMainSync(host::onBackPressed);
+        awaitLabel(host, "Fixture Collection");
+        pressLabel(host, "Library");
+        awaitLabel(host, "Action film 1");
+        runOnMainSync(() -> sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_MENU));
+        waitForIdleSync();
+        android.view.accessibility.AccessibilityNodeInfo dialog = getUiAutomation().getRootInActiveWindow();
+        require(dialog != null && !dialog.findAccessibilityNodeInfosByText("Jump to title").isEmpty(),
+            "The alphabet index did not open from the remote.");
+        sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK);
+        waitForIdleSync();
+        int[] position = {-1};
+        for (int attempt = 0; attempt < 23; attempt++) {
+            runOnMainSync(() -> sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_DOWN));
+            Thread.sleep(85);
+        }
+        runOnMainSync(() -> {
+            android.widget.GridView grid = host.getWindow().getDecorView().findViewWithTag("media.catalogue");
+            require(grid != null && grid.getCount() == 48, "Continuous library did not load the next provider page.");
+            position[0] = grid.getSelectedItemPosition();
+            require(position[0] >= 36, "D-pad could not reach library titles from the next provider page.");
+            require(findLabel(host.getWindow().getDecorView(), "Next page") == null, "Library exposes page buttons.");
+            require(grid.performItemClick(grid.getSelectedView(), position[0], position[0]), "Could not open a film.");
+        });
+        awaitLabel(host, "\u25b6  Play");
+        runOnMainSync(host::onBackPressed);
+        waitForIdleSync();
+        Thread.sleep(300);
+        runOnMainSync(() -> {
+            android.widget.GridView grid = host.getWindow().getDecorView().findViewWithTag("media.catalogue");
+            require(grid != null && grid.getSelectedItemPosition() == position[0], "Library selection was lost after Back.");
+            android.view.View focused = grid.getSelectedView();
+            android.graphics.Rect bounds = new android.graphics.Rect();
+            require(focused != null && focused.getGlobalVisibleRect(bounds) && bounds.height() >= focused.getHeight() - 2,
+                "The catalogue viewport clips the restored poster or its title: viewport=" + grid.getHeight() +
+                    " item=" + (focused == null ? -1 : focused.getHeight()) + " visible=" + bounds.height());
+        });
+        capture("library-catalogue");
+        runOnMainSync(host::onBackPressed);
+        awaitLabel(host, "Recently Released Movies");
+    }
+
     private void verifyCarouselNavigation(MainActivity host, boolean plex) throws Exception {
         android.view.View[] first = new android.view.View[1];
         android.graphics.Rect original = new android.graphics.Rect();
@@ -454,6 +535,19 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
                 if (!logo[0]) Thread.sleep(120);
             }
             require(logo[0], "Plex transparent title artwork was not displayed.");
+            runOnMainSync(() -> {
+                android.widget.ImageView image = host.getWindow().getDecorView().findViewWithTag("media.hero.background");
+                require(image != null && image.getDrawable() != null, "Hero artwork did not load.");
+                android.graphics.RectF bounds = new android.graphics.RectF(0, 0,
+                    image.getDrawable().getIntrinsicWidth(), image.getDrawable().getIntrinsicHeight());
+                image.getImageMatrix().mapRect(bounds);
+                require(Math.abs(bounds.top) < 1f && Math.abs(bounds.right - image.getWidth()) < 1f,
+                    "Hero artwork was not aligned at the top right.");
+                android.view.ViewGroup.MarginLayoutParams gap =
+                    (android.view.ViewGroup.MarginLayoutParams)first[0].getLayoutParams();
+                int expectedGap = Math.round(13 * 1.7f * host.getResources().getDisplayMetrics().density);
+                require(gap.getMarginEnd() == expectedGap, "Carousel spacing is not 70% larger.");
+            });
         }
         runOnMainSync(() -> sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_DOWN));
         waitForIdleSync();
@@ -644,8 +738,14 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
         awaitLabel(host, label);
         runOnMainSync(() -> {
             android.view.View view = findLabel(host.getWindow().getDecorView(), label);
-            while (view != null && !view.isClickable())
+            while (view != null && !view.isClickable()) {
+                if (view.getParent() instanceof android.widget.GridView grid) {
+                    int position = grid.getPositionForView(view);
+                    require(grid.performItemClick(view, position, grid.getItemIdAtPosition(position)), "Could not select " + label);
+                    return;
+                }
                 view = view.getParent() instanceof android.view.View ? (android.view.View)view.getParent() : null;
+            }
             require(view != null && view.performClick(), "Could not select " + label);
         });
     }

@@ -161,7 +161,7 @@ const server = createServer(async (req,res) => {
             return container({Metadata:plexRows(rows.slice(offset,offset+Math.min(limit,shortPage))),totalSize:rows.length});
         }
         if (url.pathname === '/library/sections/'+plexId(films)+'/collections')
-            return container({Metadata:[{ratingKey:'95',title:'Fixture Collection'}]});
+            return container({Metadata:[{ratingKey:'95',title:'Fixture Collection',type:'collection'}]});
         if (url.pathname.endsWith('/collections')) return container({Metadata:[]});
         if (url.pathname === '/library/metadata/95/children') return container({Metadata:plexRows(movies.slice(0,1))});
         if (url.pathname === '/playlists') events.push('plex-discover-playlists');
@@ -204,7 +204,11 @@ const server = createServer(async (req,res) => {
         const leaves = /^\/library\/metadata\/([0-9]+)\/allLeaves$/.exec(url.pathname);
         if (leaves) {
             const rows = episodes.filter(item => plexId(item.SeriesId) === leaves[1]);
-            return container({Metadata:plexRows(rows), totalSize:rows.length});
+            const entries = plexRows(rows);
+            if (process.env.CHANNELCAST_FIXTURE_CAROUSEL && leaves[1] === plexId(series[0].Id)) {
+                entries.push({...entries[0], ratingKey:'5000', parentIndex:2});
+            }
+            return container({Metadata:entries, totalSize:entries.length});
         }
         if (url.pathname.startsWith('/library/metadata/')) {
             const item = [...series,...episodes,...movies].find(row => plexId(row.Id) === url.pathname.split('/').at(-1));
