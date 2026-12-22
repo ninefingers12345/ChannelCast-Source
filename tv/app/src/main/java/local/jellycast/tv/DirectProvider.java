@@ -744,13 +744,22 @@ final class DirectProvider {
     }
 
     JSONArray plexHomeRows() throws Exception {
-        JSONObject data = get("/hubs/promoted?count=16").optJSONObject("MediaContainer");
-        if (data == null) throw new org.json.JSONException("Missing Plex Home data.");
+        return plexBrowserRows("/hubs/promoted?count=16", true);
+    }
+
+    JSONArray plexLibraryRows(String id) throws Exception {
+        if (!validId(id)) throw new Rejected(404);
+        return plexBrowserRows("/hubs/sections/" + id + "?count=16", false);
+    }
+
+    private JSONArray plexBrowserRows(String path, boolean home) throws Exception {
+        JSONObject data = get(path).optJSONObject("MediaContainer");
+        if (data == null) throw new org.json.JSONException("Missing Plex shelf data.");
         JSONArray hubs = array(data, "Hub");
         JSONArray result = new JSONArray();
         for (int i = 0; i < hubs.length(); i++) {
             JSONObject hub = hubs.optJSONObject(i);
-            if (hub == null || !hub.optBoolean("promoted", true)) continue;
+            if (hub == null || home && !hub.optBoolean("promoted", true)) continue;
             String title = field(hub, "title");
             if (title.isEmpty()) continue;
             JSONArray rows = array(hub, "Metadata");
@@ -767,6 +776,41 @@ final class DirectProvider {
             if (items.length() > 0) result.put(json("title", title, "items", items));
         }
         return result;
+    }
+
+    static final class LibraryPage {
+        final List<JSONObject> items;
+        final int next;
+
+        LibraryPage(List<JSONObject> items, int next) {
+            this.items = items;
+            this.next = next;
+        }
+    }
+
+    LibraryPage plexLibraryPage(String id, boolean television, String query, int offset, int limit, int sort) throws Exception {
+        if (!validId(id)) throw new Rejected(404);
+        String order = switch (sort) {
+            case 1 -> "originallyAvailableAt:desc";
+            case 2 -> "addedAt:desc";
+            case 3 -> "titleSort:desc";
+            default -> "titleSort:asc";
+        };
+        String route = "/library/sections/" + id + "/all?type=" + (television ? "2" : "1") +
+            "&sort=" + encode(order) + "&X-Plex-Container-Start=" + offset + "&X-Plex-Container-Size=" + limit +
+            (query.isEmpty() ? "" : "&title=" + encode(query));
+        JSONObject data = cataloguePage(route).optJSONObject("MediaContainer");
+        if (data == null) throw new org.json.JSONException("Missing Plex library data.");
+        JSONArray rows = array(data, "Metadata");
+        List<JSONObject> items = new ArrayList<>();
+        for (int i = 0; i < rows.length(); i++) {
+            JSONObject item = plexBrowserCard(rows.optJSONObject(i));
+            if (item != null) items.add(item);
+        }
+        int position = offset + rows.length();
+        int total = data.optInt("totalSize", -1);
+        boolean more = rows.length() > 0 && (total >= 0 ? position < total : rows.length() >= limit);
+        return new LibraryPage(items, more ? position : -1);
     }
 
     JSONObject plexBrowserProgramme(String id) throws Exception {

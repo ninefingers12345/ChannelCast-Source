@@ -321,6 +321,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             for (java.util.Iterator<String> ids = counts.keys(); ids.hasNext(); )
                 largestLibrary = Math.max(largestLibrary, counts.getInt(ids.next()));
             require(largestLibrary >= 10, "Short upstream pages truncated the library.");
+            cache.set("libraries", libraries.toString());
             verifyMediaBrowser(guide);
             verifyGuideDoesNotReportViewing(guide);
             require(guide.refreshSchedules(null, null) > 0, "Generated schedules could not be refreshed.");
@@ -395,6 +396,12 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             pressLabel(host, "Expand menu");
             awaitLabel(host, "Collapse menu");
             pressLabel(host, "Library");
+            pressLabel(host, "Films");
+            awaitLabel(host, guide.provider.plex() ? "Recently Released Movies" : "Recently Released");
+            pressLabel(host, "Change library");
+            pressLabel(host, "TV Programmes");
+            awaitLabel(host, guide.provider.plex() ? "Recommended TV" : "Recently Added");
+            pressLabel(host, "Browse");
             pressLabel(host, "Comedy series 1");
             pressLabel(host, "Season 1  ·  3 episodes");
             pressLabel(host, "1  ·  Episode 1");

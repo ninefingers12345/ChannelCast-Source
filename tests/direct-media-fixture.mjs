@@ -26,7 +26,7 @@ const movies = Array.from({length:process.env.JELLYCAST_FIXTURE_GRID ? 48 : 10},
 const token = 'fixture-jellyfin-viewer-token';
 const plexId = value => Number.parseInt(value,16).toString();
 const plexRows = rows => rows.map(row => ({
-    ratingKey:plexId(row.Id), title:row.Name, type:row.Type.toLowerCase(), duration:(row.RunTimeTicks ?? 0)/10000,
+    ratingKey:plexId(row.Id), title:row.Name, type:row.Type === "Series" ? "show" : row.Type.toLowerCase(), duration:(row.RunTimeTicks ?? 0)/10000,
     grandparentRatingKey:row.SeriesId && plexId(row.SeriesId), grandparentTitle:row.SeriesName,
     parentIndex:row.ParentIndexNumber, index:row.IndexNumber, year:row.ProductionYear,
     Genre:(row.Genres ?? []).map(tag => ({tag})), network:row.Studios?.[0]?.Name,
@@ -165,6 +165,20 @@ const server = createServer(async (req,res) => {
         ]});
         if (url.pathname === '/playlists/96/items') return container({Metadata:plexRows(movies.slice(0,1))});
         if (url.pathname === '/playlists/'+plexId(list)+'/items') return container({Metadata:plexRows(movies.slice(0,4))});
+        if (url.pathname === '/hubs/sections/' + plexId(tv)) {
+            events.push('plex-tv-library-recommendations');
+            return container({Hub:[
+                {title:'Recently Added TV', Metadata:plexRows(series)},
+                {title:'Recommended TV', Metadata:plexRows(series.slice(1))},
+            ]});
+        }
+        if (url.pathname === '/hubs/sections/' + plexId(films)) {
+            events.push('plex-film-library-recommendations');
+            return container({Hub:[
+                {title:'Recently Released Movies', Metadata:plexRows(movies.slice(0, 5))},
+                {title:'Recently Added Movies', Metadata:plexRows(movies.slice(5))},
+            ]});
+        }
         if (url.pathname === '/hubs/promoted') {
             return container({Hub:[
                 {title:'Continue Watching', promoted:true, Metadata:[{...plexRows([episodes[1]])[0], viewOffset:45000}]},
