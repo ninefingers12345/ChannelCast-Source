@@ -296,12 +296,13 @@ final class DirectGuide {
                 JSONObject indexed = seen.get(key);
                 if (indexed == null) {
                     indexed = DirectProvider.json("key", key, "label", item.optString(tv ? "seriesTitle" : "title"),
-                        "year", item.optInt("year"), "artId", id, "tv", tv, "genre", item.optString("genres"),
+                        "year", item.optInt("year"), "added", item.optLong("added"), "artId", id, "tv", tv, "genre", item.optString("genres"),
                         "country", item.optString("country"), "studio", item.optString("studio"),
                         "rating", item.optString("rating"), "libraries", new JSONArray());
                     seen.put(key, indexed);
                     items.add(indexed);
                 }
+                if (item.optLong("added") > indexed.optLong("added")) indexed.put("added", item.optLong("added"));
                 JSONArray ids = DirectProvider.array(item, "libraries");
                 JSONArray selected = indexed.getJSONArray("libraries");
                 for (int i = 0; i < ids.length(); i++) {
@@ -1193,6 +1194,8 @@ final class DirectGuide {
         return result;
     }
 
+    private long playbackPosition;
+
     Object request(String method, String path, JSONObject payload) throws Exception {
         Matcher localMedia = LOCAL_MEDIA.matcher(path);
         if (method.equals("POST") && localMedia.matches()) {
@@ -1261,24 +1264,26 @@ final class DirectGuide {
             }
         }
         if (path.equals("/session") && method.equals("DELETE")) {
-            if (playing != null) report(playing, 0, "stop");
+            if (playing != null) report(playing, playbackPosition, "stop");
             playing = null;
         } else if (path.equals("/session/progress") && payload != null) {
             String item = payload.optString("playbackId");
             long position = payload.optLong("positionMs");
             if (playing != null && item.equals(playing.item)) {
                 cache.progress(item, position);
-                report(playing, position, "progress");
+                playbackPosition = position;
+                report(playing, position, payload.optBoolean("isPaused") ? "paused" : "progress");
             }
         } else if (path.equals("/session/keepalive") && playing != null) {
-            report(playing, payload == null ? 0 : payload.optLong("positionMs"), "progress");
+            if (payload != null) playbackPosition = payload.optLong("positionMs", playbackPosition);
+            report(playing, playbackPosition, payload != null && payload.optBoolean("isPaused") ? "paused" : "progress");
         }
         return new JSONObject();
     }
 
     JSONObject playItem(String id, boolean converted, int profile) throws Exception {
         if (playing != null) {
-            report(playing, 0, "stop");
+            report(playing, playbackPosition, "stop");
             playing = null;
         }
         DirectProvider.Playback next;
@@ -1289,6 +1294,7 @@ final class DirectGuide {
             next = provider.play(id, true);
         }
         playing = next;
+        playbackPosition = 0;
         report(next, 0, "start");
         return DirectProvider.json("path", next.path, "playbackId", id, "conversion", next.conversion, "resumeMs", cache.resume(id));
     }

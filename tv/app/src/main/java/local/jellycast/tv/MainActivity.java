@@ -90,9 +90,11 @@ public final class MainActivity extends Activity {
     private final Runnable keepPlayback = new Runnable() {
         @Override public void run() {
             if (!active || player == null || streamPath == null) return;
+            reportBrowserTimeline(false);
             long revision = tuneRevision;
             String auth = token;
-            JSONObject payload = DirectProvider.json("path", streamPath, "positionMs", player.getCurrentPosition());
+            JSONObject payload = DirectProvider.json("path", streamPath, "positionMs", player.getCurrentPosition(),
+                "isPaused", mediaBrowserReturn != null && !player.getPlayWhenReady());
             network.execute(() -> {
                 if (revision != tuneRevision) return;
                 try { request("POST", "/session/keepalive", payload, auth); }
@@ -1282,6 +1284,37 @@ public final class MainActivity extends Activity {
         });
     }
 
+    void mediaBrowserScreen(String title, Runnable previous, View sidebar) {
+        screen(title, previous);
+        View content = (View)layout.getParent();
+        ViewGroup root = (ViewGroup)content.getParent();
+        root.removeView(content);
+        LinearLayout frame = new LinearLayout(this);
+        frame.setOrientation(LinearLayout.HORIZONTAL);
+        frame.setBackgroundColor(TvTheme.background());
+        frame.addView(sidebar, new LinearLayout.LayoutParams(-2, -1));
+        frame.addView(content, new LinearLayout.LayoutParams(0, -1, 1));
+        setContentView(frame);
+    }
+
+    void tuneBrowserChannel(JSONObject station) {
+        openStudioStation(station.optString("id"), station.optString("name"), true);
+    }
+
+    private PlexTimelineSession browserPlexTimeline;
+
+    private void reportBrowserTimeline(boolean stopped) {
+        if (browserPlexTimeline == null || player == null) return;
+        long duration = player.getDuration();
+        if (duration <= 0) duration = progressDuration;
+        long position = player.getPlaybackState() == Player.STATE_ENDED && duration > 0
+            ? duration : player.getCurrentPosition();
+        String state = stopped ? "stopped" : !player.getPlayWhenReady() ? "paused" :
+            player.getPlaybackState() == Player.STATE_BUFFERING ? "buffering" : "playing";
+        browserPlexTimeline.report(state, position, duration);
+        if (stopped) browserPlexTimeline = null;
+    }
+
     private Runnable mediaBrowserReturn;
 
     private void showMediaBrowser() {
@@ -1312,6 +1345,23 @@ public final class MainActivity extends Activity {
         Runnable returnToDetails = mediaBrowserReturn;
         endPlayback();
         if (returnToDetails != null) returnToDetails.run();
+    }
+
+    void loadBrowserBackdrop(DirectGuide source, String id, java.util.function.Consumer<Bitmap> display) {
+        if (id.isEmpty()) return;
+        long generation = viewGeneration;
+        browserArtworkNetwork.execute(() -> {
+            if (generation != viewGeneration || Thread.currentThread().isInterrupted()) return;
+            try {
+                Bitmap result = backdropBitmap(source, source.provider.seriesBackdrop(id));
+                if (result == null) result = source.provider.stationPoster(id, 320, 480);
+                Bitmap bitmap = result;
+                runOnUiThread(() -> {
+                    if (bitmap != null && generation == viewGeneration && direct == source && !isFinishing())
+                        display.accept(bitmap);
+                });
+            } catch (Exception ignored) { }
+        });
     }
 
     void loadBrowserArtwork(DirectGuide source, String id, java.util.function.Consumer<Bitmap> display) {
@@ -3869,6 +3919,7 @@ public final class MainActivity extends Activity {
     private void startPlayback(String path, long offset, JSONObject programme, boolean live, boolean conversion,
                                long revision, long startedAt, String reason, DirectProvider endpoint) {
         stopPlexRanges();
+        reportBrowserTimeline(true);
         boolean endpointChanged = playbackEndpoint != endpoint;
         playbackEndpoint = endpoint;
         if (endpointChanged) diagnosticEvent("Media endpoint changed revision=" + revision + " alternate=" + (endpoint != null));
@@ -3922,6 +3973,9 @@ public final class MainActivity extends Activity {
         };
         if (playbackListener != null) player.removeListener(playbackListener);
         DirectProvider rangeProvider = endpoint != null ? endpoint : direct == null ? null : direct.provider;
+        if (mediaBrowserReturn != null && rangeProvider != null && rangeProvider.plex())
+            browserPlexTimeline = new PlexTimelineSession(rangeProvider, programme.optString("itemId"),
+                java.util.UUID.randomUUID().toString());
         boolean usePlexRanges = !conversion && rangeProvider != null && rangeProvider.plex() &&
             path.matches("/library/parts/[0-9]+(?:/[0-9]+)?/[^?&#]+") && !localPreview;
         playbackListener = new Player.Listener() {
@@ -3958,6 +4012,7 @@ public final class MainActivity extends Activity {
 
             @Override public void onPlaybackStateChanged(int playbackState) {
                 if (revision != tuneRevision || switching) return;
+                if (playbackState == Player.STATE_READY) reportBrowserTimeline(false);
                 setScreenAwake(player.getPlayWhenReady());
                 if (bufferingWatch != null) progress.removeCallbacks(bufferingWatch);
                 if (!usePlexRanges && playbackState == Player.STATE_BUFFERING && player.getPlayWhenReady()) {
@@ -4015,6 +4070,10 @@ public final class MainActivity extends Activity {
             @Override public void onPlayWhenReadyChanged(boolean playWhenReady, int changeReason) {
                 if (revision == tuneRevision && !switching) {
                     setScreenAwake(playWhenReady);
+                    if (mediaBrowserReturn != null) {
+                        reportBrowserTimeline(false);
+                        if (direct != null && !direct.provider.plex()) reportProgress(false);
+                    }
                     if (player.getPlaybackState() == Player.STATE_BUFFERING) onPlaybackStateChanged(Player.STATE_BUFFERING);
                 }
                 if (live && playWhenReady && revision == tuneRevision && !switching &&
@@ -5621,7 +5680,8 @@ public final class MainActivity extends Activity {
         if (position <= 0) return;
         String auth = token;
         JSONObject payload = new JSONObject();
-        try { payload.put("playbackId", progressId).put("positionMs", position); }
+        try { payload.put("playbackId", progressId).put("positionMs", position)
+            .put("isPaused", mediaBrowserReturn != null && !player.getPlayWhenReady()); }
         catch (org.json.JSONException invalid) { return; }
         network.execute(() -> {
             try { request("POST", "/session/progress", payload, auth); }
@@ -5630,6 +5690,8 @@ public final class MainActivity extends Activity {
     }
 
     private void endPlayback() {
+        boolean browserPlayback = mediaBrowserReturn != null;
+        reportBrowserTimeline(true);
         mediaBrowserReturn = null;
         stopPlexRanges();
         if (mpvPlayer != null) mpvPlayer.stop();
@@ -5687,7 +5749,13 @@ public final class MainActivity extends Activity {
         previewLabel = null;
         playbackNotice = null;
         guideVisible = false;
-        closeSession("/session", token);
+        if (browserPlayback && direct != null) {
+            DirectGuide source = direct;
+            network.execute(() -> {
+                try { source.request("DELETE", "/session", null); }
+                catch (Exception ignored) { }
+            });
+        } else closeSession("/session", token);
     }
 
     private void closeSession(String path, String auth) {

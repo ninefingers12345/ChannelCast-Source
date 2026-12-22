@@ -174,6 +174,10 @@ const server = createServer(async (req,res) => {
                     item.Type === 'Series' && seriesBackdrop ? '/library/metadata/'+row.ratingKey+'/art/1' : undefined,
                 Media:[{Part:[{key:'/library/parts/'+plexId(item.Id)+'/1/sample.mp4'}]}]}]});
         }
+        if (url.pathname === '/:/timeline' && req.method === 'POST') {
+            events.push('plex-timeline:' + url.searchParams.get('state') + ':' + url.searchParams.get('time'));
+            return res.writeHead(204).end();
+        }
         if (!url.pathname.startsWith('/library/parts/')) return json(404,{});
     }
     if (url.pathname === '/System/Info/Public') return json(200,{ServerName:'Fixture Jellyfin'});
@@ -194,6 +198,13 @@ const server = createServer(async (req,res) => {
             json(200,{AccessToken:token,User:{Id:user}}) : json(401,{});
     }
     if (!plex && !req.headers.authorization?.includes('Token="' + token + '"')) return json(401,{});
+    if (url.pathname.startsWith('/Sessions/Playing') && req.method === 'POST') {
+        let payload = '';
+        for await (const chunk of req) payload += chunk;
+        const state = JSON.parse(payload);
+        events.push('jellyfin-session:' + (url.pathname.split('/')[3] ?? 'Start') + ':' + state.PositionTicks);
+        return res.writeHead(204).end();
+    }
     const imageMatch = /^\/Items\/([a-f0-9]{32})\/Images\/Backdrop\/0$/.exec(url.pathname);
     if (imageMatch) return movies.some(item => item.Id === imageMatch[1]) ? backdrop(movieBackdrop, 'movie') : backdrop(seriesBackdrop, 'series');
     if (poster && /^\/Items\/[^/]+\/Images\/Primary$/.test(url.pathname)) {

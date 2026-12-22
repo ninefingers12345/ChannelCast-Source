@@ -321,7 +321,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             for (java.util.Iterator<String> ids = counts.keys(); ids.hasNext(); )
                 largestLibrary = Math.max(largestLibrary, counts.getInt(ids.next()));
             require(largestLibrary >= 10, "Short upstream pages truncated the library.");
-            if ("jellyfin".equals(kind)) verifyMediaBrowser(guide);
+            verifyMediaBrowser(guide);
             require(guide.refreshSchedules(null, null) > 0, "Generated schedules could not be refreshed.");
             long now = System.currentTimeMillis();
             String guideBefore = guide.discoveryWindow(now, now + 1).toString();
@@ -374,6 +374,11 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
                 } catch (Exception error) { failure[0] = error; }
             });
             if (failure[0] != null) throw failure[0];
+            awaitLabel(host, "Continue Watching");
+            awaitLabel(host, "Recommended Channels");
+            pressLabel(host, "Expand menu");
+            awaitLabel(host, "Collapse menu");
+            pressLabel(host, "Library");
             pressLabel(host, "Comedy series 1");
             pressLabel(host, "Season 1  ·  3 episodes");
             pressLabel(host, "1  ·  Episode 1");
@@ -391,6 +396,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
                 if (!playing[0]) Thread.sleep(200);
             }
             require(playing[0], "Media Browser episode did not start playing.");
+            Thread.sleep(1500);
             runOnMainSync(() -> {
                 host.onBackPressed();
                 try {
@@ -401,7 +407,32 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             awaitLabel(host, "Comedy series 1 | S01 E01");
             runOnMainSync(host::onBackPressed);
             awaitLabel(host, "1  ·  Episode 1");
+            awaitBrowserSessionReports(guide.provider);
         } finally { runOnMainSync(host::finish); }
+    }
+
+    private void awaitBrowserSessionReports(DirectProvider provider) throws Exception {
+        String start = provider.plex() ? "plex-timeline:playing:" : "jellyfin-session:Start:";
+        String stop = provider.plex() ? "plex-timeline:stopped:" : "jellyfin-session:Stopped:";
+        for (int attempt = 0; attempt < 24; attempt++) {
+            java.net.URL url = new java.net.URL(provider.origin + "/events");
+            try (java.io.InputStream body = url.openStream()) {
+                java.io.ByteArrayOutputStream data = new java.io.ByteArrayOutputStream();
+                byte[] buffer = new byte[4096];
+                for (int count; (count = body.read(buffer)) != -1;) data.write(buffer, 0, count);
+                JSONArray events = new JSONArray(data.toString("UTF-8"));
+                boolean started = false, stopped = false;
+                for (int i = 0; i < events.length(); i++) {
+                    String event = events.optString(i);
+                    started |= event.startsWith(start);
+                    if (event.startsWith(stop))
+                        stopped |= Long.parseLong(event.substring(stop.length())) > 0;
+                }
+                if (started && stopped) return;
+            }
+            Thread.sleep(250);
+        }
+        throw new AssertionError("Missing playback start or final position report for " + provider.kind);
     }
 
     private void awaitLabel(MainActivity host, String label) throws InterruptedException {
@@ -424,6 +455,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
     }
 
     private static android.view.View findLabel(android.view.View view, String label) {
+        if (view.getContentDescription() != null && label.contentEquals(view.getContentDescription())) return view;
         if (view instanceof android.widget.TextView && label.contentEquals(((android.widget.TextView)view).getText())) return view;
         if (view instanceof android.view.ViewGroup) {
             android.view.ViewGroup group = (android.view.ViewGroup)view;

@@ -75,7 +75,7 @@ final class PlexTimelineSession {
                 .addQueryParameter("time", Long.toString(Math.max(0, position)));
             if (duration > 0) url.addQueryParameter("duration", Long.toString(duration));
             HttpUrl endpoint = url.build();
-            ServerAddress.requireSameOrigin(provider.origin, endpoint.toString(), false);
+            ServerAddress.requireSameOrigin(provider.origin, endpoint.toString(), provider.preview);
             Request.Builder request = new Request.Builder().url(endpoint).header(HEADER, session)
                 .post(RequestBody.create(new byte[0], null));
             for (Map.Entry<String, String> header : DirectProvider.headers(provider.kind, provider.device, provider.token).entrySet()) {

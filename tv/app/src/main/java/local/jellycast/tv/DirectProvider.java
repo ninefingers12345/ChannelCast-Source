@@ -1228,7 +1228,7 @@ final class DirectProvider {
         if (play.session.isEmpty()) return;
         String endpoint = event.equals("start") ? "" : event.equals("stop") ? "/Stopped" : "/Progress";
         send("/Sessions/Playing" + endpoint, "POST", json("ItemId",play.item,"MediaSourceId",play.source,
-            "PlaySessionId",play.session,"PositionTicks",Math.max(0,position) * 10000,
+            "PlaySessionId",play.session,"PositionTicks",Math.max(0,position) * 10000,"IsPaused","paused".equals(event),
             "PlayMethod",play.conversion ? "Transcode" : "DirectPlay"));
     }
 }

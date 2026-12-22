@@ -179,7 +179,8 @@ final class MpvComparison extends SurfaceView implements SurfaceHolder.Callback 
         worker.execute(() -> {
             try {
                 long position = loaded ? millis("time-pos") : startPosition;
-                timeline.report("stopped", position, loaded ? millis("duration") : 0);
+                long duration = loaded ? millis("duration") : 0;
+                timeline.report("stopped", completed && duration > 0 ? duration : position, duration);
                 if (loaded && savePosition != null) savePosition.accept(completed ? 0 : position);
             } finally {
                 try {
