@@ -284,7 +284,7 @@ public final class MainActivity extends Activity {
             directSetup.welcome();
         } else if (localPreview) startPreview();
         else if (directSetup.hasActive()) directSetup.restore();
-        else if (base.isEmpty()) directSetup.welcome();
+        else if (base.isEmpty() || getPreferences(MODE_PRIVATE).getBoolean("chooseConnectionOnLaunch", false)) directSetup.welcome();
         else restoreSession();
         updater = new ReleaseUpdater(this);
         after(5000, () -> { if (!isFinishing() && !isDestroyed()) updater.check(); });
@@ -680,6 +680,7 @@ public final class MainActivity extends Activity {
     }
 
     void connectManaged() {
+        getPreferences(MODE_PRIVATE).edit().remove("chooseConnectionOnLaunch").apply();
         directSetup.selectManaged();
         direct = null;
         resetGuide();
@@ -5641,7 +5642,12 @@ public final class MainActivity extends Activity {
         endPlayback();
         if (direct != null) {
             directSetup.signOut(direct);
+            getPreferences(MODE_PRIVATE).edit().putBoolean("chooseConnectionOnLaunch", true).apply();
             direct = null;
+            base = "";
+            token = null;
+            returnChannel = null;
+            restoreLiveOnStartup = false;
             resetGuide();
             directSetup.welcome();
             return;

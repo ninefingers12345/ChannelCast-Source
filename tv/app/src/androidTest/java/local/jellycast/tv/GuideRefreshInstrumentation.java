@@ -36,6 +36,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
                 .equals("Jurassic Park (1993)"), "Film display format.");
             verifyWhatsOnViewport();
             verifyMiniGuideBeforeEpg();
+            verifyPlexSignOut();
             verify("plex");
             verify("jellyfin");
             if (!fixturePort.isEmpty()) {
@@ -167,6 +168,54 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             require(outcome[0], "Opening the mini guide must work before visiting the full EPG.");
             require(outcome[1], "Closing the mini guide must retain the same player.");
         } finally { runOnMainSync(host::finish); }
+    }
+
+    private void verifyPlexSignOut() throws Exception {
+        Context context = getTargetContext();
+        String connection = UUID.randomUUID().toString();
+        android.content.Intent intent = new android.content.Intent(context, MainActivity.class)
+            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+        MainActivity host = (MainActivity)startActivitySync(new android.content.Intent(intent).putExtra("jellycast.setup", true));
+        android.content.SharedPreferences preferences = host.getPreferences(Context.MODE_PRIVATE);
+        String previousGateway = preferences.getString("gateway", null);
+        boolean previousChooser = preferences.getBoolean("chooseConnectionOnLaunch", false);
+        android.content.SharedPreferences connections = context.getSharedPreferences("jellycast-connections", Context.MODE_PRIVATE);
+        String previousConnection = connections.getString("active", null);
+        java.lang.reflect.Field direct = MainActivity.class.getDeclaredField("direct");
+        direct.setAccessible(true);
+        DirectProvider plex = new DirectProvider("plex", "https://plex.example", "Fixture", "fixture", "fixture", "fixture", true);
+        try {
+            direct.set(host, new DirectGuide(context, connection, plex));
+            preferences.edit().putString("gateway", "https://server.example").commit();
+            connections.edit().putString("active", connection).commit();
+            try {
+                runOnMainSync(() -> {
+                    host.signOut();
+                    require(hasText(host.getWindow().getDecorView(), "Connect to Jellyfin"), "Sign-out must show the connection chooser.");
+                });
+            } finally { runOnMainSync(host::finish); }
+            require(!connections.contains("active"), "Sign-out must clear the active direct connection.");
+            MainActivity restarted = (MainActivity)startActivitySync(intent);
+            try {
+                runOnMainSync(() -> require(hasText(restarted.getWindow().getDecorView(), "Connect to ChannelCast Server"),
+                    "Relaunch after Plex sign-out must show the chooser even with a saved server address."));
+            } finally { runOnMainSync(restarted::finish); }
+        } finally {
+            preferences.edit().putString("gateway", previousGateway).putBoolean("chooseConnectionOnLaunch", previousChooser).commit();
+            connections.edit().putString("active", previousConnection).commit();
+            context.deleteDatabase("jellycast-direct-" + connection + ".sqlite");
+        }
+    }
+
+    private static boolean hasText(android.view.View view, String label) {
+        if (view instanceof android.widget.TextView && label.contentEquals(((android.widget.TextView)view).getText()))
+            return true;
+        if (view instanceof android.view.ViewGroup) {
+            android.view.ViewGroup group = (android.view.ViewGroup)view;
+            for (int index = 0; index < group.getChildCount(); index++)
+                if (hasText(group.getChildAt(index), label)) return true;
+        }
+        return false;
     }
 
     private void verifyRemoteControls() {
