@@ -87,7 +87,8 @@ internal sealed class Player : Form
 
     private Player()
     {
-        Text = "ChannelCast | Windows Playback Lab";
+        Text = viewerMode ? "ChannelCast" : "ChannelCast Server App";
+        Icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath);
         Font = new Font("Segoe UI", 10);
         ClientSize = new Size(1180, 560);
         MinimumSize = new Size(730, 340);
