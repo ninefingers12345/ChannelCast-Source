@@ -23,7 +23,11 @@ import java.util.Arrays;
 import javax.net.ssl.HttpsURLConnection;
 
 final class ReleaseUpdater {
-    private static final String APK = BuildConfig.UPDATE_APK;
+    private static final boolean UNIVERSAL = "ChannelCast-TV.apk".equals(BuildConfig.UPDATE_APK)
+        && BuildConfig.UPDATE_REPOSITORY.equals("ninefingers12345/ChannelCast")
+        && Arrays.stream(Build.SUPPORTED_ABIS).noneMatch(abi -> abi.equals("arm64-v8a") || abi.equals("armeabi-v7a"));
+    private static final String APK = UNIVERSAL ? "ChannelCast-TV-Universal.apk" : BuildConfig.UPDATE_APK;
+    private static final String MANIFEST = UNIVERSAL ? "channelcast-update-universal.json" : "channelcast-update.json";
     private static final boolean BETA = "ChannelCast-TV-Beta.apk".equals(APK);
     private static final long APK_LIMIT = (BETA ? 192L : 128L) * 1024 * 1024;
     private final Activity activity;
@@ -44,7 +48,7 @@ final class ReleaseUpdater {
         new Thread(() -> {
             try {
                 ByteArrayOutputStream manifest = new ByteArrayOutputStream();
-                download("channelcast-update.json", manifest, 16384);
+                download(MANIFEST, manifest, 16384);
                 JSONObject release = new JSONObject(manifest.toString(StandardCharsets.UTF_8.name()));
                 int versionCode = release.getInt("versionCode");
                 String version = release.getString("versionName");
