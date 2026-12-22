@@ -169,6 +169,8 @@ final class MpvComparison extends SurfaceView implements SurfaceHolder.Callback 
         failure.accept(report);
     }
 
+    PlexTimelineSession timelineSession() { return timeline; }
+
     void stop() {
         stop(false);
     }

@@ -342,6 +342,8 @@ final class DirectGuide {
 
     JSONObject browserProgramme(String id) throws Exception {
         if (provider.plex()) return provider.plexBrowserProgramme(id);
+        try { return provider.jellyfinBrowserProgramme(id); }
+        catch (DirectProvider.Rejected unavailable) { if (unavailable.status != 404) throw unavailable; }
         try (Cursor selected = cache.getReadableDatabase().rawQuery("SELECT body FROM media WHERE id = ?", new String[]{id})) {
             if (!selected.moveToFirst()) throw new DirectProvider.Rejected(404);
             return browserProgramme(id, new JSONObject(selected.getString(0)), cache.resume(id));

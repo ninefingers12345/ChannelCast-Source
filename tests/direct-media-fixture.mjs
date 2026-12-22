@@ -5,6 +5,7 @@ import { once } from 'node:events';
 const port = Number(process.env.JELLYCAST_DIRECT_FIXTURE_PORT ?? 38476);
 const media = await readFile(process.argv[2] ?? 'builds/epg-back-long.mp4');
 const poster = process.env.JELLYCAST_FIXTURE_POSTER ? await readFile(process.env.JELLYCAST_FIXTURE_POSTER) : null;
+const logo = process.env.JELLYCAST_FIXTURE_LOGO ? await readFile(process.env.JELLYCAST_FIXTURE_LOGO) : null;
 const movieBackdrop = process.env.JELLYCAST_FIXTURE_MOVIE_BACKDROP ? await readFile(process.env.JELLYCAST_FIXTURE_MOVIE_BACKDROP) : null;
 const seriesBackdrop = process.env.JELLYCAST_FIXTURE_SERIES_BACKDROP ? await readFile(process.env.JELLYCAST_FIXTURE_SERIES_BACKDROP) : null;
 const id = number => number.toString(16).padStart(32,'0');
@@ -110,9 +111,13 @@ const server = createServer(async (req,res) => {
                 accessToken:plexServerToken,connections:process.env.JELLYCAST_FIXTURE_PLEX_MANUAL ?
                     [null,{local:false,uri:'http://example.com:32400'}] : [{local:true,uri:'http://127.0.0.1:'+port}]}]);
         if (access !== plexServerToken) return json(401,{});
-        if (url.pathname === '/photo/:/transcode' && /\/art\//.test(url.searchParams.get('url') ?? '')) {
+        if (url.pathname === '/photo/:/transcode' && /\/art(?:\/|$)/.test(url.searchParams.get('url') ?? '')) {
             const key = url.searchParams.get('url').split('/')[3];
             return Number(key) >= 300 ? backdrop(movieBackdrop, 'movie') : backdrop(seriesBackdrop, 'series');
+        }
+        if (logo && url.pathname === '/photo/:/transcode' && /\/clearLogo\//.test(url.searchParams.get('url') ?? '')) {
+            events.push('hero-clearlogo');
+            return res.writeHead(200, {'Content-Type':'image/png'}).end(logo);
         }
         if (poster && url.pathname === '/photo/:/transcode') {
             const key = Number((url.searchParams.get('url') ?? '').split('/')[3]);
@@ -196,6 +201,7 @@ const server = createServer(async (req,res) => {
             if (!item) return json(404,{});
             const row = plexRows([item])[0];
             return container({Metadata:[{...row,summary:'Synthetic Plex fixture programme.',
+                Image:logo ? [{type:'clearLogo',url:'/library/metadata/'+row.ratingKey+'/clearLogo/1'}] : [],
                 art:item.Type === 'Movie' && movieBackdrop ? '/library/metadata/'+row.ratingKey+'/art/1' :
                     item.Type === 'Series' && seriesBackdrop ? '/library/metadata/'+row.ratingKey+'/art/1' : undefined,
                 Media:[{Part:[{key:'/library/parts/'+plexId(item.Id)+'/1/sample.mp4'}]}]}]});
@@ -224,6 +230,11 @@ const server = createServer(async (req,res) => {
             json(200,{AccessToken:token,User:{Id:user}}) : json(401,{});
     }
     if (!plex && !req.headers.authorization?.includes('Token="' + token + '"')) return json(401,{});
+    if (url.pathname === '/UserItems/Resume') {
+        return json(200,{Items:[{...episodes[1],UserData:{PlaybackPositionTicks:450000000}}]});
+    }
+    if (logo && /^\/Items\/[^/]+\/Images\/Logo$/.test(url.pathname))
+        return res.writeHead(200, {'Content-Type':'image/png'}).end(logo);
     if (url.pathname.startsWith('/Sessions/Playing') && req.method === 'POST') {
         let payload = '';
         for await (const chunk of req) payload += chunk;

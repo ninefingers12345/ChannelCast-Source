@@ -376,31 +376,19 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
                 } catch (Exception error) { failure[0] = error; }
             });
             if (failure[0] != null) throw failure[0];
-            if (guide.provider.plex()) {
-                awaitLabel(host, "Continue Watching");
-                awaitLabel(host, "Plex Film Picks");
-                runOnMainSync(() -> {
-                    require(findLabel(host.getWindow().getDecorView(), "Hidden on Plex") == null, "Hidden hub appeared.");
-                    require(findLabel(host.getWindow().getDecorView(), "Recommended Channels") == null, "Local channel shelf appeared.");
-                    android.view.View first = host.getCurrentFocus();
-                    require(first != null, "Home did not focus a title.");
-                    first.dispatchKeyEvent(new android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN,
-                        android.view.KeyEvent.KEYCODE_DPAD_DOWN));
-                    android.view.View second = host.getCurrentFocus();
-                    require(second != null && second != first, "Down did not focus the next row.");
-                    second.dispatchKeyEvent(new android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN,
-                        android.view.KeyEvent.KEYCODE_DPAD_UP));
-                    require(host.getCurrentFocus() == first, "Up did not restore the previous row.");
-                });
-            } else awaitLabel(host, "Recently Added");
-            pressLabel(host, "Expand menu");
-            awaitLabel(host, "Collapse menu");
+            awaitLabel(host, "Continue Watching");
+            verifyCarouselNavigation(host, guide.provider.plex());
+            verifyContinueWatchingOffset(host, player);
             pressLabel(host, "Library");
             pressLabel(host, "Films");
             awaitLabel(host, guide.provider.plex() ? "Recently Released Movies" : "Recently Released");
             pressLabel(host, "Change library");
             pressLabel(host, "TV Programmes");
-            awaitLabel(host, guide.provider.plex() ? "Recommended TV" : "Recently Added");
+            awaitLabel(host, guide.provider.plex() ? "Recently Added TV" : "Recently Added");
+            if (guide.provider.plex()) {
+                runOnMainSync(() -> sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_DOWN));
+                awaitLabel(host, "Recommended TV");
+            }
             pressLabel(host, "Browse");
             pressLabel(host, "Comedy series 1");
             pressLabel(host, "Season 1  ·  3 episodes");
@@ -432,6 +420,106 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             awaitLabel(host, "1  ·  Episode 1");
             awaitBrowserSessionReports(guide.provider);
         } finally { runOnMainSync(host::finish); }
+    }
+
+    private void verifyCarouselNavigation(MainActivity host, boolean plex) throws Exception {
+        android.view.View[] first = new android.view.View[1];
+        android.graphics.Rect original = new android.graphics.Rect();
+        runOnMainSync(() -> {
+            android.view.View root = host.getWindow().getDecorView();
+            android.view.View hero = root.findViewWithTag("media.hero");
+            require(hero.getGlobalVisibleRect(original), "Hero is not visible.");
+            android.view.ViewGroup carousel = root.findViewWithTag("media.carousel");
+            require(visibleRows(carousel) == 1, "Home must show exactly one carousel.");
+            android.widget.ProgressBar progress = root.findViewWithTag("media.progress");
+            require(progress != null && progress.getProgress() == 75, "Continue Watching must use the provider’s real 7.5% progress.");
+            require(findLabel(root, "Recommended Channels") == null, "A live-channel shelf appeared.");
+            first[0] = host.getCurrentFocus();
+            require(first[0] != null, "Home did not focus a title.");
+            android.view.View art = ((android.view.ViewGroup)first[0]).getChildAt(0);
+            require(Math.abs(art.getWidth() * 9 - art.getHeight() * 16) < 16, "Continue Watching must be 16:9.");
+        });
+        if (plex) {
+            boolean[] logo = {false};
+            for (int attempt = 0; attempt < 25 && !logo[0]; attempt++) {
+                runOnMainSync(() -> {
+                    android.widget.ImageView target = host.getWindow().getDecorView().findViewWithTag("media.hero.logo");
+                    logo[0] = target.isShown() && target.getDrawable() != null;
+                });
+                if (!logo[0]) Thread.sleep(120);
+            }
+            require(logo[0], "Plex transparent title artwork was not displayed.");
+        }
+        runOnMainSync(() -> sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_DOWN));
+        waitForIdleSync();
+        runOnMainSync(() -> {
+            android.view.View root = host.getWindow().getDecorView();
+            android.view.ViewGroup carousel = root.findViewWithTag("media.carousel");
+            android.graphics.Rect moved = new android.graphics.Rect();
+            root.findViewWithTag("media.hero").getGlobalVisibleRect(moved);
+            require(moved.equals(original) && visibleRows(carousel) == 1, "Switching rows moved the hero or showed two rows.");
+            require(findLabel(root, plex ? "Plex Film Picks" : "Recently Added") != null, "The next shelf did not render.");
+            android.view.View current = host.getCurrentFocus();
+            require(current != null && current != first[0], "Down did not change rows.");
+            android.view.View poster = ((android.view.ViewGroup)current).getChildAt(0);
+            require(poster.getWidth() > 0 && Math.abs(poster.getWidth() * 3 - poster.getHeight() * 2) < 6, "Film posters must be 2:3.");
+            sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_UP);
+        });
+        waitForIdleSync();
+        runOnMainSync(() -> {
+            require(host.getCurrentFocus() == first[0], "Up did not restore the previous item.");
+            sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_LEFT);
+        });
+        Thread.sleep(400);
+        runOnMainSync(() -> {
+            android.view.View root = host.getWindow().getDecorView();
+            android.view.View sidebar = root.findViewWithTag("media.sidebar");
+            require(sidebar.hasFocus() && sidebar.getWidth() > original.width() / 7, "The sidebar did not expand automatically.");
+            android.graphics.Rect expanded = new android.graphics.Rect();
+            root.findViewWithTag("media.hero").getGlobalVisibleRect(expanded);
+            require(expanded.equals(original), "Expanding the sidebar moved the hero.");
+            sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_RIGHT);
+            require(host.getCurrentFocus() == first[0], "Right did not return to the selected poster.");
+        });
+        Thread.sleep(400);
+        runOnMainSync(() -> {
+            android.view.View sidebar = host.getWindow().getDecorView().findViewWithTag("media.sidebar");
+            require(!sidebar.hasFocus() && sidebar.getWidth() < original.width() / 8, "The sidebar did not collapse automatically.");
+        });
+    }
+
+    private void verifyContinueWatchingOffset(MainActivity host, java.lang.reflect.Field player) throws Exception {
+        runOnMainSync(() -> host.getCurrentFocus().performClick());
+        long[] position = {-1};
+        for (int attempt = 0; attempt < 35 && position[0] < 0; attempt++) {
+            runOnMainSync(() -> {
+                try {
+                    androidx.media3.common.Player active = (androidx.media3.common.Player)player.get(host);
+                    if (active != null && active.isPlaying()) position[0] = active.getCurrentPosition();
+                } catch (IllegalAccessException error) { throw new AssertionError(error); }
+            });
+            if (position[0] < 0) Thread.sleep(180);
+        }
+        require(position[0] >= 45_000 && position[0] < 52_000, "Continue Watching resumed at " + position[0] + " ms.");
+        runOnMainSync(() -> {
+            host.onBackPressed();
+            try { if (player.get(host) != null) host.onBackPressed(); }
+            catch (IllegalAccessException error) { throw new AssertionError(error); }
+        });
+        awaitLabel(host, "Continue Watching");
+    }
+
+    private int visibleRows(android.view.ViewGroup carousel) {
+        int visible = 0;
+        for (int i = 0; i < carousel.getChildCount(); i++)
+            if (carousel.getChildAt(i).isShown()) visible++;
+        return visible;
+    }
+
+    private void sendDirectionalKey(MainActivity host, int key) {
+        android.view.View focus = host.getCurrentFocus();
+        require(focus != null, "The media browser lost focus.");
+        focus.dispatchKeyEvent(new android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, key));
     }
 
     private void verifyGuideDoesNotReportViewing(DirectGuide guide) throws Exception {

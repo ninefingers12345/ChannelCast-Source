@@ -26,6 +26,7 @@ final class PlexTimelineSession {
     private String lastState = "";
     private long lastSent;
     private boolean stopped;
+    private final java.util.concurrent.CountDownLatch stopSent = new java.util.concurrent.CountDownLatch(1);
 
     PlexTimelineSession(DirectProvider provider, String item, String session) {
         this.provider = provider;
@@ -43,8 +44,11 @@ final class PlexTimelineSession {
         if ("stopped".equals(state)) {
             stopped = true;
             worker.execute(() -> {
-                send(state, position, duration);
-                client.connectionPool().evictAll();
+                try { send(state, position, duration); }
+                finally {
+                    client.connectionPool().evictAll();
+                    stopSent.countDown();
+                }
             });
             worker.shutdown();
             return;
@@ -60,6 +64,10 @@ final class PlexTimelineSession {
                 pending.set(false);
             }
         });
+    }
+
+    void awaitStop() throws InterruptedException {
+        stopSent.await(4500, TimeUnit.MILLISECONDS);
     }
 
     String lastResult() {

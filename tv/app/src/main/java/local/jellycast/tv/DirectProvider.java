@@ -773,7 +773,7 @@ final class DirectProvider {
                 JSONObject card = plexBrowserCard(rows.optJSONObject(j));
                 if (card != null) items.put(card);
             }
-            if (items.length() > 0) result.put(json("title", title, "items", items));
+            if (items.length() > 0) result.put(json("title", title, "items", items, "continuing", "home.continue".equals(field(hub, "hubIdentifier"))));
         }
         return result;
     }
@@ -817,7 +817,7 @@ final class DirectProvider {
         if (!id.matches("[0-9]{1,36}")) throw new Rejected(404);
         JSONArray results = array(get("/library/metadata/" + id).optJSONObject("MediaContainer"), "Metadata");
         JSONObject programme = plexBrowserCard(results.optJSONObject(0));
-        if (programme == null || programme.optBoolean("tv") || !id.equals(programme.optString("itemId"))) throw new Rejected(404);
+        if (programme == null || programme.optBoolean("tv") || "collection".equals(programme.optString("mediaType")) || !id.equals(programme.optString("itemId"))) throw new Rejected(404);
         return programme;
     }
 
@@ -836,7 +836,7 @@ final class DirectProvider {
     private JSONObject plexBrowserCard(JSONObject row) {
         String id = field(row, "ratingKey"), type = field(row, "type"), title = field(row, "title");
         if (!id.matches("[0-9]{1,36}") || title.isEmpty() ||
-            !("movie".equals(type) || "show".equals(type) || "episode".equals(type) || "clip".equals(type))) return null;
+            !("movie".equals(type) || "show".equals(type) || "episode".equals(type) || "clip".equals(type) || "collection".equals(type))) return null;
         boolean episode = "episode".equals(type);
         String series = episode ? field(row, "grandparentRatingKey") : "";
         long duration = row.optLong("duration");
@@ -847,6 +847,131 @@ final class DirectProvider {
             "summary", field(row, "summary"), "rating", field(row, "contentRating"), "year", row.optInt("year"),
             "durationMs", duration, "resumeMs", offset > 0 && (duration <= 0 || offset < duration) ? offset : 0,
             "season", row.optInt("parentIndex", -1), "episode", row.optInt("index", -1), "mediaType", type);
+    }
+
+    List<JSONObject> plexBrowserCollection(String id) throws Exception {
+        if (!validId(id)) throw new Rejected(404);
+        List<JSONObject> items = new ArrayList<>();
+        pages("/library/metadata/" + id + "/children", true, row -> {
+            JSONObject item = plexBrowserCard(row);
+            if (item != null && !id.equals(item.optString("itemId"))) items.add(item);
+        });
+        return items;
+    }
+
+    List<JSONObject> jellyfinBrowserResume() throws Exception {
+        String route = "/UserItems/Resume?userId=" + encode(user) +
+            "&mediaTypes=Video&limit=16&fields=Overview&enableUserData=true";
+        JSONArray entries;
+        try { entries = array(get(route), "Items"); }
+        catch (Rejected unavailable) {
+            if (unavailable.status != 404) throw unavailable;
+            entries = array(get("/Users/" + encode(user) + "/Items/Resume?mediaTypes=Video&limit=16&fields=Overview"), "Items");
+        }
+        List<JSONObject> result = new ArrayList<>();
+        for (int i = 0; i < Math.min(entries.length(), 16); i++) {
+            JSONObject item = jellyfinBrowserCard(entries.optJSONObject(i));
+            if (item != null && item.optLong("resumeMs") > 0) result.add(item);
+        }
+        return result;
+    }
+
+    JSONObject jellyfinBrowserProgramme(String id) throws Exception {
+        if (!validId(id)) throw new Rejected(404);
+        JSONObject item = jellyfinBrowserCard(get("/Items/" + id + "?userId=" + encode(user)));
+        if (item == null || !id.equalsIgnoreCase(item.optString("itemId"))) throw new Rejected(404);
+        return item;
+    }
+
+    private JSONObject jellyfinBrowserCard(JSONObject row) {
+        String id = field(row, "Id"), type = field(row, "Type"), title = field(row, "Name");
+        if (!validId(id) || title.isEmpty() || !(type.equals("Movie") || type.equals("Episode"))) return null;
+        boolean episode = type.equals("Episode");
+        String series = episode ? field(row, "SeriesId") : "";
+        long duration = row.optLong("RunTimeTicks") / 10000;
+        JSONObject userData = row.optJSONObject("UserData");
+        long position = userData == null ? 0 : userData.optLong("PlaybackPositionTicks") / 10000;
+        return json("id", "media/" + id, "key", type + ":" + id, "itemId", id, "label", title, "title", title,
+            "artId", validId(series) ? series : id, "seriesId", series, "seriesTitle", field(row, "SeriesName"),
+            "season", row.optInt("ParentIndexNumber", -1), "episode", row.optInt("IndexNumber", -1),
+            "summary", field(row, "Overview"), "rating", field(row, "OfficialRating"), "year", row.optInt("ProductionYear"),
+            "durationMs", duration, "resumeMs", position > 0 && position < duration ? position : 0,
+            "mediaType", episode ? "episode" : "movie");
+    }
+
+    static final class BrowserArtwork {
+        final android.graphics.Bitmap background, logo;
+        final String summary;
+
+        BrowserArtwork(android.graphics.Bitmap background, android.graphics.Bitmap logo, String summary) {
+            this.background = background;
+            this.logo = logo;
+            this.summary = summary;
+        }
+    }
+
+    BrowserArtwork browserHeroArtwork(String id, int width) throws Exception {
+        if (!validId(id)) return new BrowserArtwork(null, null, "");
+        JSONObject row = plex() ? array(get("/library/metadata/" + id + "?includeImages=1")
+            .optJSONObject("MediaContainer"), "Metadata").optJSONObject(0) :
+            get("/Items/" + id + "?userId=" + encode(user));
+        int height = width * 9 / 16;
+        String background = "";
+        String logo = "";
+        if (plex()) {
+            String art = plexBrowserImage(row, "background", "art");
+            if (!art.isEmpty()) background = browserImageTranscode(art, width, height, "jpg");
+            String clear = plexBrowserImage(row, "clearLogo", "clearLogo");
+            if (!clear.isEmpty()) logo = browserImageTranscode(clear, 1024, 420, "png");
+        } else {
+            String tag = array(row, "BackdropImageTags").optString(0);
+            if (!tag.isEmpty()) background = "/Items/" + id + "/Images/Backdrop/0?maxWidth=" + width +
+                "&maxHeight=" + height + "&quality=88&tag=" + encode(tag);
+            String clear = field(row == null ? null : row.optJSONObject("ImageTags"), "Logo");
+            if (!clear.isEmpty()) logo = "/Items/" + id + "/Images/Logo?maxWidth=1024&maxHeight=420&tag=" + encode(clear);
+        }
+        android.graphics.Bitmap backgroundImage = null, logoImage = null;
+        if (!background.isEmpty()) try { backgroundImage = providerImage(background, true, width, height, 6 * 1024 * 1024); }
+        catch (Exception ignored) { }
+        if (!logo.isEmpty()) try { logoImage = providerImage(logo, false, 1024, 420, 1024 * 1024); }
+        catch (Exception ignored) { }
+        return new BrowserArtwork(backgroundImage, logoImage, field(row, plex() ? "summary" : "Overview"));
+    }
+
+    private String plexBrowserImage(JSONObject row, String type, String fieldName) {
+        String path = field(row, fieldName);
+        if (path.matches("/library/metadata/[0-9]+/(?:art|thumb|clearLogo)(?:/[0-9]+)?")) return path;
+        JSONArray images = array(row, "Image");
+        for (int i = 0; i < images.length(); i++) {
+            JSONObject image = images.optJSONObject(i);
+            String url = field(image, "url");
+            if (type.equalsIgnoreCase(field(image, "type")) &&
+                url.matches("/library/metadata/[0-9]+/(?:art|thumb|clearLogo)(?:/[0-9]+)?")) return url;
+        }
+        return "";
+    }
+
+    private String browserImageTranscode(String path, int width, int height, String format) {
+        return "/photo/:/transcode?width=" + width + "&height=" + height +
+            "&minSize=0&upscale=0&format=" + format + "&url=" + encode(path);
+    }
+
+    android.graphics.Bitmap browserThumbnail(String id, String itemId, boolean landscape, boolean episode) throws Exception {
+        if (!validId(id)) return null;
+        if (landscape) {
+            String imageId = episode && validId(itemId) ? itemId : id;
+            if (episode) {
+                android.graphics.Bitmap still = stationPoster(imageId, 320, 180);
+                if (still != null && still.getWidth() >= still.getHeight()) return still;
+            }
+            String path = plex() ? browserImageTranscode("/library/metadata/" + id + "/art", 384, 216, "jpg") :
+                "/Items/" + id + "/Images/Backdrop/0?maxWidth=384&maxHeight=216&quality=85";
+            if (!path.isEmpty()) {
+                android.graphics.Bitmap backdrop = guideBackdrop(path);
+                if (backdrop != null) return backdrop;
+            }
+        }
+        return stationPoster(id, 240, 360);
     }
 
     android.graphics.Bitmap stationPoster(String id) throws Exception {
@@ -892,6 +1017,10 @@ final class DirectProvider {
     }
 
     private android.graphics.Bitmap providerImage(String path, boolean backdrop) throws Exception {
+        return providerImage(path, backdrop, backdrop ? 960 : 720, backdrop ? 540 : 1080, 512 * 1024);
+    }
+
+    private android.graphics.Bitmap providerImage(String path, boolean backdrop, int width, int height, int maxBytes) throws Exception {
         if (Thread.currentThread().isInterrupted()) return null;
         HttpURLConnection connection = ServerAddress.open(origin, path, preview);
         connection.setConnectTimeout(3500);
@@ -903,7 +1032,7 @@ final class DirectProvider {
             try (InputStream input = connection.getInputStream(); ByteArrayOutputStream bytes = new ByteArrayOutputStream()) {
                 byte[] buffer = new byte[4096];
                 for (int count; (count = input.read(buffer)) != -1;) {
-                    if (Thread.currentThread().isInterrupted() || bytes.size() + count > 512 * 1024) return null;
+                    if (Thread.currentThread().isInterrupted() || bytes.size() + count > maxBytes) return null;
                     bytes.write(buffer, 0, count);
                 }
                 byte[] image = bytes.toByteArray();
@@ -911,7 +1040,7 @@ final class DirectProvider {
                 options.inJustDecodeBounds = true;
                 android.graphics.BitmapFactory.decodeByteArray(image, 0, image.length, options);
                 if (options.outWidth <= 0 || options.outHeight <= 0 ||
-                    options.outWidth > (backdrop ? 960 : 720) || options.outHeight > (backdrop ? 540 : 1080)) return null;
+                    options.outWidth > width || options.outHeight > height) return null;
                 if (backdrop) options.inPreferredConfig = android.graphics.Bitmap.Config.RGB_565;
                 options.inJustDecodeBounds = false;
                 return android.graphics.BitmapFactory.decodeByteArray(image, 0, image.length, options);

@@ -1284,32 +1284,45 @@ public final class MainActivity extends Activity {
         });
     }
 
-    void mediaBrowserScreen(String title, Runnable previous, View sidebar) {
+    FrameLayout mediaBrowserScreen(String title, Runnable previous, View sidebar) {
         screen(title, previous);
         View content = (View)layout.getParent();
-        ViewGroup root = (ViewGroup)content.getParent();
-        root.removeView(content);
-        LinearLayout frame = new LinearLayout(this);
-        frame.setOrientation(LinearLayout.HORIZONTAL);
+        ((ViewGroup)content.getParent()).removeView(content);
+        FrameLayout frame = new FrameLayout(this);
         frame.setBackgroundColor(TvTheme.background());
-        frame.addView(sidebar, new LinearLayout.LayoutParams(-2, -1));
-        frame.addView(content, new LinearLayout.LayoutParams(0, -1, 1));
-        setContentView(frame);
-    }
-
-    void pinBrowserHero(View hero) {
-        View scroll = (View)layout.getParent();
-        LinearLayout outer = (LinearLayout)scroll.getParent();
-        outer.removeView(scroll);
         LinearLayout pane = new LinearLayout(this);
         pane.setOrientation(LinearLayout.VERTICAL);
-        pane.addView(hero, new LinearLayout.LayoutParams(-1, dp(230)));
-        pane.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
-        layout.setPadding(dp(32), 0, dp(26), dp(18));
-        outer.addView(pane, new LinearLayout.LayoutParams(0, -1, 1));
+        pane.addView(content, new LinearLayout.LayoutParams(-1, 0, 1));
+        FrameLayout.LayoutParams body = new FrameLayout.LayoutParams(-1, -1);
+        body.setMarginStart(dp(62));
+        frame.addView(pane, body);
+        frame.addView(sidebar, new FrameLayout.LayoutParams(dp(62), -1, Gravity.START));
+        setContentView(frame);
+        return frame;
+    }
+
+    void pinBrowserHero(View hero, int height) {
+        View scroll = (View)layout.getParent();
+        LinearLayout pane = (LinearLayout)scroll.getParent();
+        pane.addView(hero, 0, new LinearLayout.LayoutParams(-1, dp(height)));
+        layout.setPadding(dp(26), 0, dp(22), 0);
     }
 
     private PlexTimelineSession browserPlexTimeline;
+    private record BrowserStop(DirectGuide source, PlexTimelineSession timeline) {}
+    private volatile BrowserStop browserStop;
+
+    void awaitBrowserProgress(DirectGuide source) throws InterruptedException {
+        BrowserStop pending = browserStop;
+        if (pending != null && pending.source() == source) {
+            pending.timeline().awaitStop();
+            if (browserStop == pending) browserStop = null;
+        }
+    }
+
+    private void rememberBrowserStop(PlexTimelineSession timeline) {
+        if (timeline != null && direct != null) browserStop = new BrowserStop(direct, timeline);
+    }
 
     private void reportBrowserTimeline(boolean stopped) {
         if (browserPlexTimeline == null || player == null) return;
@@ -1320,7 +1333,10 @@ public final class MainActivity extends Activity {
         String state = stopped ? "stopped" : !player.getPlayWhenReady() ? "paused" :
             player.getPlaybackState() == Player.STATE_BUFFERING ? "buffering" : "playing";
         browserPlexTimeline.report(state, position, duration);
-        if (stopped) browserPlexTimeline = null;
+        if (stopped) {
+            rememberBrowserStop(browserPlexTimeline);
+            browserPlexTimeline = null;
+        }
     }
 
     private Runnable mediaBrowserReturn;
@@ -1356,20 +1372,39 @@ public final class MainActivity extends Activity {
         if (returnToDetails != null) returnToDetails.run();
     }
 
-    void loadBrowserBackdrop(DirectGuide source, String id, java.util.function.Consumer<Bitmap> display) {
-        if (id.isEmpty()) return;
+    private final ExecutorService browserHeroNetwork = Executors.newSingleThreadExecutor();
+
+    java.util.concurrent.Future<?> loadBrowserHero(DirectGuide source, String id,
+            java.util.function.Consumer<DirectProvider.BrowserArtwork> display) {
+        long generation = viewGeneration;
+        android.app.ActivityManager memory = getSystemService(android.app.ActivityManager.class);
+        int width = getResources().getDisplayMetrics().widthPixels >= 3000 && memory != null && !memory.isLowRamDevice()
+            ? 3840 : 1920;
+        return browserHeroNetwork.submit(() -> {
+            if (generation != viewGeneration || Thread.currentThread().isInterrupted()) return;
+            DirectProvider.BrowserArtwork result;
+            try { result = source.provider.browserHeroArtwork(id, width); }
+            catch (Exception ignored) { result = new DirectProvider.BrowserArtwork(null, null, ""); }
+            if (Thread.currentThread().isInterrupted()) return;
+            DirectProvider.BrowserArtwork artwork = result;
+            runOnUiThread(() -> {
+                if (generation == viewGeneration && direct == source && !isFinishing()) display.accept(artwork);
+            });
+        });
+    }
+
+    void loadBrowserThumbnail(DirectGuide source, String id, String item, boolean landscape, boolean episode,
+            java.util.function.Consumer<Bitmap> display) {
         long generation = viewGeneration;
         browserArtworkNetwork.execute(() -> {
             if (generation != viewGeneration || Thread.currentThread().isInterrupted()) return;
-            try {
-                Bitmap result = backdropBitmap(source, source.provider.seriesBackdrop(id));
-                if (result == null) result = source.provider.stationPoster(id, 320, 480);
-                Bitmap bitmap = result;
-                runOnUiThread(() -> {
-                    if (bitmap != null && generation == viewGeneration && direct == source && !isFinishing())
-                        display.accept(bitmap);
-                });
-            } catch (Exception ignored) { }
+            Bitmap result;
+            try { result = source.provider.browserThumbnail(id, item, landscape, episode); }
+            catch (Exception ignored) { result = null; }
+            Bitmap artwork = result;
+            runOnUiThread(() -> {
+                if (generation == viewGeneration && direct == source && !isFinishing()) display.accept(artwork);
+            });
         });
     }
 
@@ -3919,7 +3954,10 @@ public final class MainActivity extends Activity {
             mpvDialog = null;
             mpvPlayer = null;
             view.stop();
-            if (mediaBrowserReturn != null) finishBrowserPlayback();
+            if (mediaBrowserReturn != null) {
+                rememberBrowserStop(view.timelineSession());
+                finishBrowserPlayback();
+            }
             else endPlayback();
         });
         dialog.show();
@@ -5704,7 +5742,10 @@ public final class MainActivity extends Activity {
         reportBrowserTimeline(true);
         mediaBrowserReturn = null;
         stopPlexRanges();
-        if (mpvPlayer != null) mpvPlayer.stop();
+        if (mpvPlayer != null) {
+            if (browserPlayback) rememberBrowserStop(mpvPlayer.timelineSession());
+            mpvPlayer.stop();
+        }
         if (mpvDialog != null) {
             android.app.Dialog dialog = mpvDialog;
             mpvDialog = null;
@@ -5867,6 +5908,7 @@ public final class MainActivity extends Activity {
         detailsNetwork.shutdownNow();
         artworkNetwork.shutdownNow();
         browserArtworkNetwork.shutdownNow();
+        browserHeroNetwork.shutdownNow();
         directSetup.close();
         tuneLookup.shutdownNow();
         super.onDestroy();
