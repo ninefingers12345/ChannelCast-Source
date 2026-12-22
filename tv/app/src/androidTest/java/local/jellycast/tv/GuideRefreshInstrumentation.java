@@ -470,22 +470,31 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             require(host.getCurrentFocus() == first[0], "Up did not restore the previous item.");
             sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_LEFT);
         });
-        Thread.sleep(400);
+        awaitSidebarWidth(host, 190, true);
         runOnMainSync(() -> {
             android.view.View root = host.getWindow().getDecorView();
-            android.view.View sidebar = root.findViewWithTag("media.sidebar");
-            require(sidebar.hasFocus() && sidebar.getWidth() > original.width() / 7, "The sidebar did not expand automatically.");
             android.graphics.Rect expanded = new android.graphics.Rect();
             root.findViewWithTag("media.hero").getGlobalVisibleRect(expanded);
             require(expanded.equals(original), "Expanding the sidebar moved the hero.");
             sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_RIGHT);
             require(host.getCurrentFocus() == first[0], "Right did not return to the selected poster.");
         });
-        Thread.sleep(400);
-        runOnMainSync(() -> {
-            android.view.View sidebar = host.getWindow().getDecorView().findViewWithTag("media.sidebar");
-            require(!sidebar.hasFocus() && sidebar.getWidth() < original.width() / 8, "The sidebar did not collapse automatically.");
-        });
+        awaitSidebarWidth(host, 62, false);
+    }
+
+    private void awaitSidebarWidth(MainActivity host, int widthDp, boolean focused) throws InterruptedException {
+        int expected = Math.round(widthDp * host.getResources().getDisplayMetrics().density);
+        int[] width = {0};
+        boolean[] complete = {false};
+        for (int attempt = 0; attempt < 30 && !complete[0]; attempt++) {
+            runOnMainSync(() -> {
+                android.view.View sidebar = host.getWindow().getDecorView().findViewWithTag("media.sidebar");
+                width[0] = sidebar.getWidth();
+                complete[0] = width[0] == expected && sidebar.hasFocus() == focused;
+            });
+            if (!complete[0]) Thread.sleep(100);
+        }
+        require(complete[0], "Sidebar width " + width[0] + " did not settle at " + expected + " pixels.");
     }
 
     private void verifyContinueWatchingOffset(MainActivity host, java.lang.reflect.Field player) throws Exception {
