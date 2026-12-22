@@ -48,11 +48,11 @@ final class MpvComparison extends SurfaceView implements SurfaceHolder.Callback 
 
     MpvComparison(Context context, DirectProvider provider, DirectProvider.Playback media, long startPosition,
             Consumer<String> failure, Runnable finished) {
-        this(context, provider, media, startPosition, failure, finished, null);
+        this(context, provider, media, startPosition, failure, finished, true, null);
     }
 
     MpvComparison(Context context, DirectProvider provider, DirectProvider.Playback media, long startPosition,
-            Consumer<String> failure, Runnable finished, java.util.function.LongConsumer savePosition) {
+            Consumer<String> failure, Runnable finished, boolean trackViewing, java.util.function.LongConsumer savePosition) {
         super(context);
         this.provider = provider;
         this.media = media;
@@ -60,7 +60,7 @@ final class MpvComparison extends SurfaceView implements SurfaceHolder.Callback 
         this.failure = failure;
         this.finished = finished;
         this.savePosition = savePosition;
-        timeline = new PlexTimelineSession(provider, media.item, session);
+        timeline = trackViewing ? new PlexTimelineSession(provider, media.item, session) : null;
         getHolder().addCallback(this);
         setFocusableInTouchMode(true);
         setKeepScreenOn(true);
@@ -113,7 +113,7 @@ final class MpvComparison extends SurfaceView implements SurfaceHolder.Callback 
                 player.attachSurfaces(surface, null, 1, 0, "gpu-next");
                 player.command("loadfile", url);
                 loaded = true;
-                main.post(sample);
+                if (timeline != null) main.post(sample);
             } catch (Exception | LinkageError error) {
                 main.post(() -> fail("mpv startup failed / " + error.getClass().getSimpleName()));
             }
@@ -164,7 +164,7 @@ final class MpvComparison extends SurfaceView implements SurfaceHolder.Callback 
         if (stopped.get()) return;
         String report = "Playback Lab " + BuildConfig.VERSION_NAME + " / mpv direct play\n" + reason +
             "\nRoute: " + provider.plexRoute + "\nElapsed: " + (SystemClock.elapsedRealtime() - started) +
-            " ms\nLast Plex timeline result: " + timeline.lastResult();
+            " ms" + (timeline == null ? "" : "\nLast Plex timeline result: " + timeline.lastResult());
         stop();
         failure.accept(report);
     }
@@ -180,7 +180,7 @@ final class MpvComparison extends SurfaceView implements SurfaceHolder.Callback 
             try {
                 long position = loaded ? millis("time-pos") : startPosition;
                 long duration = loaded ? millis("duration") : 0;
-                timeline.report("stopped", completed && duration > 0 ? duration : position, duration);
+                if (timeline != null) timeline.report("stopped", completed && duration > 0 ? duration : position, duration);
                 if (loaded && savePosition != null) savePosition.accept(completed ? 0 : position);
             } finally {
                 try {

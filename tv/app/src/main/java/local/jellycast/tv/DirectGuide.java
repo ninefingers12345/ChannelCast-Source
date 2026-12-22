@@ -1195,13 +1195,14 @@ final class DirectGuide {
     }
 
     private long playbackPosition;
+    private boolean trackViewing;
 
     Object request(String method, String path, JSONObject payload) throws Exception {
         Matcher localMedia = LOCAL_MEDIA.matcher(path);
         if (method.equals("POST") && localMedia.matches()) {
             String id = localMedia.group(1);
             browserProgramme(id);
-            return playItem(id, path.endsWith("/720p"), payload == null ? 0 : payload.optInt("profile"));
+            return playItem(id, path.endsWith("/720p"), payload == null ? 0 : payload.optInt("profile"), true);
         }
         Matcher localEpisode = LOCAL_EPISODE.matcher(path);
         if (method.equals("POST") && localEpisode.matches()) {
@@ -1210,7 +1211,7 @@ final class DirectGuide {
                 if (!selected.moveToFirst() || new JSONObject(selected.getString(0)).optString("series").isEmpty())
                     throw new DirectProvider.Rejected(404);
             }
-            return playItem(id, path.endsWith("/720p"), payload == null ? 0 : payload.optInt("profile"));
+            return playItem(id, path.endsWith("/720p"), payload == null ? 0 : payload.optInt("profile"), false);
         }
         Matcher grid = GRID.matcher(path);
         if (grid.matches()) {
@@ -1260,32 +1261,33 @@ final class DirectGuide {
                 long start = anchor + cycle * lineup.duration() + lineup.start(index, shift);
                 if (Math.abs(System.currentTimeMillis() - start) > 8 * DirectSchedule.DAY)
                     throw new IllegalStateException("Programme outside the viewing window.");
-                return playItem(item.id, path.endsWith("/720p"), payload == null ? 0 : payload.optInt("profile"));
+                return playItem(item.id, path.endsWith("/720p"), payload == null ? 0 : payload.optInt("profile"), false);
             }
         }
         if (path.equals("/session") && method.equals("DELETE")) {
-            if (playing != null) report(playing, playbackPosition, "stop");
-            playing = null;
+            stopPlayback();
         } else if (path.equals("/session/progress") && payload != null) {
             String item = payload.optString("playbackId");
             long position = payload.optLong("positionMs");
-            if (playing != null && item.equals(playing.item)) {
+            if (trackViewing && playing != null && item.equals(playing.item)) {
                 cache.progress(item, position);
                 playbackPosition = position;
                 report(playing, position, payload.optBoolean("isPaused") ? "paused" : "progress");
             }
         } else if (path.equals("/session/keepalive") && playing != null) {
-            if (payload != null) playbackPosition = payload.optLong("positionMs", playbackPosition);
-            report(playing, playbackPosition, payload != null && payload.optBoolean("isPaused") ? "paused" : "progress");
+            if (trackViewing) {
+                if (payload != null) playbackPosition = payload.optLong("positionMs", playbackPosition);
+                report(playing, playbackPosition, payload != null && payload.optBoolean("isPaused") ? "paused" : "progress");
+            } else {
+                try { provider.keepEncodingAlive(playing); }
+                catch (Exception ignored) { }
+            }
         }
         return new JSONObject();
     }
 
-    JSONObject playItem(String id, boolean converted, int profile) throws Exception {
-        if (playing != null) {
-            report(playing, playbackPosition, "stop");
-            playing = null;
-        }
+    JSONObject playItem(String id, boolean converted, int profile, boolean track) throws Exception {
+        stopPlayback();
         DirectProvider.Playback next;
         try {
             next = provider.play(id, converted, profile);
@@ -1294,9 +1296,20 @@ final class DirectGuide {
             next = provider.play(id, true);
         }
         playing = next;
+        trackViewing = track;
         playbackPosition = 0;
-        report(next, 0, "start");
+        if (trackViewing) report(next, 0, "start");
         return DirectProvider.json("path", next.path, "playbackId", id, "conversion", next.conversion, "resumeMs", cache.resume(id));
+    }
+
+    private void stopPlayback() {
+        DirectProvider.Playback session = playing;
+        if (session == null) return;
+        playing = null;
+        if (trackViewing) report(session, playbackPosition, "stop");
+        else try { provider.stopEncoding(session); }
+        catch (Exception ignored) { }
+        trackViewing = false;
     }
 
     private void report(DirectProvider.Playback play, long position, String event) {

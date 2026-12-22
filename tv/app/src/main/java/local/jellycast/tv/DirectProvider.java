@@ -1218,6 +1218,18 @@ final class DirectProvider {
         return target.getRawPath() + (query.isEmpty() ? "" : "?" + android.text.TextUtils.join("&", query));
     }
 
+    void keepEncodingAlive(Playback play) throws Exception {
+        if (!plex() && play.conversion && !play.session.isEmpty())
+            send("/Sessions/Playing/Ping?playSessionId=" + encode(play.session), "POST", null);
+    }
+
+    void stopEncoding(Playback play) throws Exception {
+        if (!play.conversion || play.session.isEmpty()) return;
+        if (plex()) get("/video/:/transcode/universal/stop?session=" + encode(play.session));
+        else send("/Videos/ActiveEncodings?deviceId=" + encode(device) +
+            "&playSessionId=" + encode(play.session), "DELETE", null);
+    }
+
     void report(Playback play, long position, String event) throws Exception {
         if (plex()) {
             if (event.equals("stop") && play.conversion) {

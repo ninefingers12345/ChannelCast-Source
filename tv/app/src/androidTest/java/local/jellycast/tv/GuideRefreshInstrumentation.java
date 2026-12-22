@@ -322,6 +322,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
                 largestLibrary = Math.max(largestLibrary, counts.getInt(ids.next()));
             require(largestLibrary >= 10, "Short upstream pages truncated the library.");
             verifyMediaBrowser(guide);
+            verifyGuideDoesNotReportViewing(guide);
             require(guide.refreshSchedules(null, null) > 0, "Generated schedules could not be refreshed.");
             long now = System.currentTimeMillis();
             String guideBefore = guide.discoveryWindow(now, now + 1).toString();
@@ -409,6 +410,43 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             awaitLabel(host, "1  ·  Episode 1");
             awaitBrowserSessionReports(guide.provider);
         } finally { runOnMainSync(host::finish); }
+    }
+
+    private void verifyGuideDoesNotReportViewing(DirectGuide guide) throws Exception {
+        int before = watchEventCount(guide.provider);
+        long now = System.currentTimeMillis();
+        JSONArray channels = guide.discoveryWindow(now, now + 1);
+        JSONObject programme = null;
+        for (int index = 0; index < channels.length() && programme == null; index++)
+            programme = DirectProvider.array(channels.getJSONObject(index), "programmes").optJSONObject(0);
+        require(programme != null, "No fixture programme was scheduled.");
+        String identifier = programme.getString("id");
+        int separator = identifier.indexOf('/');
+        String path = "/channels/" + identifier.substring(0, separator) + "/programmes" + identifier.substring(separator) + "/play";
+        JSONObject stream = (JSONObject)guide.request("POST", path, null);
+        String mediaId = stream.getString("playbackId");
+        long resume = guide.cache.resume(mediaId);
+        guide.request("POST", "/session/keepalive", DirectProvider.json("positionMs", 600000));
+        guide.request("POST", "/session/progress", DirectProvider.json("playbackId", mediaId, "positionMs", 600000));
+        guide.request("DELETE", "/session", null);
+        require(guide.cache.resume(mediaId) == resume, "Guide playback changed the local resume position.");
+        require(watchEventCount(guide.provider) == before, "Guide playback updated provider watch history.");
+    }
+
+    private int watchEventCount(DirectProvider provider) throws Exception {
+        java.net.URL url = new java.net.URL(provider.origin + "/events");
+        try (java.io.InputStream body = url.openStream()) {
+            java.io.ByteArrayOutputStream data = new java.io.ByteArrayOutputStream();
+            byte[] buffer = new byte[4096];
+            for (int count; (count = body.read(buffer)) != -1;) data.write(buffer, 0, count);
+            JSONArray events = new JSONArray(data.toString("UTF-8"));
+            int matches = 0;
+            for (int i = 0; i < events.length(); i++) {
+                String value = events.optString(i);
+                if (value.startsWith("jellyfin-session:") || value.startsWith("plex-timeline:")) matches++;
+            }
+            return matches;
+        }
     }
 
     private void awaitBrowserSessionReports(DirectProvider provider) throws Exception {

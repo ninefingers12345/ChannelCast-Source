@@ -2730,6 +2730,7 @@ public final class MainActivity extends Activity {
                                      long revision, long startedAt, String reason) {
         String[] id = programme.optString("id").split("/");
         String route;
+        boolean trackViewing = direct != null && id.length == 2 && "media".equals(id[0]);
         if (direct != null && id.length == 2 && "local".equals(id[0]) && id[1].matches("[a-fA-F0-9-]{1,36}"))
             route = "/local/episodes/" + id[1] + "/play";
         else if (direct != null && id.length == 2 && "media".equals(id[0]) && id[1].matches("[a-fA-F0-9-]{1,36}"))
@@ -2779,7 +2780,7 @@ public final class MainActivity extends Activity {
                 boolean recovering = reason.equals("recovery") || reason.equals("plex_endpoint") || reason.equals("compatibility");
                 if (resolved == null && source != null && recovering && mediaId.matches("[a-fA-F0-9-]{1,36}")) {
                     // Recovery belongs to the tuned media, independent of later guide rotations.
-                    resolved = source.playItem(mediaId, conversion, quality == null ? 0 : quality.optInt("profile"));
+                    resolved = source.playItem(mediaId, conversion, quality == null ? 0 : quality.optInt("profile"), trackViewing);
                 }
                 JSONObject result = resolved == null ?
                     (JSONObject)request("POST", route + (conversion ? "/720p" : ""), quality, auth) : resolved;
@@ -2795,9 +2796,9 @@ public final class MainActivity extends Activity {
                     long offset = position == LIVE_POSITION ?
                         Math.max(0, scheduleNow() - programme.optLong("startsAt")) + programme.optLong("mediaOffsetMs") :
                         "restart".equals(reason) ? position : Math.max(position, programme.optLong("mediaOffsetMs"));
-                    if (direct != null && position == 0 && !live && reason.equals("initial") &&
+                    if (trackViewing && position == 0 && !live && reason.equals("initial") &&
                         programme.optLong("endsAt") <= scheduleNow()) offset = result.optLong("resumeMs");
-                    progressId = live ? null : result.optString("playbackId", null);
+                    progressId = trackViewing ? result.optString("playbackId", null) : null;
                     progressDuration = programme.optLong("durationMs");
                     long resumeOffset = Math.min(offset, Math.max(0, progressDuration - 1));
                     boolean sameStream = path.equals(streamPath);
@@ -3890,14 +3891,14 @@ public final class MainActivity extends Activity {
     private void showMpvPlayback(DirectProvider provider, DirectProvider.Playback media, long position,
                                  JSONObject programme) {
         android.app.Dialog dialog = new android.app.Dialog(this, android.R.style.Theme_Material_NoActionBar_Fullscreen);
-        DirectGuide browserSource = mediaBrowserReturn == null ? null : direct;
+        DirectGuide browserSource = programme.optString("id").startsWith("media/") ? direct : null;
         MpvComparison view = new MpvComparison(this, provider, media, position, report -> {
             if (mpvDialog != dialog || isFinishing() || isDestroyed()) return;
             diagnosticEvent(report);
             dialog.dismiss();
             TvTheme.dialog(this).setTitle(programme.optString("title", "Playback stopped"))
                 .setMessage(report).setPositiveButton("Back to guide", null).show();
-        }, dialog::dismiss, browserSource == null ? null : saved -> {
+        }, dialog::dismiss, browserSource != null, browserSource == null ? null : saved -> {
             try { browserSource.cache.progress(media.item, saved); }
             catch (android.database.sqlite.SQLiteException ignored) { }
         });

@@ -30,7 +30,7 @@ test('Jellyfin catalogue, original file, native HLS negotiation and teardown', a
         if (url.pathname === root + 'master.m3u8') return res.end('#EXTM3U\nmain.m3u8\n');
         if (url.pathname === root + 'main.m3u8') return res.end('#EXTM3U\n#EXTINF:4,\nhls1/main/0.ts?api_key=' + token + '\n');
         if (url.pathname === root + 'hls1/main/0.ts') return res.writeHead(200, { 'Content-Type': 'video/mp2t' }).end('segment');
-        if (url.pathname === '/Sessions/Playing/Stopped') return res.writeHead(204).end();
+        if (url.pathname === '/Videos/ActiveEncodings' && req.method === 'DELETE') return res.writeHead(204).end();
         res.writeHead(404).end();
     });
     upstream.listen(0, '127.0.0.1');
@@ -68,8 +68,10 @@ test('Jellyfin catalogue, original file, native HLS negotiation and teardown', a
     assert.equal(await (await stream(pick(index))).text(), 'segment');
     assert.ok(calls.every(call => call.auth.includes('Token="' + token + '"') && !call.params.has('api_key')));
     assert.equal((await get('/session', 'DELETE')).status, 200);
-    assert.equal(calls.at(-1).path, '/Sessions/Playing/Stopped');
-    assert.equal(calls.at(-1).body.PlaySessionId, providerSession);
+    assert.equal(calls.at(-1).path, '/Videos/ActiveEncodings');
+    assert.equal(calls.at(-1).params.get('playSessionId'), providerSession);
+    assert.match(calls.at(-1).params.get('deviceId'), /^[a-f0-9]{32}$/);
+    assert.ok(!calls.some(call => call.path === '/Sessions/Playing/Stopped'));
     assert.equal((await stream(pick(index))).status, 401);
 });
 

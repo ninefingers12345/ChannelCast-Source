@@ -39,7 +39,7 @@ function mediaSource({ upstream, token, provider }) {
     if (!token) throw new Error('Missing media server token.');
     if (!['plex', 'jellyfin'].includes(provider)) throw new Error('Unsupported media provider.');
     const client = randomBytes(16).toString('hex');
-    const jellyfin = provider === 'jellyfin' ? jellyfinProvider({ request: upstreamRequest, base, token }) : undefined;
+    const jellyfin = provider === 'jellyfin' ? jellyfinProvider({ request: upstreamRequest, base, token, deviceId: client }) : undefined;
 
     async function upstreamRequest(path, options = {}) {
         const target = new URL(path, base);
@@ -156,7 +156,7 @@ function mediaTrackOptions(item) {
         const label = track.Title ?? track.title ?? '';
         const codec = track.Codec ?? track.codec ?? '';
         return [{ id: String(id), type, language, label, codec,
-            display: track.DisplayTitle ?? track.displayTitle ?? [language, label, codec].filter(Boolean).join(' · ') }];
+            display: track.DisplayTitle ?? track.displayTitle ?? [language, label, codec].filter(Boolean).join(' ï¿½ ') }];
     });
 }
 
@@ -1117,7 +1117,7 @@ export function gateway({ upstream, token, key, provider = 'plex', extraSources 
                             director: /^movie$/i.test(item.Type ?? item.type ?? '') ? (item.Director?.map(person => person.tag) ??
                                 item.People?.filter(person => person.Type === 'Director').map(person => person.Name) ?? [])
                                 .filter(Boolean).join(', ') : undefined,
-                            genres: (item.Genres ?? item.Genre?.map(row => row.tag) ?? []).filter(Boolean).join(' · ') } : {}),
+                            genres: (item.Genres ?? item.Genre?.map(row => row.tag) ?? []).filter(Boolean).join(' ï¿½ ') } : {}),
                         resolution: item.SeriesName || item.grandparentTitle ? undefined :
                             source.jellyfin ? jellyfinResolution(item.MediaStreams) : plexResolution(item.Media, true),
                         artwork: programme[4] === 'details' ? await programmeArtwork(source, id, item) : undefined,

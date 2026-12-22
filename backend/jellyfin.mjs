@@ -2,7 +2,7 @@ import { hlsSession } from './hls-session.mjs';
 
 const id = /^[a-f0-9]{32}$|^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 
-export function jellyfinProvider({ request, base, token }) {
+export function jellyfinProvider({ request, base, token, deviceId }) {
     async function json(path, options) {
         const result = await request(path, options);
         if (!result.ok) {
@@ -65,9 +65,9 @@ export function jellyfinProvider({ request, base, token }) {
                 if (!path.startsWith(root)) return false;
                 return /^(?:master|main)\.m3u8$|^hls1\/[a-z0-9_-]+\/[0-9]+\.(?:ts|mp4|m4s)$/i.test(path.slice(root.length));
             };
-            async function control(path, body) {
+            async function control(path, method = "POST") {
                 const result = await request(path, {
-                    method: 'POST', headers: jsonHeaders, body: body ? JSON.stringify(body) : undefined,
+                    method,
                     signal: AbortSignal.timeout(2500),
                 });
                 await result.body?.cancel();
@@ -110,13 +110,15 @@ export function jellyfinProvider({ request, base, token }) {
                     for (const key of Array.from(target.searchParams.keys())) {
                         if (key.toLowerCase() === 'api_key') target.searchParams.delete(key);
                     }
-                    playback = { ItemId: item, MediaSourceId: source.Id, PlaySessionId: result.PlaySessionId };
+                    playback = result.PlaySessionId;
                     return target.pathname + target.search;
                 },
-                pingProvider: () => control('/Sessions/Playing/Ping?playSessionId=' + encodeURIComponent(playback.PlaySessionId)),
+                pingProvider: () => control('/Sessions/Playing/Ping?playSessionId=' + encodeURIComponent(playback)),
                 async stopProvider() {
-                    try { await control('/Sessions/Playing/Stopped', playback); }
-                    catch { await control('/Sessions/Playing/Stopped', playback); }
+                    const query = new URLSearchParams({ deviceId, playSessionId: playback });
+                    const path = '/Videos/ActiveEncodings?' + query;
+                    try { await control(path, 'DELETE'); }
+                    catch { await control(path, 'DELETE'); }
                 },
             });
         },
