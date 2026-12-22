@@ -136,6 +136,8 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
         start.setAccessible(true);
         java.lang.reflect.Field player = MainActivity.class.getDeclaredField("player");
         java.lang.reflect.Field mini = MainActivity.class.getDeclaredField("miniGuide");
+        java.lang.reflect.Field activePlayback = MainActivity.class.getDeclaredField("active");
+        activePlayback.setAccessible(true);
         java.lang.reflect.Field channel = MainActivity.class.getDeclaredField("channelId");
         player.setAccessible(true);
         mini.setAccessible(true);
@@ -149,6 +151,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             runOnMainSync(() -> {
                 try {
                     channel.set(host, "fixture");
+                    activePlayback.setBoolean(host, true);
                     start.invoke(host, "/fixture.mp4", 0L, programme, false, false, 0L,
                         android.os.SystemClock.elapsedRealtime(), "fixture", endpoint);
                     Object active = player.get(host);
@@ -208,14 +211,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
     }
 
     private static boolean hasText(android.view.View view, String label) {
-        if (view instanceof android.widget.TextView && label.contentEquals(((android.widget.TextView)view).getText()))
-            return true;
-        if (view instanceof android.view.ViewGroup) {
-            android.view.ViewGroup group = (android.view.ViewGroup)view;
-            for (int index = 0; index < group.getChildCount(); index++)
-                if (hasText(group.getChildAt(index), label)) return true;
-        }
-        return false;
+        return findLabel(view, label) != null;
     }
 
     private void verifyRemoteControls() {
@@ -325,6 +321,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             for (java.util.Iterator<String> ids = counts.keys(); ids.hasNext(); )
                 largestLibrary = Math.max(largestLibrary, counts.getInt(ids.next()));
             require(largestLibrary >= 10, "Short upstream pages truncated the library.");
+            if ("jellyfin".equals(kind)) verifyMediaBrowser(guide);
             require(guide.refreshSchedules(null, null) > 0, "Generated schedules could not be refreshed.");
             long now = System.currentTimeMillis();
             String guideBefore = guide.discoveryWindow(now, now + 1).toString();
@@ -346,6 +343,96 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             require(GuideWindowCheck.hasPlayable(guide.discoveryWindow(nextWeek, nextWeek + 1)),
                 "Guide stopped producing schedules after a week.");
         } finally { context.deleteDatabase("jellycast-direct-" + connection + ".sqlite"); }
+    }
+
+    private void verifyMediaBrowser(DirectGuide guide) throws Exception {
+        android.content.Intent intent = new android.content.Intent(getTargetContext(), MainActivity.class)
+            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK).putExtra("jellycast.setup", true);
+        MainActivity host = (MainActivity)startActivitySync(intent);
+        java.lang.reflect.Field direct = MainActivity.class.getDeclaredField("direct");
+        java.lang.reflect.Field base = MainActivity.class.getDeclaredField("base");
+        java.lang.reflect.Field whatsOn = MainActivity.class.getDeclaredField("whatsOnPage");
+        java.lang.reflect.Field player = MainActivity.class.getDeclaredField("player");
+        java.lang.reflect.Method home = MainActivity.class.getDeclaredMethod("openWhatsOn", JSONArray.class);
+        direct.setAccessible(true);
+        base.setAccessible(true);
+        whatsOn.setAccessible(true);
+        player.setAccessible(true);
+        home.setAccessible(true);
+        Exception[] failure = new Exception[1];
+        try {
+            runOnMainSync(() -> {
+                try {
+                    direct.set(host, guide);
+                    base.set(host, guide.provider.origin);
+                    home.invoke(host, new JSONArray());
+                    android.app.Dialog dialog = (android.app.Dialog)whatsOn.get(host);
+                    android.view.View tile = findLabel(dialog.getWindow().getDecorView(), "Media Browser");
+                    require(tile != null && ((android.view.ViewGroup)tile.getParent()).getChildAt(0) == tile,
+                        "Media Browser must be the first Application tile.");
+                    tile.performClick();
+                } catch (Exception error) { failure[0] = error; }
+            });
+            if (failure[0] != null) throw failure[0];
+            pressLabel(host, "Comedy series 1");
+            pressLabel(host, "Season 1  ·  3 episodes");
+            pressLabel(host, "1  ·  Episode 1");
+            awaitLabel(host, "Comedy series 1 | S01 E01");
+            pressLabel(host, "▶  Play");
+            boolean[] playing = {false};
+            for (int attempt = 0; attempt < 40 && !playing[0]; attempt++) {
+                runOnMainSync(() -> {
+                    try {
+                        androidx.media3.common.Player current = (androidx.media3.common.Player)player.get(host);
+                        playing[0] = current != null && current.isPlaying();
+                    } catch (Exception error) { failure[0] = error; }
+                });
+                if (failure[0] != null) throw failure[0];
+                if (!playing[0]) Thread.sleep(200);
+            }
+            require(playing[0], "Media Browser episode did not start playing.");
+            runOnMainSync(() -> {
+                host.onBackPressed();
+                try {
+                    if (player.get(host) != null) host.onBackPressed();
+                } catch (Exception error) { failure[0] = error; }
+            });
+            if (failure[0] != null) throw failure[0];
+            awaitLabel(host, "Comedy series 1 | S01 E01");
+            runOnMainSync(host::onBackPressed);
+            awaitLabel(host, "1  ·  Episode 1");
+        } finally { runOnMainSync(host::finish); }
+    }
+
+    private void awaitLabel(MainActivity host, String label) throws InterruptedException {
+        boolean[] found = {false};
+        for (int attempt = 0; attempt < 40 && !found[0]; attempt++) {
+            runOnMainSync(() -> found[0] = findLabel(host.getWindow().getDecorView(), label) != null);
+            if (!found[0]) Thread.sleep(150);
+        }
+        require(found[0], "Media Browser label not found: " + label);
+    }
+
+    private void pressLabel(MainActivity host, String label) throws InterruptedException {
+        awaitLabel(host, label);
+        runOnMainSync(() -> {
+            android.view.View view = findLabel(host.getWindow().getDecorView(), label);
+            while (view != null && !view.isClickable())
+                view = view.getParent() instanceof android.view.View ? (android.view.View)view.getParent() : null;
+            require(view != null && view.performClick(), "Could not select " + label);
+        });
+    }
+
+    private static android.view.View findLabel(android.view.View view, String label) {
+        if (view instanceof android.widget.TextView && label.contentEquals(((android.widget.TextView)view).getText())) return view;
+        if (view instanceof android.view.ViewGroup) {
+            android.view.ViewGroup group = (android.view.ViewGroup)view;
+            for (int index = 0; index < group.getChildCount(); index++) {
+                android.view.View found = findLabel(group.getChildAt(index), label);
+                if (found != null) return found;
+            }
+        }
+        return null;
     }
 
     private static void setScanFault(String origin, String mode) throws Exception {

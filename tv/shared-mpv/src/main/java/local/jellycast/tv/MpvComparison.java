@@ -30,6 +30,7 @@ final class MpvComparison extends SurfaceView implements SurfaceHolder.Callback 
     private final long startPosition;
     private final Consumer<String> failure;
     private final Runnable finished;
+    private final java.util.function.LongConsumer savePosition;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final AtomicBoolean stopped = new AtomicBoolean();
@@ -47,12 +48,18 @@ final class MpvComparison extends SurfaceView implements SurfaceHolder.Callback 
 
     MpvComparison(Context context, DirectProvider provider, DirectProvider.Playback media, long startPosition,
             Consumer<String> failure, Runnable finished) {
+        this(context, provider, media, startPosition, failure, finished, null);
+    }
+
+    MpvComparison(Context context, DirectProvider provider, DirectProvider.Playback media, long startPosition,
+            Consumer<String> failure, Runnable finished, java.util.function.LongConsumer savePosition) {
         super(context);
         this.provider = provider;
         this.media = media;
         this.startPosition = startPosition;
         this.failure = failure;
         this.finished = finished;
+        this.savePosition = savePosition;
         timeline = new PlexTimelineSession(provider, media.item, session);
         getHolder().addCallback(this);
         setFocusableInTouchMode(true);
@@ -77,7 +84,7 @@ final class MpvComparison extends SurfaceView implements SurfaceHolder.Callback 
                             if (end.getReason() == EndFileReason.Error || end.getReason() == EndFileReason.Redirect)
                                 fail("mpv ended with " + end.getReason() + " / " + end.getError());
                             else if (end.getReason() == EndFileReason.Eof) {
-                                stop();
+                                stop(true);
                                 finished.run();
                             }
                         });
@@ -163,11 +170,17 @@ final class MpvComparison extends SurfaceView implements SurfaceHolder.Callback 
     }
 
     void stop() {
+        stop(false);
+    }
+
+    private void stop(boolean completed) {
         if (!stopped.compareAndSet(false, true)) return;
         main.removeCallbacks(sample);
         worker.execute(() -> {
             try {
-                timeline.report("stopped", loaded ? millis("time-pos") : startPosition, loaded ? millis("duration") : 0);
+                long position = loaded ? millis("time-pos") : startPosition;
+                timeline.report("stopped", position, loaded ? millis("duration") : 0);
+                if (loaded && savePosition != null) savePosition.accept(completed ? 0 : position);
             } finally {
                 try {
                     if (player != null) player.close();

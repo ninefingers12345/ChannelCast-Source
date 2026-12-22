@@ -56,6 +56,7 @@ public final class MainActivity extends Activity {
     private String lastPlayingChannel;
     private String lastPlayedProgramme;
     private final ExecutorService artworkNetwork = Executors.newSingleThreadExecutor();
+    private final ExecutorService browserArtworkNetwork = Executors.newFixedThreadPool(2);
     private final java.util.Map<String, java.util.List<ShowArtwork>> pendingArtwork = new java.util.HashMap<>();
     private static final long LIVE_POSITION = -1;
     private long gridStart;
@@ -88,7 +89,7 @@ public final class MainActivity extends Activity {
     }
     private final Runnable keepPlayback = new Runnable() {
         @Override public void run() {
-            if (player == null || streamPath == null) return;
+            if (!active || player == null || streamPath == null) return;
             long revision = tuneRevision;
             String auth = token;
             JSONObject payload = DirectProvider.json("path", streamPath, "positionMs", player.getCurrentPosition());
@@ -1281,6 +1282,52 @@ public final class MainActivity extends Activity {
         });
     }
 
+    private Runnable mediaBrowserReturn;
+
+    private void showMediaBrowser() {
+        if (whatsOnPage != null) whatsOnPage.dismiss();
+        endPlayback();
+        DirectGuide source = direct;
+        if (source == null) {
+            screen("Media Browser", this::showWhatsOn);
+            heading("Connect directly to Plex or Jellyfin to browse a media library.", TvTheme.DESCRIPTION, TvTheme.secondary());
+            button("Back to What’s On", this::showWhatsOn).requestFocus();
+            return;
+        }
+        new MediaBrowser(this, source, this::showWhatsOn).open();
+    }
+
+    void playBrowserMedia(DirectGuide source, JSONObject programme, boolean fromStart, Runnable returnToDetails) {
+        if (!usesDirect(source) || !foreground) return;
+        endPlayback();
+        viewGeneration++;
+        mediaBrowserReturn = returnToDetails;
+        channelId = "";
+        channelName = "Media Browser";
+        back = this::finishBrowserPlayback;
+        requestPlayback(programme, false, false, 0, fromStart ? "browser_restart" : "initial");
+    }
+
+    private void finishBrowserPlayback() {
+        Runnable returnToDetails = mediaBrowserReturn;
+        endPlayback();
+        if (returnToDetails != null) returnToDetails.run();
+    }
+
+    void loadBrowserArtwork(DirectGuide source, String id, java.util.function.Consumer<Bitmap> display) {
+        long generation = viewGeneration;
+        browserArtworkNetwork.execute(() -> {
+            if (generation != viewGeneration || Thread.currentThread().isInterrupted()) return;
+            try {
+                Bitmap bitmap = source.provider.stationPoster(id, 208, 312);
+                runOnUiThread(() -> {
+                    if (bitmap != null && generation == viewGeneration && direct == source && !isFinishing())
+                        display.accept(bitmap);
+                });
+            } catch (Exception ignored) { }
+        });
+    }
+
     private WhatsOnPage whatsOnPage;
 
     private void openWhatsOn(JSONArray current) {
@@ -1324,6 +1371,7 @@ public final class MainActivity extends Activity {
             if (player != null) returnToVideo();
             else if (lastStation != null) openStudioStation(lastStation.optString("id"), lastStation.optString("name"), true);
         };
+        actions.put("Media Browser", this::showMediaBrowser);
         actions.put("TV Guide", this::showChannels);
         actions.put("Channel Builder", this::showStationBuilder);
         actions.put("Manage Channels", this::channelManagement);
@@ -2617,11 +2665,15 @@ public final class MainActivity extends Activity {
     }
 
     private void requestPlayback(JSONObject programme, boolean conversion, boolean live, long position) {
+        requestPlayback(programme, conversion, live, position, "initial");
+    }
+
+    private void requestPlayback(JSONObject programme, boolean conversion, boolean live, long position, String reason) {
         if (active || !foreground) return;
         active = true;
         setScreenAwake(true);
         tuneProgrammeStream(programme, conversion, live, position, ++tuneRevision,
-            android.os.SystemClock.elapsedRealtime(), "initial");
+            android.os.SystemClock.elapsedRealtime(), reason);
     }
 
     private void tuneProgrammeStream(JSONObject programme, boolean conversion, boolean live, long position,
@@ -2630,6 +2682,8 @@ public final class MainActivity extends Activity {
         String route;
         if (direct != null && id.length == 2 && "local".equals(id[0]) && id[1].matches("[a-fA-F0-9-]{1,36}"))
             route = "/local/episodes/" + id[1] + "/play";
+        else if (direct != null && id.length == 2 && "media".equals(id[0]) && id[1].matches("[a-fA-F0-9-]{1,36}"))
+            route = "/local/media/" + id[1] + "/play";
         else if (id.length != 3 || !id[0].matches("[a-f0-9-]{36}") || !id[1].matches("[0-9]+") || !id[2].matches("[0-9]+")) {
             stopWithPlaybackNotice("Programme unavailable.");
             return;
@@ -2728,8 +2782,8 @@ public final class MainActivity extends Activity {
 
     private void stopWithPlaybackNotice(String message) {
         diagnosticEvent("Playback stopped; returning to the programme browser");
-        endPlayback();
-        showWhatsOn();
+        if (mediaBrowserReturn != null) finishBrowserPlayback();
+        else { endPlayback(); showWhatsOn(); }
         android.widget.Toast.makeText(this, message, android.widget.Toast.LENGTH_LONG).show();
     }
 
@@ -3307,7 +3361,7 @@ public final class MainActivity extends Activity {
         actions.setVisibility(View.GONE);
         actionHint.setVisibility(View.GONE);
         setContentView(playbackRoot);
-        back = () -> { endPlayback(); showChannels(); };
+        back = mediaBrowserReturn != null ? this::finishBrowserPlayback : () -> { endPlayback(); showChannels(); };
         attachPlaybackEngine();
         applyVideoScaling();
         view.requestFocus();
@@ -3786,13 +3840,17 @@ public final class MainActivity extends Activity {
     private void showMpvPlayback(DirectProvider provider, DirectProvider.Playback media, long position,
                                  JSONObject programme) {
         android.app.Dialog dialog = new android.app.Dialog(this, android.R.style.Theme_Material_NoActionBar_Fullscreen);
+        DirectGuide browserSource = mediaBrowserReturn == null ? null : direct;
         MpvComparison view = new MpvComparison(this, provider, media, position, report -> {
             if (mpvDialog != dialog || isFinishing() || isDestroyed()) return;
             diagnosticEvent(report);
             dialog.dismiss();
             TvTheme.dialog(this).setTitle(programme.optString("title", "Playback stopped"))
                 .setMessage(report).setPositiveButton("Back to guide", null).show();
-        }, dialog::dismiss);
+        }, dialog::dismiss, browserSource == null ? null : saved -> {
+            try { browserSource.cache.progress(media.item, saved); }
+            catch (android.database.sqlite.SQLiteException ignored) { }
+        });
         mpvDialog = dialog;
         mpvPlayer = view;
         dialog.setContentView(view);
@@ -3801,7 +3859,8 @@ public final class MainActivity extends Activity {
             mpvDialog = null;
             mpvPlayer = null;
             view.stop();
-            endPlayback();
+            if (mediaBrowserReturn != null) finishBrowserPlayback();
+            else endPlayback();
         });
         dialog.show();
         view.requestFocus();
@@ -3849,7 +3908,7 @@ public final class MainActivity extends Activity {
         previewLabel.setText("Playing  ·  " + programme.optString("title"));
         playerTime.setText(scheduleLabel(programme));
         restartPlayback.setEnabled(true);
-        returnToLive = () -> goLive(programme, live);
+        returnToLive = mediaBrowserReturn == null ? () -> goLive(programme, live) : null;
         restartAction = () -> {
             if (player.isCurrentMediaItemSeekable() && player.isCommandAvailable(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)) {
                 if (liveTransition != null) progress.removeCallbacks(liveTransition);
@@ -3889,7 +3948,8 @@ public final class MainActivity extends Activity {
                     (conversion ? "compatible" : "original") + " dimensions=" + video.width + "x" + video.height +
                     " mime=" + video.sampleMimeType + " bitrate=" + video.bitrate +
                     " color_transfer=" + (video.colorInfo == null ? 0 : video.colorInfo.colorTransfer));
-                getPreferences(MODE_PRIVATE).edit().putString("lastTuned:" + channelPrefsKey(), playerChannel).apply();
+                if (mediaBrowserReturn == null)
+                    getPreferences(MODE_PRIVATE).edit().putString("lastTuned:" + channelPrefsKey(), playerChannel).apply();
                 playbackNotice("");
                 if (BuildConfig.DEBUG) android.util.Log.d("JellyCastPlayback", reason +
                     (conversion ? " compatible" : " original") + " first_frame_ms=" +
@@ -4927,6 +4987,10 @@ public final class MainActivity extends Activity {
         String id = row.optString("id");
         closeMiniGuide();
         if (id.equals(playerChannel)) return;
+        if (mediaBrowserReturn != null) {
+            mediaBrowserReturn = null;
+            back = () -> { endPlayback(); showChannels(); };
+        }
         queuedSeries = null;
         if (guideVisible) returnToVideo();
         channelId = id;
@@ -5009,7 +5073,7 @@ public final class MainActivity extends Activity {
             case OPTIONS -> playbackOptions();
             case AUDIO -> { closeMiniGuide(); playerView.showController(); chooseAudio(playerView); }
             case CAPTIONS -> { closeMiniGuide(); playerView.showController(); chooseTracks(playerView, C.TRACK_TYPE_TEXT); }
-            case STOP -> { endPlayback(); showChannels(); }
+            case STOP -> { if (mediaBrowserReturn != null) finishBrowserPlayback(); else { endPlayback(); showChannels(); } }
             case NONE, DEFAULT -> { }
         }
         return true;
@@ -5243,7 +5307,7 @@ public final class MainActivity extends Activity {
     }
 
     private void adjacentProgramme(boolean forward) {
-        if (switching || playingProgramme == null) return;
+        if (switching || playingProgramme == null || mediaBrowserReturn != null) return;
         long at = forward ? playingProgramme.optLong("endsAt") : playingProgramme.optLong("startsAt") - 1;
         long revision = tuneRevision;
         String channel = playerChannel;
@@ -5566,6 +5630,7 @@ public final class MainActivity extends Activity {
     }
 
     private void endPlayback() {
+        mediaBrowserReturn = null;
         stopPlexRanges();
         if (mpvPlayer != null) mpvPlayer.stop();
         if (mpvDialog != null) {
@@ -5675,9 +5740,11 @@ public final class MainActivity extends Activity {
             if (miniGuide != null) closeMiniGuide();
             else if (guideVisible) returnToVideo();
             else if (playerView.isControllerFullyVisible()) dismissPlayerOptions();
+            else if (mediaBrowserReturn != null) finishBrowserPlayback();
             else showWhatsOn();
             return;
         }
+        if (active && mediaBrowserReturn != null) { finishBrowserPlayback(); return; }
         if (active) endPlayback();
         if (back != null) back.run();
     }
@@ -5721,6 +5788,7 @@ public final class MainActivity extends Activity {
         guideNetwork.shutdownNow();
         detailsNetwork.shutdownNow();
         artworkNetwork.shutdownNow();
+        browserArtworkNetwork.shutdownNow();
         directSetup.close();
         tuneLookup.shutdownNow();
         super.onDestroy();

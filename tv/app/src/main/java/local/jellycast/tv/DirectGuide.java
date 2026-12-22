@@ -23,6 +23,7 @@ final class DirectGuide {
     private static final Pattern GRID = Pattern.compile("/channels/grid\\?from=(\\d+)&to=(\\d+)");
     private static final Pattern CHANNEL = Pattern.compile("/channels/([a-f0-9-]{36})/guide\\?from=(\\d+)&to=(\\d+)");
     private static final Pattern ENTRY = Pattern.compile("/channels/([a-f0-9-]{36})/programmes/(\\d+)/(\\d+)/(details(?:\\?text=2)?|play(?:/720p)?)");
+    private static final Pattern LOCAL_MEDIA = Pattern.compile("/local/media/([a-fA-F0-9-]{1,36})/play(?:/720p)?");
     private static final Pattern LOCAL_EPISODE = Pattern.compile("/local/episodes/([a-fA-F0-9-]{1,36})/play(?:/720p)?");
 
     static final class Cache extends SQLiteOpenHelper {
@@ -284,7 +285,7 @@ final class DirectGuide {
         String signature = cache.value("catalogueSignature", "");
         if (titleIndex != null && signature.equals(titleSignature)) return titleIndex;
         List<JSONObject> items = new ArrayList<>();
-        java.util.Set<String> seen = new java.util.HashSet<>();
+        Map<String, JSONObject> seen = new HashMap<>();
         try (Cursor rows = cache.getReadableDatabase().rawQuery("SELECT id, body FROM media", null)) {
             while (rows.moveToNext()) {
                 JSONObject item = new JSONObject(rows.getString(1));
@@ -292,17 +293,68 @@ final class DirectGuide {
                 boolean tv = !parent.isEmpty();
                 String id = tv ? parent : rows.getString(0);
                 String key = (tv ? "series:" : "movie:") + id;
-                if (!seen.add(key)) continue;
-                items.add(DirectProvider.json("key", key, "label", item.optString(tv ? "seriesTitle" : "title"),
-                    "year", item.optInt("year"), "artId", id, "tv", tv, "genre", item.optString("genres"),
-                    "country", item.optString("country"), "studio", item.optString("studio"),
-                    "rating", item.optString("rating")));
+                JSONObject indexed = seen.get(key);
+                if (indexed == null) {
+                    indexed = DirectProvider.json("key", key, "label", item.optString(tv ? "seriesTitle" : "title"),
+                        "year", item.optInt("year"), "artId", id, "tv", tv, "genre", item.optString("genres"),
+                        "country", item.optString("country"), "studio", item.optString("studio"),
+                        "rating", item.optString("rating"), "libraries", new JSONArray());
+                    seen.put(key, indexed);
+                    items.add(indexed);
+                }
+                JSONArray ids = DirectProvider.array(item, "libraries");
+                JSONArray selected = indexed.getJSONArray("libraries");
+                for (int i = 0; i < ids.length(); i++) {
+                    String library = ids.optString(i);
+                    boolean present = false;
+                    for (int j = 0; j < selected.length(); j++) present |= library.equals(selected.optString(j));
+                    if (!present && !library.isEmpty()) selected.put(library);
+                }
             }
         }
         java.util.Collections.sort(items, (left, right) -> left.optString("label").compareToIgnoreCase(right.optString("label")));
         titleSignature = signature;
         titleIndex = items;
         return items;
+    }
+
+    JSONArray browserLibraries() throws Exception {
+        return new JSONArray(cache.value("libraries", "[]"));
+    }
+
+    List<JSONObject> browserTitles() throws Exception {
+        return studioIndex();
+    }
+
+    List<JSONObject> browserInProgress() throws Exception {
+        List<JSONObject> result = new ArrayList<>();
+        try (Cursor rows = cache.getReadableDatabase().rawQuery(
+                "SELECT media.id, media.body, progress.position FROM progress JOIN media ON media.id = progress.id " +
+                "WHERE progress.position > 0 ORDER BY progress.rowid DESC", null)) {
+            while (rows.moveToNext() && result.size() < 40) {
+                JSONObject programme = browserProgramme(rows.getString(0), new JSONObject(rows.getString(1)), rows.getLong(2));
+                if (programme.optLong("resumeMs") > 0) result.add(programme);
+            }
+        }
+        return result;
+    }
+
+    JSONObject browserProgramme(String id) throws Exception {
+        try (Cursor selected = cache.getReadableDatabase().rawQuery("SELECT body FROM media WHERE id = ?", new String[]{id})) {
+            if (!selected.moveToFirst()) throw new DirectProvider.Rejected(404);
+            return browserProgramme(id, new JSONObject(selected.getString(0)), cache.resume(id));
+        }
+    }
+
+    private JSONObject browserProgramme(String id, JSONObject item, long position) {
+        boolean episode = !item.optString("series").isEmpty();
+        long duration = item.optLong("duration");
+        return DirectProvider.json("id", "media/" + id, "itemId", id, "title", item.optString("title"),
+            "seriesTitle", item.optString("seriesTitle"), "seriesId", item.optString("series"),
+            "season", item.optInt("season"), "episode", item.optInt("episode"), "year", item.optInt("year"),
+            "summary", item.optString("summary"), "genres", item.optString("genres"), "rating", item.optString("rating"),
+            "durationMs", duration, "resolution", item.optString("resolution"),
+            "mediaType", episode ? "episode" : "movie", "resumeMs", position < duration ? position : 0);
     }
 
     JSONArray stationTitles(String kind, String query, String genre, boolean ascending) throws Exception {
@@ -1142,6 +1194,12 @@ final class DirectGuide {
     }
 
     Object request(String method, String path, JSONObject payload) throws Exception {
+        Matcher localMedia = LOCAL_MEDIA.matcher(path);
+        if (method.equals("POST") && localMedia.matches()) {
+            String id = localMedia.group(1);
+            browserProgramme(id);
+            return playItem(id, path.endsWith("/720p"), payload == null ? 0 : payload.optInt("profile"));
+        }
         Matcher localEpisode = LOCAL_EPISODE.matcher(path);
         if (method.equals("POST") && localEpisode.matches()) {
             String id = localEpisode.group(1);

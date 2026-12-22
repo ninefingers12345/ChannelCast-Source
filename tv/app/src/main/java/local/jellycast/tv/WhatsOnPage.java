@@ -168,6 +168,7 @@ final class WhatsOnPage extends Dialog {
             tile.setCompoundDrawablePadding(dp(9));
             tile.setIncludeFontPadding(false);
             int icon = switch (entry.getKey()) {
+                case "Media Browser" -> 6;
                 case "TV Guide" -> 7;
                 case "Channel Builder" -> 8;
                 case "Settings" -> 9;
