@@ -23,6 +23,7 @@ import org.json.JSONObject;
 
 final class DirectProvider {
     private static final int PAGE_SIZE = 200;
+    private static final int JELLYFIN_FILM_PAGE_SIZE = 500;
     private static final int MAX_ITEMS = 100000;
     private static final String PLEX_ACCOUNT = "https://plex.tv";
     private static final String PLEX_RESOURCES = "https://clients.plex.tv";
@@ -587,10 +588,14 @@ final class DirectProvider {
     }
 
     private void pages(String path, boolean plex, Row accept, Progress progress, String stage) throws Exception {
+        pages(path, plex, accept, progress, stage, PAGE_SIZE);
+    }
+
+    private void pages(String path, boolean plex, Row accept, Progress progress, String stage, int pageSize) throws Exception {
         for (int offset = 0; offset < MAX_ITEMS; ) {
             String separator = path.contains("?") ? "&" : "?";
-            String paging = plex ? "X-Plex-Container-Start=" + offset + "&X-Plex-Container-Size=" + PAGE_SIZE :
-                "startIndex=" + offset + "&limit=" + PAGE_SIZE;
+            String paging = plex ? "X-Plex-Container-Start=" + offset + "&X-Plex-Container-Size=" + pageSize :
+                "startIndex=" + offset + "&limit=" + pageSize;
             JSONObject data = cataloguePage(path + separator + paging);
             JSONObject container = plex ? data.optJSONObject("MediaContainer") : data;
             if (container == null) throw new org.json.JSONException("Missing media catalogue.");
@@ -604,14 +609,14 @@ final class DirectProvider {
             offset += rows.length();
             if (progress != null)
                 progress.update(total > 0 ? stage : stage + " · " + offset + " retrieved", offset, Math.max(0,total));
-            if (total >= 0 ? offset >= total : rows.length() < PAGE_SIZE) return;
+            if (total >= 0 ? offset >= total : rows.length() < pageSize) return;
         }
         throw new IllegalStateException("The selected library exceeds the catalogue limit.");
     }
 
     private String jellyfinItems(String id, String type) {
         return "/Items?userId=" + encode(user) + "&parentId=" + encode(id) + "&recursive=true&includeItemTypes=" + type +
-            "&fields=Genres,Studios,ProductionLocations,DateCreated,Overview,MediaStreams,Tags" + (type.equals("Movie") && !BuildConfig.TRENDING_ORIGIN.isEmpty()
+            "&fields=Genres,Studios,ProductionLocations,DateCreated,Overview,Tags" + (type.equals("Movie") ? ",MediaStreams" : "") + (type.equals("Movie") && !BuildConfig.TRENDING_ORIGIN.isEmpty()
                 ? ",ProviderIds" : "") + "&sortBy=SortName,Id&enableUserData=false";
     }
 
@@ -624,16 +629,14 @@ final class DirectProvider {
         Map<String,DirectSchedule.Item> items = new LinkedHashMap<>();
         JSONObject libraryCounts = new JSONObject();
         List<String> sections = new ArrayList<>();
-        // Bound parallel requests and merge results in the selected library order.
-        if (libraries.length() == 1) {
-            JSONObject library = libraries.getJSONObject(0);
-            String id = libraryId(library);
-            sections.add(id);
-            List<DirectSchedule.Item> scanned = scanLibrary(library, id, 1, 1, progress);
-            libraryCounts.put(id, scanned.size());
-            for (DirectSchedule.Item item : scanned) {
-                DirectSchedule.Item previous = items.putIfAbsent(item.id, item);
-                if (previous != null) previous.libraryIds.addAll(item.libraryIds);
+        // Serial Jellyfin scans avoid competing metadata queries on the same server.
+        if (!plex() || libraries.length() <= 1) {
+            for (int index = 0; index < libraries.length(); index++) {
+                JSONObject library = libraries.getJSONObject(index);
+                String id = libraryId(library);
+                sections.add(id);
+                mergeLibrary(items, libraryCounts, id,
+                    scanLibrary(library, id, index + 1, libraries.length(), progress));
             }
         } else {
             java.util.concurrent.ExecutorService workers = java.util.concurrent.Executors.newFixedThreadPool(2);
@@ -654,11 +657,7 @@ final class DirectProvider {
                             if (error.getCause() instanceof Exception) throw (Exception)error.getCause();
                             throw error;
                         }
-                        libraryCounts.put(sections.get(start + index), scanned.size());
-                        for (DirectSchedule.Item item : scanned) {
-                            DirectSchedule.Item previous = items.putIfAbsent(item.id, item);
-                            if (previous != null) previous.libraryIds.addAll(item.libraryIds);
-                        }
+                        mergeLibrary(items, libraryCounts, sections.get(start + index), scanned);
                     }
                 }
             } finally { workers.shutdownNow(); }
@@ -709,6 +708,15 @@ final class DirectProvider {
         return new Snapshot(new ArrayList<>(items.values()), groups, libraryCounts);
     }
 
+    private void mergeLibrary(Map<String,DirectSchedule.Item> items, JSONObject libraryCounts,
+                              String id, List<DirectSchedule.Item> scanned) throws Exception {
+        libraryCounts.put(id, scanned.size());
+        for (DirectSchedule.Item item : scanned) {
+            DirectSchedule.Item previous = items.putIfAbsent(item.id, item);
+            if (previous != null) previous.libraryIds.addAll(item.libraryIds);
+        }
+    }
+
     private String libraryId(JSONObject library) throws Exception {
         String id = library.getString("id");
         if (!validId(id)) throw new IllegalArgumentException("Invalid media library.");
@@ -731,7 +739,7 @@ final class DirectProvider {
                 item.libraryIds.add(id);
                 items.add(item);
             }
-        }, progress, (tv ? "Episodes · " : "Films · ") + location);
+        }, progress, (tv ? "Episodes · " : "Films · ") + location, plex() || tv ? PAGE_SIZE : JELLYFIN_FILM_PAGE_SIZE);
         return items;
     }
 
