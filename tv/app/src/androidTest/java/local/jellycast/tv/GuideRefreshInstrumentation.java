@@ -381,7 +381,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             verifyContinueWatchingOffset(host, player);
             pressLabel(host, "Library");
             pressLabel(host, "Films");
-            awaitLabel(host, guide.provider.plex() ? "Recently Released Movies" : "Recently Released");
+            awaitLabel(host, guide.provider.plex() ? "Recently Released Movies" : "Recently Added");
             pressLabel(host, "Change library");
             pressLabel(host, "TV Programmes");
             awaitLabel(host, guide.provider.plex() ? "Recently Added TV" : "Recently Added");
