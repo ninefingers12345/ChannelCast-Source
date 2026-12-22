@@ -15,4 +15,3 @@ For Jellyfin, use its origin and `-Provider jellyfin`. Use a separate data direc
 ## Docker setup
 
 Copy `.env.example` to `.env`. Configure your provider origin and the two local secret paths, then run `docker compose up -d --build`. The default administrator port is loopback only. Use the same local administrator handoff as your existing deployment. For a manual handoff, submit an authenticated POST to `/lab/admin-ticket` from the server host and open the returned URL immediately. Keep the admin key and ticket in your local environment.
-
