@@ -31,6 +31,7 @@ final class MpvComparison extends SurfaceView implements SurfaceHolder.Callback 
     private final Consumer<String> failure;
     private final Runnable finished;
     private final java.util.function.LongConsumer savePosition;
+    private final Options playbackOptions;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final AtomicBoolean stopped = new AtomicBoolean();
@@ -40,6 +41,24 @@ final class MpvComparison extends SurfaceView implements SurfaceHolder.Callback 
     private MpvPlayer player;
     private File caFile;
     private boolean loaded;
+    private volatile long lastPosition;
+    private java.util.function.LongConsumer positionListener;
+    private Consumer<String> disposalListener;
+    private long lastTimelineSample;
+
+    void observePlayback(java.util.function.LongConsumer position, Consumer<String> disposal) {
+        positionListener = position;
+        disposalListener = disposal;
+    }
+
+    void seekTo(long positionMs) {
+        command("seek", Double.toString(positionMs / 1000.0), "absolute+exact");
+    }
+    private volatile boolean advanced;
+
+    record Options(boolean software, boolean dolbyDigitalPassthrough, double audioDelay, double subtitleDelay) {
+        static final Options DEFAULT = new Options(false, false, 0, 0);
+    }
 
     MpvComparison(Context context, DirectProvider provider, DirectProvider.Playback media, long startPosition,
             Consumer<String> failure) {
@@ -53,6 +72,12 @@ final class MpvComparison extends SurfaceView implements SurfaceHolder.Callback 
 
     MpvComparison(Context context, DirectProvider provider, DirectProvider.Playback media, long startPosition,
             Consumer<String> failure, Runnable finished, boolean trackViewing, java.util.function.LongConsumer savePosition) {
+        this(context, provider, media, startPosition, failure, finished, trackViewing, savePosition, Options.DEFAULT);
+    }
+
+    MpvComparison(Context context, DirectProvider provider, DirectProvider.Playback media, long startPosition,
+            Consumer<String> failure, Runnable finished, boolean trackViewing, java.util.function.LongConsumer savePosition,
+            Options playbackOptions) {
         super(context);
         this.provider = provider;
         this.media = media;
@@ -60,6 +85,7 @@ final class MpvComparison extends SurfaceView implements SurfaceHolder.Callback 
         this.failure = failure;
         this.finished = finished;
         this.savePosition = savePosition;
+        this.playbackOptions = playbackOptions;
         timeline = trackViewing ? new PlexTimelineSession(provider, media.item, session) : null;
         getHolder().addCallback(this);
         setFocusableInTouchMode(true);
@@ -84,8 +110,7 @@ final class MpvComparison extends SurfaceView implements SurfaceHolder.Callback 
                             if (end.getReason() == EndFileReason.Error || end.getReason() == EndFileReason.Redirect)
                                 fail("mpv ended with " + end.getReason() + " / " + end.getError());
                             else if (end.getReason() == EndFileReason.Eof) {
-                                stop(true);
-                                finished.run();
+                                completeFile();
                             }
                         });
                     }
@@ -93,7 +118,12 @@ final class MpvComparison extends SurfaceView implements SurfaceHolder.Callback 
                     options.setLogLevel("no");
                     options.setOption("config", "no");
                     options.setOption("vo", "gpu-next");
-                    options.setOption("hwdec", "mediacodec");
+                    options.setOption("hwdec", playbackOptions.software() ? "no" : "mediacodec");
+                    if (playbackOptions.dolbyDigitalPassthrough()) options.setOption("audio-spdif", "ac3");
+                    if (playbackOptions.audioDelay() != 0)
+                        options.setOption("audio-delay", Double.toString(playbackOptions.audioDelay()));
+                    if (playbackOptions.subtitleDelay() != 0)
+                        options.setOption("sub-delay", Double.toString(playbackOptions.subtitleDelay()));
                     options.setOption("access-references", "no");
                     options.setOption("ytdl", "no");
                     options.setOption("stream-lavf-o", "max_redirects=0");
@@ -113,7 +143,7 @@ final class MpvComparison extends SurfaceView implements SurfaceHolder.Callback 
                 player.attachSurfaces(surface, null, 1, 0, "gpu-next");
                 player.command("loadfile", url);
                 loaded = true;
-                if (timeline != null) main.post(sample);
+                main.post(sample);
             } catch (Exception | LinkageError error) {
                 main.post(() -> fail("mpv startup failed / " + error.getClass().getSimpleName()));
             }
@@ -131,7 +161,7 @@ final class MpvComparison extends SurfaceView implements SurfaceHolder.Callback 
                 command("cycle", "pause");
             case KeyEvent.KEYCODE_MEDIA_PAUSE -> command("set", "pause", "yes");
             case KeyEvent.KEYCODE_MEDIA_PLAY -> command("set", "pause", "no");
-            case KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_MEDIA_REWIND -> command("seek", "-30", "relative");
+            case KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_MEDIA_REWIND -> command("seek", "-10", "relative");
             case KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> command("seek", "30", "relative");
             default -> { return super.onKeyDown(key, event); }
         }
@@ -149,11 +179,40 @@ final class MpvComparison extends SurfaceView implements SurfaceHolder.Callback 
                 if (!loaded || stopped.get()) return;
                 String state = Boolean.TRUE.equals(player.getFlag("pause")) ? "paused"
                     : Boolean.TRUE.equals(player.getFlag("paused-for-cache")) ? "buffering" : "playing";
-                timeline.report(state, millis("time-pos"), millis("duration"));
+                lastPosition = millis("time-pos");
+                advanced |= lastPosition > startPosition + 100;
+                long position = lastPosition;
+                if (positionListener != null) main.post(() -> {
+                    if (!stopped.get()) positionListener.accept(position);
+                });
+                long now = SystemClock.elapsedRealtime();
+                if (timeline != null && now - lastTimelineSample >= 3000) {
+                    lastTimelineSample = now;
+                    timeline.report(state, position, millis("duration"));
+                }
             });
-            main.postDelayed(this, 3000);
+            main.postDelayed(this, positionListener == null ? 3000 : 500);
         }
     };
+
+    private void completeFile() {
+        worker.execute(() -> {
+            if (stopped.get()) return;
+            long position = loaded ? millis("time-pos") : startPosition;
+            boolean completed = advanced || position > startPosition + 100;
+            main.post(() -> {
+                if (stopped.get()) return;
+                if (completed) {
+                    stop("natural_end", true);
+                    finished.run();
+                } else fail("mpv reached end of file before playback advanced");
+            });
+        });
+    }
+
+    long fallbackPosition() {
+        return advanced ? lastPosition : startPosition;
+    }
 
     private long millis(String property) {
         Double seconds = player.getDouble(property);
@@ -165,23 +224,28 @@ final class MpvComparison extends SurfaceView implements SurfaceHolder.Callback 
         String report = "Playback Lab " + BuildConfig.VERSION_NAME + " / mpv direct play\n" + reason +
             "\nRoute: " + provider.plexRoute + "\nElapsed: " + (SystemClock.elapsedRealtime() - started) +
             " ms" + (timeline == null ? "" : "\nLast Plex timeline result: " + timeline.lastResult());
-        stop();
+        stop("engine_failure", false);
         failure.accept(report);
     }
 
     PlexTimelineSession timelineSession() { return timeline; }
 
     void stop() {
-        stop(false);
+        stop("surface_or_session_closed", false);
     }
 
-    private void stop(boolean completed) {
+    private void stop(String reason, boolean completed) {
         if (!stopped.compareAndSet(false, true)) return;
         main.removeCallbacks(sample);
         worker.execute(() -> {
             try {
                 long position = loaded ? millis("time-pos") : startPosition;
                 long duration = loaded ? millis("duration") : 0;
+                if (disposalListener != null) {
+                    String event = "Playback engine disposed engine=mpv session=" + session + " reason=" + reason +
+                        " position_ms=" + position + " duration_ms=" + duration;
+                    main.post(() -> disposalListener.accept(event));
+                }
                 if (timeline != null) timeline.report("stopped", completed && duration > 0 ? duration : position, duration);
                 if (loaded && savePosition != null) savePosition.accept(completed ? 0 : position);
             } finally {

@@ -1,6 +1,17 @@
 package local.jellycast.tv;
 
 final class PlaybackRecovery {
+    static boolean isLaterProgramme(org.json.JSONObject current, org.json.JSONObject next, String channel) {
+        return next != null && next.optString("id").startsWith(channel + "/") &&
+            !next.optString("id").equals(current.optString("id")) &&
+            next.optLong("startsAt") >= current.optLong("endsAt") &&
+            next.optLong("endsAt") > next.optLong("startsAt");
+    }
+
+    static long timelineStep(int repeats, long heldMs) {
+        return repeats == 0 || heldMs < 2200 ? 60_000 : heldMs < 4500 ? 120_000 : 180_000;
+    }
+
     private PlaybackRecovery() {}
 
     static boolean waitForBuffer(boolean rendered, boolean converted, long elapsed, long idle) {
@@ -20,6 +31,19 @@ final class PlaybackRecovery {
         if (status == 429) return "rate_limit";
         if (status == 408 || status >= 500) return "server";
         return "request";
+    }
+
+    static boolean interruptedResponse(Throwable error) {
+        for (Throwable cause = error; cause != null; cause = cause.getCause()) {
+            if (cause instanceof java.net.ProtocolException && cause.getMessage() != null &&
+                cause.getMessage().toLowerCase(java.util.Locale.ROOT).contains("unexpected end of stream")) return true;
+        }
+        return false;
+    }
+
+    static boolean isProgrammeFailure(String category) {
+        return "missing".equals(category) || "early_end".equals(category) ||
+            "media".equals(category) || "unsupported".equals(category);
     }
 
     static boolean isTransport(String category) {

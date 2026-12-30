@@ -8,6 +8,33 @@ import android.graphics.PixelFormat;
 import android.graphics.drawable.Drawable;
 
 final class PlayerActionIcon extends Drawable {
+    static final class SkipLabel extends Drawable {
+        private final String text;
+        private final int width, height;
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        SkipLabel(String text, int width, int height, int textSize) {
+            this.text = text;
+            this.width = width;
+            this.height = height;
+            paint.setColor(android.graphics.Color.WHITE);
+            paint.setTextAlign(Paint.Align.CENTER);
+            paint.setTypeface(TvTheme.MEDIUM);
+            paint.setTextSize(textSize);
+        }
+
+        @Override public void draw(Canvas canvas) {
+            canvas.drawText(text, getBounds().exactCenterX(),
+                getBounds().exactCenterY() - (paint.ascent() + paint.descent()) / 2, paint);
+        }
+
+        @Override public int getIntrinsicWidth() { return width; }
+        @Override public int getIntrinsicHeight() { return height; }
+        @Override public void setAlpha(int alpha) { paint.setAlpha(alpha); invalidateSelf(); }
+        @Override public void setColorFilter(ColorFilter filter) { paint.setColorFilter(filter); invalidateSelf(); }
+        @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
+    }
+
     static final int CHANNEL_LIST = 11;
     static final int SERVER = 12;
     static final int FAVOURITE = 13;

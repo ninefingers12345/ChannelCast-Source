@@ -101,6 +101,7 @@ final class PrefetchedPlexSource extends BaseDataSource {
         String url = spec.uri.toString();
         FutureTask<Chunk> task = new FutureTask<>(() -> PlexRangeRequest.download(url, first,
             first + length - 1, size, etag, target, transport, closed, inFlight, trace));
+        trace.accept("Plex range worker queued active_http=" + transport.dispatcher().runningCallsCount());
         transport.dispatcher().executorService().execute(task);
         return task;
     }
@@ -123,7 +124,7 @@ final class PrefetchedPlexSource extends BaseDataSource {
         closed.set(true);
         Call call = inFlight.getAndSet(null);
         if (call != null) call.cancel();
-        if (prefetch != null) prefetch.cancel(true);
+        if (prefetch != null && prefetch.cancel(true)) trace.accept("Plex range worker cancelled");
         prefetch = null;
         spec = null;
         current = spare = null;

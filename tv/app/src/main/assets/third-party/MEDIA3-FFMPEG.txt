@@ -1,0 +1,6 @@
+Media3 FFmpeg bridge
+Copyright (C) 2016 The Android Open Source Project.
+Copyright (C) 2026 Plezy contributors (FFmpeg audio buffer helper).
+Apache License, Version 2.0. See APACHE-2.0.txt and individual source headers.
+Source pinned at https://github.com/edde746/plezy/tree/b3d4e66da12e340c8653c777f85aef5bb777ad97
+Linked FFmpeg binaries are supplied by ChannelCast's existing audited mpv Android AAR.

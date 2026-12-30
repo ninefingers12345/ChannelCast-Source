@@ -56,8 +56,25 @@ public final class MainActivity extends Activity {
     private String lastPlayingChannel;
     private String lastPlayedProgramme;
     private final ExecutorService artworkNetwork = Executors.newSingleThreadExecutor();
-    private final ExecutorService browserArtworkNetwork = Executors.newFixedThreadPool(2);
+    private final java.util.concurrent.ThreadPoolExecutor browserHomeNetwork = browserWorkers(2, 4);
+    private final java.util.concurrent.ThreadPoolExecutor browserArtworkNetwork = browserWorkers(2, 24);
+    private final java.util.concurrent.ThreadPoolExecutor browserPortraitNetwork = browserWorkers(1, 8);
+    private final java.util.concurrent.ThreadPoolExecutor browserBiographyNetwork = browserWorkers(1, 3);
+    private final java.util.concurrent.ThreadPoolExecutor browserCreditsNetwork = browserWorkers(1, 3);
+    private final java.util.concurrent.ThreadPoolExecutor browserVisibleArtwork = browserWorkers(2, 12);
     private final java.util.Map<String, java.util.List<ShowArtwork>> pendingArtwork = new java.util.HashMap<>();
+    private static java.util.concurrent.ThreadPoolExecutor browserWorkers(int workers, int queueSize) {
+        return new java.util.concurrent.ThreadPoolExecutor(workers, workers, 15, java.util.concurrent.TimeUnit.SECONDS,
+            new java.util.concurrent.ArrayBlockingQueue<>(queueSize));
+    }
+
+    private Runnable submitBrowserRequest(java.util.concurrent.ThreadPoolExecutor executor, Runnable work, Runnable dropped) {
+        java.util.concurrent.FutureTask<Void> job = new java.util.concurrent.FutureTask<>(work, null);
+        try { executor.execute(job); }
+        catch (java.util.concurrent.RejectedExecutionException busy) { dropped.run(); }
+        return () -> { job.cancel(true); executor.remove(job); };
+    }
+
     private static final long LIVE_POSITION = -1;
     private long gridStart;
     private volatile long gatewayClockOffset;
@@ -67,6 +84,8 @@ public final class MainActivity extends Activity {
     private String streamPath;
     private DirectProvider playbackEndpoint;
     private okhttp3.OkHttpClient playbackTransport;
+    private DirectProvider.PlaybackRequest playbackResolution;
+    private boolean renewMediaPool, recoverWithRanges;
     private okhttp3.OkHttpClient plexRanges;
     private volatile long unavailableHttpRevision = -1;
     private volatile MediaRequestTrace lastMediaHeaders;
@@ -95,7 +114,7 @@ public final class MainActivity extends Activity {
             String auth = token;
             JSONObject payload = DirectProvider.json("path", streamPath, "positionMs", player.getCurrentPosition(),
                 "isPaused", mediaBrowserReturn != null && !player.getPlayWhenReady());
-            network.execute(() -> {
+            (direct == null ? network : playbackNetwork).execute(() -> {
                 if (revision != tuneRevision) return;
                 try { request("POST", "/session/keepalive", payload, auth); }
                 catch (Exception ignored) { }
@@ -161,7 +180,13 @@ public final class MainActivity extends Activity {
     private String playerChannel;
     private JSONObject playingProgramme;
     private boolean playingConverted;
-    private boolean playingLive;
+    private boolean playingAudioOnly;
+    private DirectProvider.AudioOnlyDecision playingAudioDecision;
+    private java.util.concurrent.Future<?> playbackMetadataRequest;
+    private java.util.List<DirectProvider.PlaybackChapter> playingChapters = java.util.Collections.emptyList();
+    private java.util.List<DirectProvider.PlaybackMarker> playingMarkers = java.util.Collections.emptyList();
+    private long negotiatingAudioOnly = -1;
+    private boolean playingLive, playingPlexRanges;
     private final StringBuilder channelDigits = new StringBuilder();
     private final Runnable hideMini = this::closeMiniGuide;
     private final Runnable numericTune = this::confirmChannelNumber;
@@ -178,6 +203,9 @@ public final class MainActivity extends Activity {
     private String guidePageChannel;
     private String highlightedChannel;
     private long pendingSeek = C.TIME_UNSET;
+    private static final long SKIP_BACK_MS = -10_000, SKIP_FORWARD_MS = 30_000;
+    private long seekStepAt;
+    private int seekDirection = KeyEvent.KEYCODE_UNKNOWN;
     private CharSequence seekLabel;
     private TextView seekPreview;
     private ScrollView guideScroll;
@@ -189,9 +217,10 @@ public final class MainActivity extends Activity {
     private TextView playerMode;
     private TextView playerTitle;
     private TextView playerTime;
+    private Button skipIntroButton;
     private View playerInformation, playerControls, externalPlayerActions, playerActionHint;
     private boolean closingPlayerOptions;
-    private static final int PLAYER_OPTIONS_TIMEOUT = 3000;
+    private static final int PLAYER_OPTIONS_TIMEOUT = 5000;
     private static final int PLAYER_OPTIONS_FADE = 130;
     private final Runnable hidePlayerOptions = this::dismissPlayerOptions;
     private final Runnable finishHidingPlayerOptions = () -> {
@@ -207,7 +236,7 @@ public final class MainActivity extends Activity {
     private Runnable pendingTune;
     private final android.os.Handler progress = new android.os.Handler(android.os.Looper.getMainLooper());
     private String progressId;
-    private Runnable liveTransition;
+    private Runnable liveTransition, playbackMonitor;
     private Runnable returnToLive;
     private long progressDuration;
     private final Runnable saveProgress = new Runnable() {
@@ -238,22 +267,39 @@ public final class MainActivity extends Activity {
     private boolean reconnecting, recoveringLineup;
     private TextView playbackNotice;
     private JSONObject browsedMiniProgramme;
-    private String queuedSeries;
+    private JSONObject queuedEpisode, sequentialCandidate;
+    private Button queueNextEpisodeButton;
     private long sleepDeadline;
     private Runnable updateGuideClock;
     private final Runnable expireSleepTimer = () -> {
         sleepDeadline = 0;
-        endPlayback();
+        endPlayback("sleep_timer");
         showMainMenu();
     };
     private ReleaseUpdater updater;
-    private boolean restoreLiveOnStartup;
+    enum HomeScreen {
+        WHATS_ON("What’s On"), GUIDE("TV Guide (EPG)"), LAST_CHANNEL("Last Watched Channel"), MEDIA_BROWSER("Media Browser");
+        final String label;
+        HomeScreen(String label) { this.label = label; }
+        static HomeScreen saved(String preference) {
+            for (HomeScreen option : values()) if (option.name().equals(preference)) return option;
+            return WHATS_ON;
+        }
+    }
+
+    private boolean startupHomePending;
+    private boolean restoreManagedOnResume;
+    private boolean retryStartupChannel;
+    private HomeScreen homeScreen() {
+        return HomeScreen.saved(getPreferences(MODE_PRIVATE).getString("homeScreen", null));
+    }
     private boolean startingLastChannel;
     private static final String RETURN_CHANNEL = "returnChannel";
     private record ReturnChannel(String scope, String id, String name) {}
     private ReturnChannel returnChannel;
 
     private ReturnChannel channelToResume() {
+        if (mediaBrowserReturn != null) return null;
         if (localPreview || (player == null && mpvPlayer == null && !startingLastChannel)) return returnChannel;
         String id = playerChannel == null ? channelId : playerChannel;
         if (id == null || !id.matches("[a-f0-9-]{36}")) return null;
@@ -280,15 +326,14 @@ public final class MainActivity extends Activity {
                     savedReturn.getString("id", ""), savedReturn.getString("name", ""));
             }
         }
-        restoreLiveOnStartup = !localPreview && !getIntent().getBooleanExtra("jellycast.setup", false) &&
-            (directSetup.hasActive() || !base.isEmpty());
+        startupHomePending = !localPreview && !getIntent().getBooleanExtra("jellycast.setup", false);
         if (BuildConfig.DEBUG && getIntent().getBooleanExtra("jellycast.setup", false)) {
             localPreview = false;
             directSetup.welcome();
         } else if (localPreview) startPreview();
         else if (directSetup.hasActive()) directSetup.restore();
         else if (base.isEmpty() || getPreferences(MODE_PRIVATE).getBoolean("chooseConnectionOnLaunch", false)) directSetup.welcome();
-        else restoreSession();
+        else restoreManagedOnResume = true;
         updater = new ReleaseUpdater(this);
         after(5000, () -> { if (!isFinishing() && !isDestroyed()) updater.check(); });
     }
@@ -296,7 +341,13 @@ public final class MainActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         updater.resume();
-        if (startup == null && (direct != null || token != null) && returnChannel != null &&
+        refreshArtworkWhenDue.run();
+        if (restoreManagedOnResume) {
+            restoreManagedOnResume = false;
+            restoreSession();
+        } else if (startup == null && startupHomePending && (direct != null || token != null)) {
+            showStartupHome();
+        } else if (startup == null && (direct != null || token != null) && returnChannel != null &&
             !resumePreviousChannel()) showWhatsOn();
         if (direct != null) directSetup.resume(direct);
         else if (startup == null && unfilteredRows != null) syncManagedPreferences(this::applyChannelPreferences);
@@ -476,6 +527,24 @@ public final class MainActivity extends Activity {
         load(action, display, null);
     }
 
+    java.util.concurrent.Future<?> loadBrowserHome(Load action, Show display) {
+        long generation = viewGeneration;
+        browserHomeNetwork.purge();
+        return browserHomeNetwork.submit(() -> {
+            if (generation != viewGeneration || Thread.currentThread().isInterrupted()) return;
+            try {
+                Object result = action.run();
+                if (!Thread.currentThread().isInterrupted()) runOnUiThread(() -> {
+                    if (!isFinishing() && generation == viewGeneration) display.run(result);
+                });
+            } catch (Exception failure) {
+                if (!Thread.currentThread().isInterrupted()) runOnUiThread(() -> {
+                    if (!isFinishing() && generation == viewGeneration) message(connectionMessage(failure));
+                });
+            }
+        });
+    }
+
     interface StartupWork { Object run(DirectProvider.Progress progress) throws Exception; }
     private StartupTask startup;
 
@@ -489,7 +558,7 @@ public final class MainActivity extends Activity {
 
     void startupConnection(String title, int revealAfterMs, StartupWork action, Show display, String... stages) {
         beginStartup(title, revealAfterMs, action, display, error -> {
-            restoreLiveOnStartup = false;
+            startupHomePending = false;
             showWhatsOn();
             android.widget.Toast.makeText(this, connectionMessage(error) +
                 " Use Settings → Account and Connection to reconnect.", android.widget.Toast.LENGTH_LONG).show();
@@ -607,7 +676,7 @@ public final class MainActivity extends Activity {
                             closeStartup();
                         }
                         if (error instanceof SessionRejected) {
-                            endPlayback();
+                            endPlayback("authentication_rejected");
                             rememberedSession.clear();
                             signIn();
                         } else if (task != null && task.failure != null) {
@@ -631,6 +700,74 @@ public final class MainActivity extends Activity {
     }
 
     void addSetupControl(View view) { layout.addView(view); }
+
+    int browserScrollPosition() { return ((ScrollView)layout.getParent()).getScrollY(); }
+
+    void revealBrowserArea(View area, boolean top) {
+        ScrollView scroll = (ScrollView)layout.getParent();
+        scroll.post(() -> {
+            if (!area.isAttachedToWindow() || !area.hasFocus()) return;
+            if (top) {
+                scroll.smoothScrollTo(0, 0);
+                return;
+            }
+            android.graphics.Rect bounds = new android.graphics.Rect(0, 0, area.getWidth(), area.getHeight());
+            scroll.offsetDescendantRectToMyCoords(area, bounds);
+            int current = scroll.getScrollY();
+            if (bounds.top < current || bounds.bottom > current + scroll.getHeight())
+                scroll.smoothScrollTo(0, Math.min(bounds.top, Math.max(0, bounds.bottom - scroll.getHeight())));
+        });
+    }
+
+    void restoreBrowserScroll(int position) {
+        ScrollView scroll = (ScrollView)layout.getParent();
+        scroll.post(() -> scroll.scrollTo(0, position));
+    }
+
+    Runnable loadBrowserBiography(DirectGuide source, JSONObject person, java.util.function.Consumer<JSONObject> display) {
+        long generation = viewGeneration;
+        return submitBrowserRequest(browserBiographyNetwork, () -> {
+            if (generation != viewGeneration) return;
+            JSONObject result;
+            try { result = source.provider.browserPersonBiography(person, directSetup.browserPlexAccount(source)); }
+            catch (Exception unavailable) { result = DirectProvider.json("failed", true); }
+            if (Thread.currentThread().isInterrupted()) return;
+            JSONObject data = result;
+            runOnUiThread(() -> {
+                if (generation == viewGeneration && source == direct && !isFinishing()) display.accept(data);
+            });
+        }, () -> display.accept(DirectProvider.json("failed", true)));
+    }
+
+    Runnable loadBrowserCredits(DirectGuide source, JSONObject person, java.util.function.Consumer<JSONObject> display) {
+        long generation = viewGeneration;
+        return submitBrowserRequest(browserCreditsNetwork, () -> {
+            if (generation != viewGeneration) return;
+            JSONObject result;
+            try { result = source.provider.browserPerson(person); }
+            catch (Exception unavailable) { result = DirectProvider.json("failed", true); }
+            if (Thread.currentThread().isInterrupted()) return;
+            JSONObject data = result;
+            runOnUiThread(() -> {
+                if (generation == viewGeneration && source == direct && !isFinishing()) display.accept(data);
+            });
+        }, () -> display.accept(DirectProvider.json("failed", true)));
+    }
+
+    Runnable loadBrowserPersonPhoto(DirectGuide source, JSONObject person, java.util.function.Consumer<Bitmap> display) {
+        long generation = viewGeneration;
+        return submitBrowserRequest(browserPortraitNetwork, () -> {
+            if (generation != viewGeneration) return;
+            Bitmap result;
+            try { result = source.provider.browserPersonPhoto(person); }
+            catch (Exception unavailable) { result = null; }
+            if (Thread.currentThread().isInterrupted()) return;
+            Bitmap bitmap = result;
+            runOnUiThread(() -> {
+                if (generation == viewGeneration && direct == source && !isFinishing()) display.accept(bitmap);
+            });
+        }, () -> progress.post(() -> display.accept(null)));
+    }
 
     void message(String text) {
         if (status != null) showText(status, text);
@@ -672,13 +809,13 @@ public final class MainActivity extends Activity {
 
     void connectDirect(DirectGuide next) {
         boolean resumeAfterRediscovery = startingLastChannel && direct != null && direct.connection.equals(next.connection);
-        endPlayback();
-        restoreLiveOnStartup |= resumeAfterRediscovery;
+        endPlayback("connection_replaced");
+        retryStartupChannel = resumeAfterRediscovery;
         resetGuide();
         token = null;
         direct = next;
         base = next.provider.origin;
-        if ((restoreLiveOnStartup || returnChannel != null) && foreground) showStartupHome();
+        if (retryStartupChannel || startupHomePending || returnChannel != null) showStartupHome();
         else showChannels();
     }
 
@@ -693,7 +830,7 @@ public final class MainActivity extends Activity {
     }
 
     void switchConnection() {
-        endPlayback();
+        endPlayback("connection_switch");
         direct = null;
         token = null;
         resetGuide();
@@ -732,6 +869,21 @@ public final class MainActivity extends Activity {
         new SettingsPanels().show();
     }
 
+    android.app.Dialog showMediaBrowserSettings() {
+        SettingsPanels settings = new SettingsPanels(null, 0, true);
+        settings.show();
+        return settings;
+    }
+
+    String browserPlexAccount(DirectGuide guide) { return directSetup.browserPlexAccount(guide); }
+
+    boolean browserHasPlexWatchlist(DirectGuide guide) { return directSetup.browserHasPlexWatchlist(guide); }
+
+    void setBrowserPlexWatchlist(DirectGuide guide, String id, boolean add) throws Exception {
+        if (direct != guide) throw new IllegalStateException("The media connection changed.");
+        directSetup.setBrowserPlexWatchlist(guide, id, add);
+    }
+
     final class SettingsPanels extends android.app.Dialog {
         private final LinearLayout columns = new LinearLayout(MainActivity.this);
         private final LinearLayout categories;
@@ -741,6 +893,7 @@ public final class MainActivity extends Activity {
         private final String[] names;
         private final Button[] categoryButtons;
         private final DirectGuide generated;
+        private final boolean mediaBrowser;
         private int selectedCategory;
         private final java.util.ArrayList<Button> rows = new java.util.ArrayList<>();
         private final java.util.ArrayDeque<Page> history = new java.util.ArrayDeque<>();
@@ -761,10 +914,17 @@ public final class MainActivity extends Activity {
         SettingsPanels() { this(null, settingsCategory); }
 
         SettingsPanels(DirectGuide generated, int initialCategory) {
+            this(generated, initialCategory, false);
+        }
+
+        private SettingsPanels(DirectGuide generated, int initialCategory, boolean mediaBrowser) {
             super(MainActivity.this);
             this.generated = generated;
+            this.mediaBrowser = mediaBrowser;
             this.selectedCategory = initialCategory;
-            names = generated == null ? SETTINGS_CATEGORIES : DirectSetup.GENERATED_SETTINGS;
+            names = mediaBrowser ? new String[]{"Video", "On-demand Audio and Subtitles", "Playback", "Customise Sidebar",
+                "Account and Connection", "Media Libraries", "Appearance", "About", "Live TV Audio and Subtitles"} :
+                generated == null ? SETTINGS_CATEGORIES : DirectSetup.GENERATED_SETTINGS;
             categoryButtons = new Button[names.length];
             requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
             columns.setBackground(TvTheme.canvas());
@@ -776,28 +936,30 @@ public final class MainActivity extends Activity {
             columns.addView(divider, 1, new LinearLayout.LayoutParams(dp(1), -1));
             details.setPadding(dp(28), dp(8), dp(18), dp(16));
             details.setFocusable(true);
-            details.setDescendantFocusability(ViewGroup.FOCUS_AFTER_DESCENDANTS);
+            details.setDescendantFocusability(ViewGroup.FOCUS_BEFORE_DESCENDANTS);
             LinearLayout heading = new LinearLayout(MainActivity.this);
             heading.setGravity(Gravity.CENTER_VERTICAL);
             ImageView mark = new ImageView(MainActivity.this);
             mark.setImageResource(R.drawable.startup_mark);
             heading.addView(mark, dp(30), dp(30));
-            settingsTitle = guideLabel(generated == null ? "Settings" : "Manage channels", TvTheme.TITLE, TvTheme.primary());
+            settingsTitle = guideLabel(mediaBrowser ? "Media Browser Settings" :
+                generated == null ? "Settings" : "Manage channels", TvTheme.TITLE, TvTheme.primary());
             heading.addView(settingsTitle);
             categories.addView(heading, -1, dp(50));
             for (int i = 0; i < categoryButtons.length; i++) {
                 int category = i;
                 Button tile = programmeTile(names[i], TvTheme.surface(), false, () -> {
-                    if (generated == null && category == 0) channelManagement();
-                    else if (generated == null && category == 1) showStationBuilder();
+                    if (!mediaBrowser && generated == null && category == 0) channelManagement();
+                    else if (!mediaBrowser && generated == null && category == 1) showStationBuilder();
                     else {
                         if (selectedCategory != category || !history.isEmpty()) select(category);
                         focusRow(0);
                     }
                 });
+                if (mediaBrowser) styleMediaSettingsButton(tile);
                 tile.setId(View.generateViewId());
                 tile.setOnFocusChangeListener((view, focused) -> {
-                    if (focused && !rendering && (page == null || selectedCategory != category || !history.isEmpty()))
+                    if (focused && !rendering && (page == null || selectedCategory != category))
                         select(category);
                 });
                 categoryButtons[i] = tile;
@@ -818,10 +980,44 @@ public final class MainActivity extends Activity {
             categoryButtons[selectedCategory].requestFocus();
         }
 
+        @Override public boolean dispatchKeyEvent(KeyEvent event) {
+            View focused = getCurrentFocus();
+            boolean inDetails = false;
+            for (View current = focused; current != null;
+                 current = current.getParent() instanceof View ? (View)current.getParent() : null) {
+                if (current == details) { inDetails = true; break; }
+            }
+            int key = event.getKeyCode();
+            if (inDetails && key == KeyEvent.KEYCODE_DPAD_LEFT) {
+                if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0)
+                    categoryButtons[selectedCategory].requestFocus();
+                return true;
+            }
+            if (inDetails && (key == KeyEvent.KEYCODE_DPAD_UP || key == KeyEvent.KEYCODE_DPAD_DOWN)) {
+                if (event.getAction() == KeyEvent.ACTION_DOWN) {
+                    boolean up = key == KeyEvent.KEYCODE_DPAD_UP;
+                    ScrollView scroll = (ScrollView)details.getParent();
+                    View target = focused == details ? null : android.view.FocusFinder.getInstance()
+                        .findNextFocus(details, focused, up ? View.FOCUS_UP : View.FOCUS_DOWN);
+                    if (target != null && target != details) target.requestFocus();
+                    else if (focused == details && up && scroll.getScrollY() == 0) focusRow(0);
+                    else if (scroll.canScrollVertically(up ? -1 : 1)) {
+                        int offset = scroll.getScrollY();
+                        details.requestFocus();
+                        scroll.scrollTo(0, offset + (up ? -1 : 1) * dp(64));
+                    }
+                }
+                return true;
+            }
+            return super.dispatchKeyEvent(event);
+        }
+
         @Override public void onBackPressed() {
             if (!history.isEmpty()) {
                 page = history.pop();
                 redraw(true);
+            } else if (mediaBrowser) {
+                dismiss();
             } else if (!categoryButtons[selectedCategory].hasFocus()) {
                 categoryButtons[selectedCategory].requestFocus();
             } else {
@@ -831,14 +1027,92 @@ public final class MainActivity extends Activity {
 
         private void select(int category) {
             selectedCategory = category;
-            if (generated == null) settingsCategory = category;
+            if (generated == null && !mediaBrowser) settingsCategory = category;
             history.clear();
             updatePalette();
             page = new Page(names[category], () -> {
-                if (generated == null) renderCategory(category);
+                if (mediaBrowser) {
+                    switch (category) {
+                        case 0 -> {
+                            row("Video scaling", () -> open("Video scaling", this::scaling));
+                            browserToggle("Match TV refresh rate for Plex direct play", "browserMatchRefresh", false);
+                            browserToggle("Experimental Plex range prefetch", "browserPlexPrefetch", false);
+                            browserChoices("Default playback quality", "browserQuality", new String[]{"Original", "720p compatible"}, 0);
+                            String[] networkQuality = {"Use default", "Original", "720p compatible"};
+                            browserChoices("Local streaming quality", "browserLocalQuality", networkQuality, 0);
+                            browserChoices("Remote streaming quality", "browserRemoteQuality", networkQuality, 0);
+                            browserChoices("Video decoder preference", "browserDecoder",
+                                new String[]{"Automatic", "Prefer software"}, 0);
+                        }
+                        case 1 -> {
+                            languageRow("Preferred audio language", "preferredAudio");
+                            languageRow("Secondary audio language", "secondaryAudio");
+                            if (BuildConfig.FFMPEG_AUDIO)
+                                browserToggle("Local software audio fallback", "browserFfmpegAudio", true);
+                            browserToggle("Automatic audio-only transcoding", "browserAudioOnly", true);
+                            languageRow("Preferred subtitle language", "preferredSubtitle");
+                            subtitleToggle("Subtitles for preferred-language audio", "sameLanguageCaptions", false);
+                            subtitleToggle("Automatically enable subtitles for foreign-language audio", "foreignCaptions", true);
+                            browserChoices("Subtitle size", "browserSubtitleSize", new String[]{"Small", "Standard", "Large"}, 1);
+                            browserChoices("Subtitle position", "browserSubtitlePosition", new String[]{"Low", "Standard", "Raised"}, 1);
+                            browserChoices("Subtitle appearance", "browserSubtitleStyle", new String[]{"Outlined", "Dark background", "Shadow"}, 0);
+                            browserChoices("Subtitle colour", "browserSubtitleColour", new String[]{"White", "Yellow", "Cyan"}, 0);
+                            browserChoices("Subtitle font", "browserSubtitleFont", new String[]{"Default", "Serif", "Monospace"}, 0);
+                            browserChoices("Subtitle background opacity", "browserSubtitleOpacity", new String[]{"25%", "50%", "80%", "100%"}, 2);
+                            browserToggle("Preserve embedded subtitle styling", "browserEmbeddedSubtitleStyles", true);
+                            String[] sync = {"0 ms", "Audio or text 100 ms later", "Audio or text 250 ms later",
+                                "Audio or text 100 ms earlier", "Audio or text 250 ms earlier"};
+                            browserChoices("Plex mpv audio sync", "browserMpvAudioDelay", sync, 0);
+                            browserChoices("Plex mpv subtitle sync", "browserMpvSubtitleDelay", sync, 0);
+                            browserToggle("Plex mpv Dolby Digital passthrough", "browserMpvPassthrough", false);
+                        }
+                        case 2 -> {
+                            float speed = getPreferences(MODE_PRIVATE).getFloat("browserSpeed", 1f);
+                            row("Playback speed · " + speed + "×", () -> open("Playback speed", () -> {
+                                text("Applies to the built-in player.");
+                                for (float value : new float[]{0.75f, 1f, 1.25f, 1.5f, 2f}) {
+                                    row(value + "×", () -> {
+                                        getPreferences(MODE_PRIVATE).edit().putFloat("browserSpeed", value).apply();
+                                        onBackPressed();
+                                    });
+                                }
+                            }));
+                            browserToggle("Resume saved progress", "browserResume", true);
+                            browserToggle("Play next episode from the series page", "browserAutoNext", false);
+                            browserToggle("Automatically skip marked intros", "browserSkipIntro", false);
+                            browserToggle("Automatically skip marked credits", "browserSkipCredits", false);
+                            row("Restore media browser defaults", () -> {
+                                getPreferences(MODE_PRIVATE).edit().remove("browserSpeed").remove("browserResume")
+                                    .remove("browserAutoNext").remove("browserAudioOnly").remove("browserFfmpegAudio").remove("browserQuality")
+                                    .remove("browserLocalQuality").remove("browserRemoteQuality")
+                                    .remove("browserDecoder")
+                                    .remove("browserMatchRefresh").remove("browserPlexPrefetch").remove("browserMpvAudioDelay").remove("browserMpvSubtitleDelay")
+                                    .remove("browserMpvPassthrough")
+                                    .remove("browserSkipIntro").remove("browserSkipCredits")
+                                    .remove("browserSubtitleSize").remove("browserSubtitlePosition").remove("browserSubtitleStyle")
+                                    .remove("browserSubtitleColour").remove("browserSubtitleFont")
+                                    .remove("browserSubtitleOpacity").remove("browserEmbeddedSubtitleStyles").apply();
+                                redraw(true);
+                            });
+                        }
+                        case 3 -> { if (MainActivity.this.mediaBrowser != null) MainActivity.this.mediaBrowser.sidebarSettings(this); }
+                        case 4 -> renderCategory(4);
+                        case 5 -> renderCategory(5);
+                        case 6 -> renderCategory(7);
+                        case 7 -> renderCategory(8);
+                        case 8 -> renderCategory(10);
+                    }
+                } else if (generated == null) renderCategory(category);
                 else directSetup.generatedSettings(this, generated, category);
             });
             redraw(false);
+        }
+
+        void loadPage(java.util.concurrent.Callable<Object> work, java.util.function.Consumer<Object> render) {
+            Page requested = page;
+            MainActivity.this.load(work::call, value -> {
+                if (isShowing() && page == requested) render.accept(value);
+            });
         }
 
         void open(String title, Runnable render) {
@@ -879,18 +1153,20 @@ public final class MainActivity extends Activity {
             if (!rows.isEmpty()) rows.get(Math.min(index, rows.size() - 1)).requestFocus();
         }
 
-        void text(String value) {
+        TextView text(String value) {
             TextView label = new TextView(MainActivity.this);
             label.setText(value);
             label.setTextColor(TvTheme.secondary());
             label.setTextSize(TvTheme.DESCRIPTION);
             label.setPadding(0, dp(8), 0, dp(12));
             details.addView(label, -1, -2);
+            return label;
         }
 
         void row(String label, Runnable action) {
             int index = rows.size();
             Button tile = programmeTile(label, TvTheme.surface(), false, action);
+            if (mediaBrowser) styleMediaSettingsButton(tile);
             tile.setId(View.generateViewId());
             tile.setNextFocusLeftId(history.isEmpty() ? categoryButtons[selectedCategory].getId() : tile.getId());
             tile.setOnFocusChangeListener((view, focused) -> { if (focused) page.selected = index; });
@@ -920,6 +1196,29 @@ public final class MainActivity extends Activity {
             text("Your ChannelCast server administrator manages this setting in the web portal.");
         }
 
+        private void browserToggle(String label, String key, boolean fallback) {
+            android.content.SharedPreferences prefs = getPreferences(MODE_PRIVATE);
+            boolean enabled = prefs.getBoolean(key, fallback);
+            row(label + (enabled ? " · On" : " · Off"), () -> {
+                prefs.edit().putBoolean(key, !enabled).apply();
+                redraw(true);
+            });
+        }
+
+        private void browserChoices(String label, String key, String[] choices, int fallback) {
+            android.content.SharedPreferences prefs = getPreferences(MODE_PRIVATE);
+            int choice = Math.max(0, Math.min(choices.length - 1, prefs.getInt(key, fallback)));
+            row(label + " · " + choices[choice], () -> open(label, () -> {
+                for (int i = 0; i < choices.length; i++) {
+                    int index = i;
+                    row(choices[i], () -> {
+                        prefs.edit().putInt(key, index).apply();
+                        onBackPressed();
+                    });
+                }
+            }));
+        }
+
         private void renderCategory(int category) {
             switch (category) {
                 case 0 -> row("Open Manage Channels", MainActivity.this::channelManagement);
@@ -933,6 +1232,7 @@ public final class MainActivity extends Activity {
                     }
                 }
                 case 3 -> {
+                    row("Open TV Guide", () -> launch(MainActivity.this::showChannels));
                     row("Jump to now", () -> launch(() -> {
                         long now = scheduleNow();
                         focusedProgramme = null;
@@ -960,6 +1260,7 @@ public final class MainActivity extends Activity {
                 case 6 -> {
                     row("Video scaling", () -> open("Video scaling", this::scaling));
                     row("Playback engine", () -> open("Direct Plex playback engine", this::engine));
+                    row("Plex Live TV transport", () -> open("Plex Live TV transport", this::liveTransport));
                 }
                 case 7 -> appearance();
                 case 9 -> remoteControls();
@@ -1003,20 +1304,28 @@ public final class MainActivity extends Activity {
         private void languageRow(String label, String key) {
             String[] codes = {"eng", "fra", "spa", "deu", "ita", "por", "jpn", "kor", "zho", "hin",
                 "ara", "nld", "pol", "rus", "swe", "dan", "nor", "fin", "tur", "ukr"};
-            String current = trackPreferences().getString(key, "eng");
-            row(label + "  ·  " + new java.util.Locale(current).getDisplayLanguage(), () -> open(label, () -> {
+            boolean optional = key.equals("secondaryAudio");
+            var preferences = mediaBrowser ? browserTrackPreferences() : trackPreferences();
+            String current = preferences.getString(key, optional ? "" : "eng");
+            row(label + "  ·  " + (current.isEmpty() ? "Off" : new java.util.Locale(current).getDisplayLanguage()), () -> open(label, () -> {
+                if (optional) row("Off", () -> {
+                    preferences.edit().remove(key).apply();
+                    onBackPressed();
+                });
                 for (String code : codes) row(new java.util.Locale(code).getDisplayLanguage(), () -> {
-                    trackPreferences().edit().putString(key, code).apply();
+                    preferences.edit().putString(key, code).apply();
                     onBackPressed();
                 });
             }));
         }
 
         private void subtitleToggle(String label, String key, boolean fallback) {
-            boolean enabled = trackPreferences().getBoolean(key, fallback);
+            var preferences = mediaBrowser ? browserTrackPreferences() : trackPreferences();
+            boolean enabled = preferences.getBoolean(key, fallback);
             row(label + "  ·  " + (enabled ? "On" : "Off"), () -> {
-                trackPreferences().edit().putBoolean(key, !enabled).apply();
-                if (player != null) applyAutomaticSubtitles(player.getCurrentTracks());
+                preferences.edit().putBoolean(key, !enabled).apply();
+                if (player != null && mediaBrowser == (mediaBrowserReturn != null))
+                    applyAutomaticSubtitles(player.getCurrentTracks());
                 redraw(true);
             });
         }
@@ -1063,7 +1372,7 @@ public final class MainActivity extends Activity {
             text(type + (name.isEmpty() ? "" : "  ·  " + name) + "\n" + base);
             if (connection != null && connection.provider.plex()) {
                 row("Plex connection", () -> open("Plex connection", () -> {
-                    row("Reconnect to Plex", () -> launch(() -> { endPlayback(); directSetup.plex(); }));
+                    row("Reconnect to Plex", () -> launch(() -> { endPlayback("connection_reconnect"); directSetup.plex(); }));
                     row("Connection diagnostics", () -> open("Plex connection diagnostics", () -> {
                         String report = DirectProvider.plexDiagnostics();
                         row("Copy report", () -> copyReport("Plex diagnostics", report));
@@ -1080,6 +1389,16 @@ public final class MainActivity extends Activity {
         }
 
         private void appearance() {
+            if (mediaBrowser && MainActivity.this.mediaBrowser != null)
+                row("Hero Banner Content", () -> open("Hero Banner Content", () -> MainActivity.this.mediaBrowser.heroSettings(this)));
+            row("Home Screen · " + homeScreen().label, () -> open("Home Screen", () -> {
+                for (HomeScreen option : HomeScreen.values()) {
+                    row(choice(option.label, option == homeScreen()), () -> {
+                        getPreferences(MODE_PRIVATE).edit().putString("homeScreen", option.name()).apply();
+                        redraw(true);
+                    });
+                }
+            }));
             for (TvTheme.Preset preset : TvTheme.Preset.values()) {
                 row(choice(preset.label, preset == TvTheme.current()), () -> {
                     if (preset == TvTheme.current()) return;
@@ -1098,7 +1417,8 @@ public final class MainActivity extends Activity {
             settingsTitle.setTextColor(TvTheme.primary());
             for (int i = 0; i < categoryButtons.length; i++) {
                 categoryButtons[i].setTextColor(TvTheme.primary());
-                categoryButtons[i].setBackground(focusBackground(i == selectedCategory ? TvTheme.selection() : TvTheme.surface()));
+                int fill = i == selectedCategory ? TvTheme.selection() : TvTheme.surface();
+                categoryButtons[i].setBackground(mediaBrowser ? mediaSettingsFocus(fill) : focusBackground(fill));
             }
             if (getWindow() != null)
                 getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(TvTheme.background()));
@@ -1130,15 +1450,30 @@ public final class MainActivity extends Activity {
         }
 
         private void scaling() {
-            boolean zoom = getPreferences(MODE_PRIVATE).getBoolean("zoomVideo", false);
+            var prefs = mediaBrowser ? browserTrackPreferences() : getPreferences(MODE_PRIVATE);
+            boolean zoom = prefs.getBoolean("zoomVideo", false);
             row(choice("Fit", !zoom), () -> setScaling(false));
             row(choice("Zoom", zoom), () -> setScaling(true));
         }
 
         private void setScaling(boolean zoom) {
-            getPreferences(MODE_PRIVATE).edit().putBoolean("zoomVideo", zoom).apply();
-            if (playerView != null) applyVideoScaling();
+            (mediaBrowser ? browserTrackPreferences() : getPreferences(MODE_PRIVATE)).edit().putBoolean("zoomVideo", zoom).apply();
+            if (playerView != null && mediaBrowser == (mediaBrowserReturn != null)) applyVideoScaling();
             redraw(true);
+        }
+
+        private void liveTransport() {
+            var preferences = getPreferences(MODE_PRIVATE);
+            boolean ranges = preferences.getBoolean("livePlexPrefetch", true);
+            text("Applies when you next tune. Live TV switches to standard streaming after a connection failure.");
+            row(choice("Standard streaming", !ranges), () -> {
+                preferences.edit().putBoolean("livePlexPrefetch", false).apply();
+                redraw(true);
+            });
+            row(choice("Prefetched ranges (experimental)", ranges), () -> {
+                preferences.edit().putBoolean("livePlexPrefetch", true).apply();
+                redraw(true);
+            });
         }
 
         private void engine() {
@@ -1201,18 +1536,39 @@ public final class MainActivity extends Activity {
             });
         }
 
+        private void confirmDiagnosticClear(TextView report, Page current) {
+            diagnostics.count(count -> runOnUiThread(() -> {
+                if (!isShowing() || page != current) return;
+                String body = count < 0 ? "Delete stored diagnostic records?" :
+                    "Delete " + count + " stored diagnostic records?";
+                TvTheme.dialog(MainActivity.this).setTitle("Clear Diagnostics").setMessage(body)
+                    .setNegativeButton("Cancel", null).setPositiveButton("Clear", (dialog, which) ->
+                        diagnostics.clear(cleared -> runOnUiThread(() -> {
+                            if (!isShowing() || page != current) return;
+                            if (!cleared) {
+                                report.setText("ChannelCast could not clear the diagnostic store. Try again.");
+                                return;
+                            }
+                            readDiagnosticReport(diagnosticHeader(), value -> {
+                                if (isShowing() && page == current) report.setText(value);
+                            });
+                        }))).show();
+            }));
+        }
+
         private void diagnosticsPage() {
-            String[] report = {"Loading diagnostics…"};
-            open("Diagnostics", () -> {
-                row("Copy report", () -> readDiagnosticReport(diagnosticHeader(),
-                    value -> copyReport("ChannelCast diagnostics", value)));
-                text(report[0]);
-            });
+            open("Diagnostics", this::renderDiagnostics);
+        }
+
+        private void renderDiagnostics() {
+            row("Copy report", () -> readDiagnosticReport(diagnosticHeader(),
+                value -> copyReport("ChannelCast diagnostics", value)));
+            TextView[] report = {null};
+            row("Clear Diagnostics", () -> confirmDiagnosticClear(report[0], page));
+            report[0] = text("Loading diagnostics…");
             Page loading = page;
             readDiagnosticReport(diagnosticHeader(), value -> {
-                if (!isShowing() || page != loading) return;
-                report[0] = value;
-                redraw(true);
+                if (isShowing() && page == loading) report[0].setText(value);
             });
         }
     }
@@ -1288,7 +1644,16 @@ public final class MainActivity extends Activity {
         screen(title, previous);
         View content = (View)layout.getParent();
         ((ViewGroup)content.getParent()).removeView(content);
-        FrameLayout frame = new FrameLayout(this);
+        FrameLayout frame = new FrameLayout(this) {
+            @Override public View focusSearch(View focused, int direction) {
+                View next = super.focusSearch(focused, direction);
+                if (direction == View.FOCUS_UP || direction == View.FOCUS_DOWN) {
+                    for (View item = next; item != null; item = item.getParent() instanceof View parent ? parent : null)
+                        if (item == sidebar) return focused;
+                }
+                return next;
+            }
+        };
         frame.setBackgroundColor(TvTheme.background());
         LinearLayout pane = new LinearLayout(this);
         pane.setOrientation(LinearLayout.VERTICAL);
@@ -1301,11 +1666,67 @@ public final class MainActivity extends Activity {
         return frame;
     }
 
+    void mountBrowserBackdrop(View backdrop, int height, boolean scrollWithDetails) {
+        ScrollView scroll = (ScrollView)layout.getParent();
+        LinearLayout pane = (LinearLayout)scroll.getParent();
+        FrameLayout browser = (FrameLayout)pane.getParent();
+        scroll.setBackground(null);
+        layout.setBackground(null);
+        browser.addView(backdrop, 0, new FrameLayout.LayoutParams(-1, dp(height), Gravity.TOP));
+        if (scrollWithDetails) {
+            status.setVisibility(View.GONE);
+            scroll.setOnScrollChangeListener((view, x, y, oldX, oldY) -> backdrop.setTranslationY(-y));
+        }
+    }
+
+    void hideEmptyBrowserStatus() {
+        status.setVisibility(View.GONE);
+    }
+
+    private Runnable browserArtworkRefresh;
+    private long artworkDay = -1;
+    private final Runnable refreshArtworkWhenDue = () -> refreshArtworkCaches();
+
+    private void refreshArtworkCaches() {
+        progress.removeCallbacks(refreshArtworkWhenDue);
+        long now = System.currentTimeMillis();
+        long day = MediaBrowser.artworkDay(now);
+        if (artworkDay != day) {
+            artworkDay = day;
+            artwork.evictAll();
+            programmeArtwork.evictAll();
+            guideBackdrops.evictAll();
+            unavailableBackdrops.evictAll();
+            miniArtwork.evictAll();
+            guideDetails.evictAll();
+            miniDetails.evictAll();
+            whatsOnDetails.evictAll();
+            if (browserArtworkRefresh != null) browserArtworkRefresh.run();
+        }
+        progress.postDelayed(refreshArtworkWhenDue, 86_400_000L - now % 86_400_000L + 10);
+    }
+
+    void watchBrowserArtwork(View root, Runnable refresh) {
+        root.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+            @Override public void onViewAttachedToWindow(View view) { browserArtworkRefresh = refresh; }
+            @Override public void onViewDetachedFromWindow(View view) {
+                if (browserArtworkRefresh == refresh) browserArtworkRefresh = null;
+            }
+        });
+        if (root.isAttachedToWindow()) browserArtworkRefresh = refresh;
+    }
+
     void pinBrowserHero(View hero, int height) {
         View scroll = (View)layout.getParent();
         LinearLayout pane = (LinearLayout)scroll.getParent();
         pane.addView(hero, 0, new LinearLayout.LayoutParams(-1, dp(height)));
         layout.setPadding(dp(26), 0, dp(22), 0);
+    }
+
+    void pinBrowserTabs(View tabs) {
+        View scroll = (View)layout.getParent();
+        LinearLayout pane = (LinearLayout)scroll.getParent();
+        pane.addView(tabs, 0, new LinearLayout.LayoutParams(-1, dp(36)));
     }
 
     void mountBrowserCatalogue(View grid) {
@@ -1350,10 +1771,14 @@ public final class MainActivity extends Activity {
     }
 
     private Runnable mediaBrowserReturn;
+    private Runnable mediaBrowserNext;
+
+    private MediaBrowser mediaBrowser;
+    private DirectGuide mediaBrowserSource;
 
     private void showMediaBrowser() {
         if (whatsOnPage != null) whatsOnPage.dismiss();
-        endPlayback();
+        endPlayback("open_media_browser");
         DirectGuide source = direct;
         if (source == null) {
             screen("Media Browser", this::showWhatsOn);
@@ -1361,28 +1786,48 @@ public final class MainActivity extends Activity {
             button("Back to What’s On", this::showWhatsOn).requestFocus();
             return;
         }
-        new MediaBrowser(this, source, this::showWhatsOn).open();
+        if (mediaBrowser == null || mediaBrowserSource != source) {
+            mediaBrowserSource = source;
+            mediaBrowser = new MediaBrowser(this, source, this::showWhatsOn);
+        }
+        mediaBrowser.open();
     }
 
     void playBrowserMedia(DirectGuide source, JSONObject programme, boolean fromStart, Runnable returnToDetails) {
+        playBrowserMedia(source, programme, fromStart, returnToDetails, null);
+    }
+
+    void playBrowserMedia(DirectGuide source, JSONObject programme, boolean fromStart, Runnable returnToDetails, Runnable next) {
         if (!usesDirect(source) || !foreground) return;
-        endPlayback();
+        endPlayback("media_item_replaced");
         viewGeneration++;
         mediaBrowserReturn = returnToDetails;
+        browserStandardFallback = false;
+        qualityAudio = null;
+        mediaBrowserNext = next;
+        fromStart |= !getPreferences(MODE_PRIVATE).getBoolean("browserResume", true);
         channelId = "";
         channelName = "Media Browser";
         back = this::finishBrowserPlayback;
-        requestPlayback(programme, false, false, fromStart ? 0 : programme.optLong("resumeMs"),
+        var preferences = getPreferences(MODE_PRIVATE);
+        String host = java.net.URI.create(source.provider.origin).getHost();
+        boolean local = host != null && (host.equals("127.0.0.1") || ServerAddress.privateAddress(host));
+        int networkQuality = preferences.getInt(local ? "browserLocalQuality" : "browserRemoteQuality", 0);
+        boolean compatible = networkQuality == 0 ? preferences.getInt("browserQuality", 0) == 1 : networkQuality == 2;
+        compatibilityProfile = compatible ? 0 : -1;
+        requestPlayback(programme, compatible, false, fromStart ? 0 : programme.optLong("resumeMs"),
             fromStart ? "browser_restart" : "initial");
     }
 
-    private void finishBrowserPlayback() {
+    private void finishBrowserPlayback() { finishBrowserPlayback("browser_exit"); }
+
+    private void finishBrowserPlayback(String reason) {
         Runnable returnToDetails = mediaBrowserReturn;
-        endPlayback();
+        endPlayback(reason);
         if (returnToDetails != null) returnToDetails.run();
     }
 
-    private final ExecutorService browserHeroNetwork = Executors.newSingleThreadExecutor();
+    private final java.util.concurrent.ThreadPoolExecutor browserHeroNetwork = browserWorkers(1, 4);
 
     java.util.concurrent.Future<?> loadBrowserHero(DirectGuide source, String id, String still,
             java.util.function.Consumer<DirectProvider.BrowserArtwork> display) {
@@ -1390,7 +1835,8 @@ public final class MainActivity extends Activity {
         android.app.ActivityManager memory = getSystemService(android.app.ActivityManager.class);
         int width = getResources().getDisplayMetrics().widthPixels >= 3000 && memory != null && !memory.isLowRamDevice()
             ? 3840 : 1920;
-        return browserHeroNetwork.submit(() -> {
+        browserHeroNetwork.purge();
+        try { return browserHeroNetwork.submit(() -> {
             if (generation != viewGeneration || Thread.currentThread().isInterrupted()) return;
             DirectProvider.BrowserArtwork result;
             try { result = source.provider.browserHeroArtwork(id, still, width); }
@@ -1400,13 +1846,18 @@ public final class MainActivity extends Activity {
             runOnUiThread(() -> {
                 if (generation == viewGeneration && direct == source && !isFinishing()) display.accept(artwork);
             });
-        });
+        }); } catch (java.util.concurrent.RejectedExecutionException busy) { return null; }
     }
 
     void loadBrowserThumbnail(DirectGuide source, String id, String item, boolean landscape, boolean episode,
             java.util.function.Consumer<Bitmap> display) {
+        loadBrowserThumbnail(source, id, item, landscape, episode, false, display);
+    }
+
+    void loadBrowserThumbnail(DirectGuide source, String id, String item, boolean landscape, boolean episode,
+            boolean priority, java.util.function.Consumer<Bitmap> display) {
         long generation = viewGeneration;
-        browserArtworkNetwork.execute(() -> {
+        submitBrowserRequest(priority ? browserVisibleArtwork : browserArtworkNetwork, () -> {
             if (generation != viewGeneration || Thread.currentThread().isInterrupted()) return;
             Bitmap result;
             try { result = source.provider.browserThumbnail(id, item, landscape, episode); }
@@ -1415,12 +1866,12 @@ public final class MainActivity extends Activity {
             runOnUiThread(() -> {
                 if (generation == viewGeneration && direct == source && !isFinishing()) display.accept(artwork);
             });
-        });
+        }, () -> display.accept(null));
     }
 
     void loadBrowserArtwork(DirectGuide source, String id, java.util.function.Consumer<Bitmap> display) {
         long generation = viewGeneration;
-        browserArtworkNetwork.execute(() -> {
+        submitBrowserRequest(browserArtworkNetwork, () -> {
             if (generation != viewGeneration || Thread.currentThread().isInterrupted()) return;
             try {
                 Bitmap bitmap = source.provider.stationPoster(id, 208, 312);
@@ -1429,7 +1880,7 @@ public final class MainActivity extends Activity {
                         display.accept(bitmap);
                 });
             } catch (Exception ignored) { }
-        });
+        }, () -> {});
     }
 
     private WhatsOnPage whatsOnPage;
@@ -1476,18 +1927,16 @@ public final class MainActivity extends Activity {
             else if (lastStation != null) openStudioStation(lastStation.optString("id"), lastStation.optString("name"), true);
         };
         actions.put("Media Browser", this::showMediaBrowser);
-        actions.put("TV Guide", this::showChannels);
         actions.put("Channel Builder", this::showStationBuilder);
         actions.put("Manage Channels", this::channelManagement);
         actions.put("Settings", this::showTvSettings);
-        actions.put("Server and Libraries", this::accountSettings);
         String tuned = player == null ? null : playerChannel;
         WhatsOnPage page = new WhatsOnPage(this, ordered, scheduleNow(), tuned, (channel, programme) -> {
             String id = channel.optString("id");
             if (player != null && id.equals(playerChannel)) returnToVideo();
             else openStudioStation(id, channel.optString("name"), true);
         },
-            this::requestDiscoveryArtwork, this::showChannels, actions);
+            this::requestDiscoveryArtwork, this::showChannels, actions, this::chooseFavouriteChannels);
         page.setOnCancelListener(dialog -> { if (lastStation == null && player == null) showChannels(); else resume.run(); });
         page.setDetailsLoader(this::loadWhatsOnDetails);
         if (whatsOnPage != null) whatsOnPage.dismiss();
@@ -1595,11 +2044,13 @@ public final class MainActivity extends Activity {
     }
 
     private int compatibilityProfile = -1;
+    private boolean browserStandardFallback;
+    private DirectProvider.AudioSelection qualityAudio;
 
     private int sourceHeight(JSONObject programme) {
         String resolution = programme.optString("resolution").toLowerCase(java.util.Locale.ROOT);
-        if (resolution.equals("4k") || resolution.equals("2160p")) return 2160;
-        if (resolution.matches("[0-9]{3,4}p")) return Integer.parseInt(resolution.substring(0, resolution.length() - 1));
+        if (resolution.equals("4k") || resolution.equals("uhd")) return 2160;
+        if (resolution.matches("[0-9]{3,4}p?")) return Integer.parseInt(resolution.replace("p", ""));
         return 0;
     }
 
@@ -1611,22 +2062,218 @@ public final class MainActivity extends Activity {
         if (player == null || playingProgramme == null) return;
         long revision = tuneRevision;
         int height = sourceHeight(playingProgramme);
-        if (!playingConverted && player.getVideoFormat() != null)
-            height = Math.max(height, player.getVideoFormat().height);
-        String[] labels = direct != null && height >= 1080 ?
-            new String[]{"Original", "720p compatible", "1080p standard", "1080p high quality"} :
-            new String[]{"Original", "720p compatible"};
-        int selected = playingConverted ? Math.min(labels.length - 1, Math.max(0, compatibilityProfile) + 1) : 0;
+        if (!playingConverted && player.getVideoFormat() != null) {
+            var video = player.getVideoFormat();
+            int widthClass = video.width >= 3840 ? 2160 : video.width >= 1920 ? 1080 : video.width >= 1280 ? 720 : 0;
+            height = Math.max(height, Math.max(video.height, widthClass));
+        }
+        java.util.List<String> options = new java.util.ArrayList<>();
+        options.add("Original");
+        boolean audioOption = direct != null && (mediaBrowserReturn != null || isLiveChannelOccurrence(playingProgramme));
+        if (audioOption) options.add("Transcode Audio Only");
+        int videoStart = options.size();
+        java.util.List<PlaybackPreset> presets = new java.util.ArrayList<>();
+        if (direct == null) {
+            options.add("720p compatible");
+            presets.add(PlaybackPreset.HD_2);
+        } else for (PlaybackPreset preset : PlaybackPreset.values()) {
+            if (height < preset.height) continue;
+            presets.add(preset);
+            options.add(preset.label);
+        }
+        String[] labels = options.toArray(new String[0]);
+        int activePreset = presets.indexOf(PlaybackPreset.forId(compatibilityProfile));
+        int selected = playingAudioOnly && audioOption ? 1 :
+            playingConverted && activePreset >= 0 ? activePreset + videoStart : 0;
         TvTheme.dialog(this).setTitle("Playback quality")
             .setSingleChoiceItems(labels, selected, (quality, index) -> {
                 quality.dismiss();
                 if (player == null || playingProgramme == null || switching || revision != tuneRevision) return;
                 if (selected == index) { if (previous != null) previous.run(); return; }
-                compatibilityProfile = index - 1;
+                if (audioOption && index == 1) {
+                    requestAudioOnly(audioOnlyCandidate(player.getCurrentTracks()), revision, manualAudio);
+                    return;
+                }
+                compatibilityProfile = index < videoStart ? -1 : presets.get(index - videoStart).id;
+                if (index >= videoStart && mediaBrowserReturn != null && direct != null && direct.provider.plex()) {
+                    var audio = selectedAudioFormat(player.getCurrentTracks());
+                    if (playingAudioDecision != null) qualityAudio = playingAudioDecision.originalAudio();
+                    else if (!playingConverted && audio != null && audio.sampleMimeType != null)
+                        qualityAudio = new DirectProvider.AudioSelection(trackLanguage(audio.language), audio.sampleMimeType,
+                            audio.channelCount, audio.label == null ? "" : audio.label,
+                            audioTrackOrdinal(player.getCurrentTracks(), audio));
+                }
                 switchProgramme(playingProgramme, index != 0, playingLive, player.getCurrentPosition(),
                     "quality", android.os.SystemClock.elapsedRealtime());
             }).setNegativeButton("Cancel", (dialog, which) -> { if (previous != null) previous.run(); })
             .setOnCancelListener(dialog -> { if (previous != null) previous.run(); }).show();
+    }
+
+    private static androidx.media3.common.Format selectedAudioFormat(Tracks tracks) {
+        for (Tracks.Group group : tracks.getGroups()) {
+            if (group.getType() != C.TRACK_TYPE_AUDIO) continue;
+            for (int i = 0; i < group.length; i++) if (group.isTrackSelected(i)) return group.getTrackFormat(i);
+        }
+        return null;
+    }
+
+    private androidx.media3.common.Format audioOnlyCandidate(Tracks tracks) {
+        androidx.media3.common.Format selected = selectedAudioFormat(tracks);
+        if (selected != null) return selected;
+        String preferred = trackLanguage(activeTrackPreferences().getString("preferredAudio", "eng"));
+        androidx.media3.common.Format fallback = null;
+        for (Tracks.Group group : tracks.getGroups()) {
+            if (group.getType() != C.TRACK_TYPE_AUDIO) continue;
+            for (int i = 0; i < group.length; i++) {
+                var track = group.getTrackFormat(i);
+                if (!audioRole(track).isEmpty()) continue;
+                if (preferred.equals(trackLanguage(track.language))) return track;
+                if (fallback == null) fallback = track;
+            }
+        }
+        return fallback;
+    }
+
+    private void logAudioTracks(Tracks tracks, long revision) {
+        int count = 0;
+        for (Tracks.Group group : tracks.getGroups()) {
+            if (group.getType() != C.TRACK_TYPE_AUDIO) continue;
+            for (int i = 0; i < group.length && count < 24; i++, count++) {
+                var track = group.getTrackFormat(i);
+                String mime = track.sampleMimeType;
+                diagnosticEvent("Audio track revision=" + revision + " ordinal=" + count +
+                    " codec=" + (mime != null && mime.matches("audio/[a-z0-9.+_-]{1,32}") ? mime : "unknown") +
+                    " language=" + trackLanguage(track.language) + " channels=" + track.channelCount +
+                    " supported=" + group.isTrackSupported(i) + " selected=" + group.isTrackSelected(i));
+            }
+        }
+    }
+
+    private void chooseBrowserAudio(Tracks tracks, String primary, String secondary) {
+        androidx.media3.common.TrackSelectionOverride choice = null;
+        int best = -1;
+        boolean selected = false;
+        for (Tracks.Group group : tracks.getGroups()) {
+            if (group.getType() != C.TRACK_TYPE_AUDIO) continue;
+            for (int index = 0; index < group.length; index++) {
+                if (!group.isTrackSupported(index)) continue;
+                androidx.media3.common.Format format = group.getTrackFormat(index);
+                if (!audioRole(format).isEmpty()) continue;
+                String language = trackLanguage(format.language);
+                int score = (!primary.isEmpty() && primary.equals(language) ? 100 :
+                    !secondary.isEmpty() && secondary.equals(language) ? 50 : 0) +
+                    ((format.selectionFlags & C.SELECTION_FLAG_DEFAULT) != 0 ? 10 : 0) +
+                    Math.max(0, Math.min(8, format.channelCount));
+                if (score <= best) continue;
+                best = score;
+                selected = group.isTrackSelected(index);
+                choice = new androidx.media3.common.TrackSelectionOverride(group.getMediaTrackGroup(), index);
+            }
+        }
+        if (!selected && choice != null)
+            player.setTrackSelectionParameters(player.getTrackSelectionParameters().buildUpon()
+                .setOverrideForType(choice).build());
+    }
+
+    private boolean requestAudioOnly(androidx.media3.common.Format audio, long revision) {
+        return requestAudioOnly(audio, revision, false);
+    }
+
+    private boolean requestAudioOnly(androidx.media3.common.Format audio, long revision, boolean explicitTrack) {
+        boolean browser = mediaBrowserReturn != null;
+        if (revision != tuneRevision || negotiatingAudioOnly == revision || direct == null ||
+            (!browser && !isLiveChannelOccurrence(playingProgramme))) return false;
+        boolean live = playingLive;
+        if (player == null || playingProgramme == null || playingConverted) return false;
+        androidx.media3.common.Format video = player.getVideoFormat();
+        boolean videoSupported = false;
+        for (Tracks.Group group : player.getCurrentTracks().getGroups())
+            if (group.getType() == C.TRACK_TYPE_VIDEO && group.isSupported()) videoSupported = true;
+        if (audio == null || audio.sampleMimeType == null || !videoSupported || (video != null &&
+            "video/dolby-vision".equals(video.sampleMimeType))) {
+            showAudioOnlyMessage("The selected audio track or original video cannot be verified for audio-only playback.");
+            return false;
+        }
+        DirectGuide source = direct;
+        DirectProvider provider = playbackEndpoint == null ? source.provider : playbackEndpoint;
+        String originalPath = streamPath == null ? "" : streamPath;
+        long requestedPosition = Math.max(0, player.getCurrentPosition());
+        boolean externalSubtitlesNeeded = player.getCurrentTracks().isTypeSelected(C.TRACK_TYPE_TEXT);
+        JSONObject programme = playingProgramme;
+        negotiatingAudioOnly = revision;
+        DirectProvider.AudioSelection selection = new DirectProvider.AudioSelection(
+            trackLanguage(audio.language), audio.sampleMimeType, audio.channelCount, audio.label == null ? "" : audio.label,
+            explicitTrack ? audioTrackOrdinal(player.getCurrentTracks(), audio) : -1);
+        diagnosticEvent("Audio-only requested revision=" + revision + " codec=" + selection.codec() +
+            " language=" + selection.language() + " channels=" + selection.channels() +
+            " position_ms=" + requestedPosition + " video_copy_required=true");
+        playbackNetwork.execute(() -> {
+            try {
+                DirectProvider.Playback route = provider.playAudioOnly(programme.optString("itemId"), selection, originalPath);
+                runOnUiThread(() -> {
+                    if (revision != tuneRevision || negotiatingAudioOnly != revision ||
+                        !foreground || player == null || source != direct) {
+                        playbackNetwork.execute(() -> disposeAudioRoute(provider, route));
+                        return;
+                    }
+                    long position = Math.max(requestedPosition, player.getCurrentPosition());
+                    prepareSwitch();
+                    player.stop();
+                    stopPlexRanges();
+                    if (playbackTransport != null) playbackTransport.dispatcher().cancelAll();
+                    long replacementRevision = ++tuneRevision;
+                    playbackNetwork.execute(() -> {
+                        if (replacementRevision != tuneRevision || source != direct) {
+                            disposeAudioRoute(provider, route);
+                            return;
+                        }
+                        source.useAudioOnly(route, position, provider, browser);
+                        runOnUiThread(() -> {
+                            if (replacementRevision != tuneRevision || !foreground || source != direct) return;
+                            progressId = browser ? route.item : null;
+                            progressDuration = programme.optLong("durationMs");
+                            diagnosticEvent("Audio-only negotiation confirmed video copy; source audio=" +
+                                selection.codec() + "; language=" + selection.language() + "; output audio=AAC");
+                            startPlayback(route.path, position, programme, live, true, replacementRevision,
+                                android.os.SystemClock.elapsedRealtime(), "audio_only",
+                                provider == source.provider ? null : provider);
+                            playingAudioDecision = route.audioOnlyDecision;
+                            diagnosticEvent(route.audioOnlyDecision.evidence());
+                            if (externalSubtitlesNeeded)
+                                showAudioOnlyMessage("Embedded subtitles are unavailable on this video-copy route. Your subtitle preference is saved.");
+                        });
+                    });
+                });
+            } catch (Exception unavailable) {
+                runOnUiThread(() -> {
+                    if (revision != tuneRevision || negotiatingAudioOnly != revision || !foreground) return;
+                    negotiatingAudioOnly = -1;
+                    diagnosticEvent("Audio-only negotiation rejected revision=" + revision + failureDetails(unavailable));
+                    showAudioOnlyMessage(unavailable instanceof DirectProvider.AudioOnlyUnavailable ?
+                        unavailable.getMessage() : "The media server could not negotiate an audio-only stream.");
+                });
+            }
+        });
+        return true;
+    }
+
+    private static int audioTrackOrdinal(Tracks tracks, androidx.media3.common.Format selected) {
+        int ordinal = 0;
+        for (Tracks.Group group : tracks.getGroups()) {
+            if (group.getType() != C.TRACK_TYPE_AUDIO) continue;
+            for (int i = 0; i < group.length; i++, ordinal++)
+                if (group.getTrackFormat(i) == selected) return ordinal;
+        }
+        return -1;
+    }
+
+    private void disposeAudioRoute(DirectProvider provider, DirectProvider.Playback route) {
+        try { provider.stopEncoding(route); }
+        catch (Exception failure) { diagnosticEvent("Abandoned audio session cleanup failed" + failureDetails(failure)); }
+    }
+
+    private void showAudioOnlyMessage(String message) {
+        android.widget.Toast.makeText(this, message, android.widget.Toast.LENGTH_LONG).show();
     }
 
     private void accountSettings() {
@@ -1660,19 +2307,28 @@ public final class MainActivity extends Activity {
     void restoreSession() {
         String saved = rememberedSession.read(base);
         if (saved == null) {
-            restoreLiveOnStartup = false;
             returnChannel = null;
             signIn();
             return;
         }
         token = saved;
         if (returnChannel != null && resumePreviousChannel()) return;
+        if (startupHomePending && homeScreen() == HomeScreen.LAST_CHANNEL && startSavedChannel()) {
+            startupHomePending = false;
+            return;
+        }
+        if (startupHomePending && homeScreen() == HomeScreen.MEDIA_BROWSER) { showStartupHome(); return; }
         expireGuideWindows();
         long now = scheduleNow();
         long from = gridStart == 0 ? now - now % SLOT : gridStart;
         startupConnection("Connecting to ChannelCast Server…", 1200, reporter -> loadGuideWindow(from, saved), data -> {
             guideWindows.put(from, (JSONArray)data);
-            syncManagedPreferences(() -> showGrid(from));
+            syncManagedPreferences(() -> {
+                if (startupHomePending) {
+                    guideChannels = visibleChannels((JSONArray)data);
+                    showStartupHome();
+                } else showGrid(from);
+            });
         });
     }
 
@@ -1699,7 +2355,8 @@ public final class MainActivity extends Activity {
                 if (!rememberedSession.save(base, token)) {
                     android.widget.Toast.makeText(this, "This TV could not save your sign-in.", android.widget.Toast.LENGTH_LONG).show();
                 }
-                syncManagedPreferences(this::showChannels);
+                if (startupHomePending) restoreSession();
+                else syncManagedPreferences(this::showChannels);
             });
         });
         if (!BuildConfig.DEBUG) button("Change server", this::configureGateway);
@@ -1712,6 +2369,7 @@ public final class MainActivity extends Activity {
     }
 
     void showChannels() {
+        if (mediaBrowserReturn != null) return;
         long now = scheduleNow();
         if (player != null && !guideVisible) {
             focusedProgramme = null;
@@ -1963,9 +2621,44 @@ public final class MainActivity extends Activity {
     }
 
     private void showStartupHome() {
-        if ((!restoreLiveOnStartup && returnChannel == null) || !foreground || player != null) return;
-        restoreLiveOnStartup = false;
-        if (!resumePreviousChannel()) showWhatsOn();
+        if (!foreground || player != null) return;
+        if (returnChannel != null && resumePreviousChannel()) {
+            startupHomePending = retryStartupChannel = false;
+            return;
+        }
+        if (!startupHomePending && !retryStartupChannel) return;
+        HomeScreen destination = retryStartupChannel ? HomeScreen.LAST_CHANNEL : homeScreen();
+        startupHomePending = retryStartupChannel = false;
+        switch (destination) {
+            case LAST_CHANNEL:
+                if (!startSavedChannel()) showWhatsOn();
+                break;
+            case GUIDE:
+                if (direct != null) {
+                    DirectGuide source = direct;
+                    load(source::directory, data -> {
+                        if (direct != source) return;
+                        if (visibleChannels((JSONArray)data).length() == 0) showWhatsOn();
+                        else showChannels();
+                    });
+                } else if (guideChannels == null || guideChannels.length() == 0) showWhatsOn();
+                else showChannels();
+                break;
+            case MEDIA_BROWSER:
+                if (direct == null) directSetup.welcome();
+                else showMediaBrowser();
+                break;
+            case WHATS_ON: showWhatsOn(); break;
+        }
+    }
+
+    private boolean startSavedChannel() {
+        String scope = channelPrefsKey();
+        var preferences = getPreferences(MODE_PRIVATE);
+        String id = preferences.getString("lastTuned:" + scope, "");
+        if (id.isEmpty()) return false;
+        returnChannel = new ReturnChannel(scope, id, preferences.getString("lastTunedName:" + scope, "Last watched channel"));
+        return resumePreviousChannel();
     }
 
     private boolean resumePreviousChannel() {
@@ -1979,7 +2672,7 @@ public final class MainActivity extends Activity {
         channelName = previous.name();
         startingLastChannel = true;
         active = true;
-        restoreLiveOnStartup = false;
+        startupHomePending = retryStartupChannel = false;
         setScreenAwake(true);
         long revision = ++tuneRevision;
         long started = android.os.SystemClock.elapsedRealtime();
@@ -1995,7 +2688,7 @@ public final class MainActivity extends Activity {
             runOnUiThread(() -> {
                 if (revision != tuneRevision || !foreground || !active || direct != source || isFinishing()) return;
                 if (error instanceof SessionRejected) {
-                    endPlayback();
+                    endPlayback("authentication_rejected");
                     rememberedSession.clear();
                     signIn();
                 } else if (programme == null || programme.optLong("endsAt") <= scheduleNow()) {
@@ -2103,7 +2796,7 @@ public final class MainActivity extends Activity {
         guideShell = layout;
         guideShellPreview = preview;
         layout.setOrientation(LinearLayout.VERTICAL);
-        layout.setBackgroundColor(TvTheme.background());
+        layout.setBackgroundColor(TvTheme.guideBackground());
         layout.setPadding(dp(TvTheme.SAFE_HORIZONTAL), dp(TvTheme.SAFE_VERTICAL),
             dp(TvTheme.SAFE_HORIZONTAL), dp(TvTheme.SAFE_VERTICAL));
         if (guideVisible) {
@@ -2189,6 +2882,8 @@ public final class MainActivity extends Activity {
         progressSpace.setMargins(dp(TvTheme.GAP), dp(4), dp(TvTheme.GAP), dp(4));
         summary.addView(elapsed, progressSpace);
         FrameLayout summaryPanel = new FrameLayout(this);
+        boolean blackGuide = TvTheme.current() == TvTheme.Preset.BLACK;
+        int artworkEdge = blackGuide ? TvTheme.guideBackground() : TvTheme.background();
         ImageView backdrop = new ImageView(this);
         guideBackdropView = backdrop;
         backdrop.setScaleType(ImageView.ScaleType.CENTER_CROP);
@@ -2196,17 +2891,17 @@ public final class MainActivity extends Activity {
         summaryPanel.addView(backdrop, new FrameLayout.LayoutParams(-1, -1));
         View textShade = new View(this);
         textShade.setBackground(new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
-            new int[]{TvTheme.tint(TvTheme.background(), 0xfa), TvTheme.tint(TvTheme.background(), 0xbf),
-                TvTheme.tint(TvTheme.background(), 0x28)}));
+            new int[]{blackGuide ? artworkEdge : TvTheme.tint(artworkEdge, 0xfa), TvTheme.tint(artworkEdge, 0xbf),
+                TvTheme.tint(artworkEdge, 0x28)}));
         summaryPanel.addView(textShade, new FrameLayout.LayoutParams(-1, -1));
         View edgeShade = new View(this);
         edgeShade.setBackground(new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
-            new int[]{TvTheme.transparent(), TvTheme.background()}));
-        summaryPanel.addView(edgeShade, new FrameLayout.LayoutParams(dp(16), -1, Gravity.END));
+            new int[]{TvTheme.tint(artworkEdge, 0), artworkEdge}));
+        summaryPanel.addView(edgeShade, new FrameLayout.LayoutParams(dp(blackGuide ? 62 : 16), -1, Gravity.END));
         View bottomShade = new View(this);
         bottomShade.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
-            new int[]{TvTheme.transparent(), TvTheme.background()}));
-        summaryPanel.addView(bottomShade, new FrameLayout.LayoutParams(-1, dp(56), Gravity.BOTTOM));
+            new int[]{TvTheme.tint(artworkEdge, 0), artworkEdge}));
+        summaryPanel.addView(bottomShade, new FrameLayout.LayoutParams(-1, dp(blackGuide ? 72 : 56), Gravity.BOTTOM));
         summaryPanel.addView(summary, new FrameLayout.LayoutParams(-1, -1));
         spotlight.addView(summaryPanel, new LinearLayout.LayoutParams(0, -1, 1));
         FrameLayout artworkTile = new FrameLayout(this);
@@ -2274,7 +2969,7 @@ public final class MainActivity extends Activity {
             status.setVisibility(View.GONE);
             LinearLayout times = new LinearLayout(this);
             times.setGravity(Gravity.BOTTOM);
-            times.setBackgroundColor(TvTheme.background());
+            times.setBackgroundColor(TvTheme.guideBackground());
             DateFormat time = DateFormat.getTimeInstance(DateFormat.SHORT);
             times.addView(guideLabel(DateFormat.getDateInstance(DateFormat.MEDIUM).format(new Date(from)),
                 TvTheme.TIME, TvTheme.secondary()), channelWidth, dp(24));
@@ -2467,8 +3162,6 @@ public final class MainActivity extends Activity {
                 initial.setFocusableInTouchMode(true);
                 initial.requestFocus();
             }
-            // Cached schedules remain usable while the optional live preview reconnects.
-            showStartupHome();
             long cacheRevision = guideCacheRevision;
             long windowRequest = guideWindowGeneration;
             after(600, () -> {
@@ -2722,16 +3415,17 @@ public final class MainActivity extends Activity {
     }
 
     private void tuneProgramme(JSONObject programme) {
-        queuedSeries = null;
+        queuedEpisode = null;
         long now = scheduleNow();
         boolean live = programme.optLong("startsAt") <= now && programme.optLong("endsAt") > now;
         long position = live ? LIVE_POSITION : programme.optLong("endsAt") <= now ? programme.optLong("resumeMs") : 0;
         if (guideVisible && player != null) {
             returnToVideo();
-            switchProgramme(programme, false, live, position, "guide", android.os.SystemClock.elapsedRealtime());
+            switchProgramme(programme, false, live, position, live ? "guide_current" :
+                programme.optLong("startsAt") > now ? "guide_upcoming" : "guide_replay", android.os.SystemClock.elapsedRealtime());
             return;
         }
-        if (active && startingLastChannel && player == null) endPlayback();
+        if (active && startingLastChannel && player == null) endPlayback("startup_channel_unavailable");
         if (active) return;
         requestPlayback(programme, false, live, position);
     }
@@ -2784,17 +3478,34 @@ public final class MainActivity extends Activity {
                                      long revision, long startedAt, String reason) {
         String[] id = programme.optString("id").split("/");
         String route;
-        boolean trackViewing = direct != null && id.length == 2 && "media".equals(id[0]);
+        boolean trailer = mediaBrowserReturn != null && programme.optBoolean("browserTrailer");
+        boolean trackViewing = direct != null && id.length == 2 && "media".equals(id[0]) && !trailer;
         if (direct != null && id.length == 2 && "local".equals(id[0]) && id[1].matches("[a-fA-F0-9-]{1,36}"))
             route = "/local/episodes/" + id[1] + "/play";
         else if (direct != null && id.length == 2 && "media".equals(id[0]) && id[1].matches("[a-fA-F0-9-]{1,36}"))
             route = "/local/media/" + id[1] + "/play";
         else if (id.length != 3 || !id[0].matches("[a-f0-9-]{36}") || !id[1].matches("[0-9]+") || !id[2].matches("[0-9]+")) {
-            stopWithPlaybackNotice("Programme unavailable.");
+            exhaustedPlayback(programme, "schedule", "Programme unavailable.");
             return;
         } else route = "/channels/" + id[0] + "/programmes/" + id[1] + "/" + id[2] + "/play";
         String auth = token;
         DirectGuide source = direct;
+        String server = playbackServerKey();
+        boolean manual = "manual_channel".equals(reason) || reason.startsWith("guide_");
+        EndpointRecovery health = isLiveChannelOccurrence(programme) ? endpointRecovery.get(server) : null;
+        if (manual && health != null) {
+            diagnosticEvent("Manual tune bypasses media cooldown for one attempt trigger=" + reason +
+                " revision=" + revision + " channel=" + channelId);
+            health = null;
+        }
+        EndpointRecovery retryHealth = health;
+        if (health != null && health.remaining(android.os.SystemClock.elapsedRealtime()) > 0) {
+            reconnecting = true;
+            switching = false;
+            playbackNotice("Reconnecting to media server\nConnection temporarily unavailable · Retrying automatically");
+            scheduleEndpointRetry(health, revision);
+            return;
+        }
         String failedOrigin = playbackEndpoint == null ? base : playbackEndpoint.origin;
         PlexRoute prepared = preparedPlexRoute;
         preparedPlexRoute = null;
@@ -2802,8 +3513,18 @@ public final class MainActivity extends Activity {
         else if (compatibilityProfile < 0)
             compatibilityProfile = direct != null && sourceHeight(programme) >= 1080 ? 2 : 0;
         JSONObject quality = conversion && direct != null ? DirectProvider.json("profile", compatibilityProfile) : null;
+        DirectProvider.AudioSelection savedQualityAudio = quality != null && mediaBrowserReturn != null ? qualityAudio : null;
+        if (savedQualityAudio != null) {
+            DirectProvider.AudioSelection track = savedQualityAudio;
+            try { quality.put("audioSelection", DirectProvider.json("language", track.language(), "codec", track.codec(),
+                "channels", track.channels(), "label", track.label(), "ordinal", track.ordinal())); }
+            catch (org.json.JSONException invalid) { throw new IllegalStateException(invalid); }
+        }
+        cancelPlaybackResolution();
+        DirectProvider.PlaybackRequest resolution = new DirectProvider.PlaybackRequest();
+        playbackResolution = resolution;
         playbackNetwork.execute(() -> {
-            if (revision != tuneRevision) return;
+            if (revision != tuneRevision || !resolution.begin()) return;
             try {
                 DirectProvider alternate = null;
                 JSONObject resolved = null;
@@ -2832,16 +3553,41 @@ public final class MainActivity extends Activity {
                 if (revision != tuneRevision || direct != source) return;
                 String mediaId = programme.optString("itemId");
                 boolean recovering = reason.equals("recovery") || reason.equals("plex_endpoint") || reason.equals("compatibility");
-                if (resolved == null && source != null && recovering && mediaId.matches("[a-fA-F0-9-]{1,36}")) {
+                if (resolved == null && source != null && (recovering || trailer) && mediaId.matches("[a-fA-F0-9-]{1,36}")) {
                     // Recovery belongs to the tuned media, independent of later guide rotations.
-                    resolved = source.playItem(mediaId, conversion, quality == null ? 0 : quality.optInt("profile"), trackViewing);
+                    resolved = source.playItem(mediaId, conversion, quality == null ? 0 : quality.optInt("profile"),
+                        trackViewing, savedQualityAudio);
                 }
                 JSONObject result = resolved == null ?
                     (JSONObject)request("POST", route + (conversion ? "/720p" : ""), quality, auth) : resolved;
+                if (retryHealth != null && source != null && source.provider.plex() && !conversion && alternate == null) {
+                    DirectProvider primary = source.provider;
+                    String mediaPath = result.optString("path");
+                    int identity = -1;
+                    try { identity = primary.probePlexIdentity(); }
+                    catch (Exception failure) { diagnosticEvent("Plex identity probe failed" + failureDetails(failure)); }
+                    diagnosticEvent("Endpoint recovery Plex identity status=" + identity);
+                    if (revision != tuneRevision) return;
+                    try {
+                        primary.verifyOriginalMedia(mediaPath);
+                        diagnosticEvent("Endpoint recovery media probe succeeded on original route");
+                    } catch (Exception originalFailure) {
+                        diagnosticEvent("Endpoint recovery media probe failed" + failureDetails(originalFailure));
+                        if (retryAfterMillis(originalFailure) > 0 || revision != tuneRevision) throw originalFailure;
+                        DirectProvider alternative = directSetup.alternativePlaybackEndpoint(source, primary.origin);
+                        if (alternative == null || revision != tuneRevision) throw originalFailure;
+                        DirectProvider.Playback media = alternative.play(mediaId, false, 0);
+                        alternative.verifyOriginalMedia(media.path);
+                        result = DirectProvider.json("path", media.path, "playbackId", media.item, "conversion", false);
+                        alternate = alternative;
+                        diagnosticEvent("Endpoint recovery media probe succeeded on alternate route");
+                    }
+                }
+                JSONObject ready = result;
                 DirectProvider selectedEndpoint = alternate;
                 runOnUiThread(() -> {
                     if (revision != tuneRevision || !foreground || !active || direct != source) return;
-                    String path = result.optString("path");
+                    String path = ready.optString("path");
                     if (direct == null ? !path.matches("/stream/[a-f0-9]{48}(/index\\.m3u8)?") :
                         !path.startsWith("/") || path.startsWith("//")) {
                         recoverPlayback(programme, conversion, live, position, "connection", revision);
@@ -2851,44 +3597,45 @@ public final class MainActivity extends Activity {
                         Math.max(0, scheduleNow() - programme.optLong("startsAt")) + programme.optLong("mediaOffsetMs") :
                         "restart".equals(reason) ? position : Math.max(position, programme.optLong("mediaOffsetMs"));
                     if (trackViewing && position == 0 && !live && reason.equals("initial") &&
-                        programme.optLong("endsAt") <= scheduleNow()) offset = result.optLong("resumeMs");
-                    progressId = trackViewing ? result.optString("playbackId", null) : null;
+                        programme.optLong("endsAt") <= scheduleNow()) offset = ready.optLong("resumeMs");
+                    progressId = trackViewing ? ready.optString("playbackId", null) : null;
                     progressDuration = programme.optLong("durationMs");
                     long resumeOffset = Math.min(offset, Math.max(0, progressDuration - 1));
                     boolean sameStream = path.equals(streamPath);
                     diagnosticEvent("Stream resolved revision=" + revision + " reason=" + reason +
                         " same_path=" + sameStream + " position_ms=" + resumeOffset + " guide_revision=" + guideCacheRevision +
-                        " converted=" + (conversion || result.optBoolean("conversion")));
+                        " converted=" + (conversion || ready.optBoolean("conversion")));
                     if (BuildConfig.DEBUG) android.util.Log.d("JellyCastPlayback", reason + " authorised_ms=" +
                         (android.os.SystemClock.elapsedRealtime() - startedAt));
                     DirectProvider provider = selectedEndpoint != null ? selectedEndpoint : source == null ? null : source.provider;
                     String item = programme.optString("itemId");
                     if (provider != null && provider.plex() && player == null && !conversion &&
-                        !result.optBoolean("conversion") && item.matches("[0-9]+") &&
+                        !ready.optBoolean("conversion") && item.matches("[0-9]+") &&
                         path.matches("/library/parts/[0-9]+(?:/[0-9]+)?/[^?&#]+") &&
-                        getPreferences(MODE_PRIVATE).getBoolean("plexMpvPlayback", false)) {
+                        getPreferences(MODE_PRIVATE).getBoolean("plexMpvPlayback", false) && !trailer &&
+                        !programme.has("browserTracks")) {
                         showMpvPlayback(provider, new DirectProvider.Playback(path, "", item, "", false), resumeOffset, programme);
                         return;
                     }
-                    serverTracks = source == null ? result.optJSONObject("trackPreferences") : null;
+                    serverTracks = source == null ? ready.optJSONObject("trackPreferences") : null;
                     startPlayback(path, resumeOffset, programme,
-                        live, conversion || result.optBoolean("conversion"), revision, startedAt, reason, selectedEndpoint);
+                        live, conversion || ready.optBoolean("conversion"), revision, startedAt, reason, selectedEndpoint);
                 });
             } catch (Exception failure) {
                 runOnUiThread(() -> {
                     if (revision == tuneRevision && foreground && active) {
                         diagnosticEvent("Stream resolution failed revision=" + revision + failureDetails(failure));
-                        recoverPlayback(programme, conversion, live, position, playbackErrorCategory(failure), revision);
+                        recoverPlayback(programme, conversion, live, position, playbackErrorCategory(failure), revision, retryAfterMillis(failure));
                     }
                 });
-            }
+            } finally { resolution.end(); }
         });
     }
 
     private void stopWithPlaybackNotice(String message) {
         diagnosticEvent("Playback stopped; returning to the programme browser");
-        if (mediaBrowserReturn != null) finishBrowserPlayback();
-        else { endPlayback(); showWhatsOn(); }
+        if (mediaBrowserReturn != null) finishBrowserPlayback("playback_failure");
+        else { endPlayback("playback_failure"); showWhatsOn(); }
         android.widget.Toast.makeText(this, message, android.widget.Toast.LENGTH_LONG).show();
     }
 
@@ -2903,6 +3650,7 @@ public final class MainActivity extends Activity {
             if (cause instanceof SessionRejected) return "sign_in";
             int status = cause instanceof GatewayRejected ? ((GatewayRejected)cause).status :
                 cause instanceof DirectProvider.Rejected ? ((DirectProvider.Rejected)cause).status :
+                cause instanceof PlexRangeRequest.HttpFailure range ? range.status :
                 cause instanceof androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException ?
                     ((androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException)cause).responseCode : 0;
             if (status == 401 || status == 403) {
@@ -2944,7 +3692,9 @@ public final class MainActivity extends Activity {
                             report.append(' ').append(name).append('=').append(value);
                     }
                 }
-            } else if (cause instanceof DirectProvider.Rejected)
+            } else if (cause instanceof PlexRangeRequest.HttpFailure range)
+                report.append(" status=").append(range.status).append(" retry_after_ms=").append(retryAfterValue(range.retryAfter));
+            else if (cause instanceof DirectProvider.Rejected)
                 report.append(" status=").append(((DirectProvider.Rejected)cause).status);
             else if (cause instanceof GatewayRejected)
                 report.append(" status=").append(((GatewayRejected)cause).status);
@@ -3008,12 +3758,25 @@ public final class MainActivity extends Activity {
         if (player != null && playingProgramme != null) {
             String source = playingProgramme.optString("resolution");
             if (source.matches("[A-Za-z0-9]{1,12}")) report.append("\nSource resolution: ").append(source);
-            report.append("\nPlayback: ").append(playingConverted ? "compatible" : "original");
+            report.append("\nPlayback: ").append(playingAudioOnly ? "Audio transcoding only negotiated (video copy)" :
+                playingConverted ? "Compatibility conversion requested" : "Original stream requested");
+            if (playingAudioOnly && playingAudioDecision != null) {
+                DirectProvider.AudioOnlyDecision decision = playingAudioDecision;
+                report.append("\nProvider evidence: ").append(decision.evidence())
+                    .append("\nOriginal video codec: ").append(validMime(decision.videoCodec()));
+                if (decision.resolution().matches("[A-Za-z0-9]{1,20}"))
+                    report.append(" · ").append(decision.resolution());
+                report.append("\nOriginal audio: ").append(validMime(decision.originalAudio().codec()))
+                    .append(" · ").append(validMime(decision.originalAudio().language()))
+                    .append(" · ").append(decision.originalAudio().channels()).append(" channels")
+                    .append("\nRequested output audio codec: ").append(validMime(decision.audioCodec()));
+            }
             androidx.media3.common.Format video = player.getVideoFormat();
             androidx.media3.common.Format audio = player.getAudioFormat();
-            if (video != null) report.append("\nVideo: ").append(video.width).append('×').append(video.height)
+            if (video != null) report.append("\nOutput video: ").append(video.width).append('×').append(video.height)
                 .append(" · ").append(validMime(video.sampleMimeType));
-            if (audio != null) report.append("\nAudio: ").append(validMime(audio.sampleMimeType));
+            if (audio != null) report.append("\nOutput audio: ").append(validMime(audio.sampleMimeType))
+                .append(" · ").append(validMime(audio.language)).append(" · ").append(audio.channelCount).append(" channels");
         }
         return report.toString();
     }
@@ -3031,7 +3794,10 @@ public final class MainActivity extends Activity {
     }
 
     private void resetRecovery() {
-        if (recoveryTask != null) progress.removeCallbacks(recoveryTask);
+        if (recoveryTask != null) {
+            progress.removeCallbacks(recoveryTask);
+            diagnosticEvent("Recovery timer cancelled revision=" + tuneRevision);
+        }
         if (bufferingWatch != null) progress.removeCallbacks(bufferingWatch);
         recoveryTask = bufferingWatch = null;
         recoveryItem = null;
@@ -3043,22 +3809,24 @@ public final class MainActivity extends Activity {
 
     private long retryAfterMillis(Throwable error) {
         for (Throwable cause = error; cause != null; cause = cause.getCause()) {
-            if (!(cause instanceof androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException)) continue;
-            androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException response =
-                (androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException)cause;
-            if (response.responseCode != 429 && response.responseCode != 503) return 0;
-            for (java.util.Map.Entry<String, java.util.List<String>> header : response.headerFields.entrySet()) {
-                if (!"Retry-After".equalsIgnoreCase(header.getKey()) || header.getValue().isEmpty()) continue;
-                String value = header.getValue().get(0);
-                if (value == null) return 0;
-                if (value.matches("[0-9]{1,9}")) return Long.parseLong(value) * 1000;
-                java.text.SimpleDateFormat format = new java.text.SimpleDateFormat(
-                    "EEE, dd MMM yyyy HH:mm:ss z", java.util.Locale.US);
-                try { return Math.max(0, format.parse(value).getTime() - System.currentTimeMillis()); }
-                catch (java.text.ParseException ignored) { return 0; }
+            if (cause instanceof PlexRangeRequest.HttpFailure range) return retryAfterValue(range.retryAfter);
+            if (cause instanceof androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException response) {
+                for (var header : response.headerFields.entrySet()) {
+                    if ("Retry-After".equalsIgnoreCase(header.getKey()) && !header.getValue().isEmpty())
+                        return retryAfterValue(header.getValue().get(0));
+                }
             }
         }
         return 0;
+    }
+
+    private static long retryAfterValue(String value) {
+        if (value == null) return 0;
+        if (value.matches("[0-9]{1,9}")) return Long.parseLong(value) * 1000;
+        java.text.SimpleDateFormat format = new java.text.SimpleDateFormat(
+            "EEE, dd MMM yyyy HH:mm:ss z", java.util.Locale.US);
+        try { return Math.max(0, format.parse(value).getTime() - System.currentTimeMillis()); }
+        catch (java.text.ParseException ignored) { return 0; }
     }
 
     private void recoverPlayback(JSONObject item, boolean conversion, boolean live, long position, String category, long revision) {
@@ -3067,15 +3835,22 @@ public final class MainActivity extends Activity {
 
     private void recoverPlayback(JSONObject item, boolean conversion, boolean live, long position, String category,
             long revision, long retryAfter) {
-        if (!active || !foreground || revision != tuneRevision || recoveryTask != null) return;
-        if (startingLastChannel && player == null && direct != null && category.equals("connection")) {
-            stopWithPlaybackNotice("Could not restore your last channel. The saved guide is available.");
+        if (!active || !foreground || revision != tuneRevision || recoveryTask != null ||
+            negotiatingAudioOnly == revision) return;
+        if (playingAudioOnly && !switching) {
+            stopWithPlaybackNotice("Audio-only playback stopped. Try Original or choose another audio track.");
+            return;
+        }
+        if (isLiveChannelOccurrence(item) && PlaybackRecovery.isTransport(category)) {
+            waitForEndpoint(revision, retryAfter, category);
             return;
         }
         if (category.equals("sign_in")) {
-            stopWithPlaybackNotice(direct == null ? "Sign in again to continue playback." : "Reconnect your media account in Settings.");
+            if (isLiveChannelOccurrence(item)) channelUnavailable();
+            else stopWithPlaybackNotice(direct == null ? "Sign in again to continue playback." : "Reconnect your media account in Settings.");
             return;
         }
+        boolean channelPlayback = isLiveChannelOccurrence(item);
         String id = item.optString("id");
         long now = android.os.SystemClock.elapsedRealtime();
         if (!id.equals(recoveryItem)) {
@@ -3086,7 +3861,7 @@ public final class MainActivity extends Activity {
         }
         if (now - recoveryStarted >= 45000 || recoveryAttempts >= 6) {
             diagnosticEvent("Recovery exhausted attempts=" + recoveryAttempts + " elapsed_ms=" + (now - recoveryStarted));
-            stopWithPlaybackNotice("Playback could not be restored.");
+            exhaustedPlayback(item, category, "Playback could not be restored.");
             return;
         }
         boolean unsupported = category.equals("unsupported");
@@ -3096,48 +3871,36 @@ public final class MainActivity extends Activity {
         boolean expiredSession = category.equals("session");
         boolean invalidRange = category.equals("range");
         if (category.equals("request") || (expiredSession || invalidRange) && recoveryAttempts >= 1 ||
-            missing && recoveryAttempts >= 1 && (!live || consecutiveSkips >= 2)) {
-            stopWithPlaybackNotice(invalidRange ? "The stream rejected the requested position." :
+            missing && recoveryAttempts >= 1 && (!channelPlayback || consecutiveSkips >= MAX_RECOVERY_SKIPS)) {
+            exhaustedPlayback(item, category, invalidRange ? "The stream rejected the requested position." :
                 expiredSession ? "The server rejected the refreshed playback session." :
                 "The server rejected the playback request.");
             return;
         }
         long resumeAt = invalidRange ? 0 : position;
         boolean offline = transport;
-        if (offline && (recoveryAttempts >= 3 || now - recoveryStarted >= 25000)) {
-            if (live && !conversion && direct != null && direct.provider.plex() && consecutiveSkips == 0 &&
-                    retryAfter == 0 && unavailableHttpRevision == revision) {
-                diagnosticEvent("Plex recovery exhausted; trying next scheduled programme revision=" + revision);
-                if (player != null) {
-                    prepareSwitch();
-                    player.stop();
-                    player.clearMediaItems();
-                }
-                if (playbackTransport != null) playbackTransport.dispatcher().cancelAll();
-                closeSession("/session", token);
-                playbackNotice("Playing the next programme…");
-                advanceAfterFailure(item, ++tuneRevision);
-                return;
-            }
-            stopWithPlaybackNotice("The stream is temporarily unavailable.");
+        int transportAttempts = mediaBrowserReturn == null ? 3 : 2;
+        if (offline && (recoveryAttempts >= transportAttempts || now - recoveryStarted >= 25000)) {
+            exhaustedPlayback(item, category, "The stream is temporarily unavailable.");
             return;
         }
         boolean compatibilityFailure = category.equals("media") || unsupported;
         boolean fallback = !conversion && compatibilityFailure && PlaybackRecovery.tryCompatibility(
             unsupported, recoveryConnectionFailure, recoveryAttempts);
-        boolean lowerQuality = conversion && compatibilityFailure && compatibilityProfile > 0;
-        if (lowerQuality) compatibilityProfile--;
-        if (conversion && compatibilityFailure && !lowerQuality && consecutiveSkips >= 2) {
-            stopWithPlaybackNotice("Several programmes could not be played.");
+        PlaybackPreset lower = PlaybackPreset.forId(compatibilityProfile).lower();
+        boolean lowerQuality = conversion && compatibilityFailure && lower != null;
+        if (lowerQuality) compatibilityProfile = lower.id;
+        if (conversion && compatibilityFailure && !lowerQuality && consecutiveSkips >= MAX_RECOVERY_SKIPS) {
+            exhaustedPlayback(item, category, "Several programmes could not be played.");
             return;
         }
-        boolean skip = live && consecutiveSkips < 2 &&
+        boolean skip = channelPlayback && consecutiveSkips < MAX_RECOVERY_SKIPS &&
             (missing && recoveryAttempts >= 1 || conversion && compatibilityFailure && !lowerQuality);
         boolean slow = offline && recoveryAttempts >= 1;
         long delay = category.equals("rate_limit") ? Math.max(2000, retryAfter == 0 ? 10000 : retryAfter) :
             skip || fallback || lowerQuality ? 0 : Math.max(retryAfter, slow ? 2000 : 500);
         if (delay >= 45000 - (now - recoveryStarted)) {
-            stopWithPlaybackNotice("The server asked the player to wait before retrying.");
+            exhaustedPlayback(item, category, "The server asked the player to wait before retrying.");
             return;
         }
         boolean revalidate = !alternatePlexTried && !conversion && transport && recoveryAttempts >= 1 &&
@@ -3148,6 +3911,7 @@ public final class MainActivity extends Activity {
         diagnosticEvent("Recovery " + category + " attempt " + recoveryAttempts +
             (fallback ? " compatible requested" : skip ? " advance" : ""));
         reconnecting = slow;
+        if (transport) stopPlexRanges();
         if (player != null) {
             prepareSwitch();
             player.stop();
@@ -3180,7 +3944,7 @@ public final class MainActivity extends Activity {
                 scheduleNow() - item.optLong("startsAt") - position < 15000;
             if (live && wasAtLiveEdge && scheduleEnd > 0 && scheduleNow() >= scheduleEnd) {
                 followLive(scheduleNow(), true);
-            } else if (skip) advanceAfterFailure(item, revision);
+            } else if (skip) advanceAfterFailure(item, revision, category);
             else {
                 setScreenAwake(true);
                 tuneProgrammeStream(item, conversion || fallback, live, resumeAt, ++tuneRevision,
@@ -3190,25 +3954,152 @@ public final class MainActivity extends Activity {
         progress.postDelayed(recoveryTask, delay);
     }
 
-    private void advanceAfterFailure(JSONObject item, long revision) {
+    private static final int MAX_RECOVERY_SKIPS = 2;
+    private final java.util.Map<String, EndpointRecovery> endpointRecovery = new java.util.HashMap<>();
+
+    private String playbackServerKey() {
+        return direct == null ? base : direct.provider.origin;
+    }
+
+    private void waitForEndpoint(long revision, long retryAfter, String category) {
+        String server = playbackServerKey();
+        EndpointRecovery health = endpointRecovery.computeIfAbsent(server, ignored -> new EndpointRecovery());
+        long delay = health.failed(android.os.SystemClock.elapsedRealtime(), retryAfter,
+            java.util.concurrent.ThreadLocalRandom.current().nextLong(500));
+        diagnosticEvent("Endpoint unavailable reason=" + category + " delay_ms=" + delay +
+            " automatic_programme_skips=" + consecutiveSkips);
+        if (player == null) createPlayer();
+        prepareSwitch();
+        player.stop();
+        player.clearMediaItems();
+        if (plexRanges != null) diagnosticEvent("Falling back from Plex prefetched ranges to standard HTTP");
+        stopPlexRanges();
+        if (playbackTransport != null) {
+            diagnosticEvent("Cancelled failed media transport active=" + playbackTransport.dispatcher().runningCallsCount() +
+                " queued=" + playbackTransport.dispatcher().queuedCallsCount());
+            playbackTransport.dispatcher().cancelAll();
+            playbackTransport.connectionPool().evictAll();
+        }
+        renewMediaPool = true;
+        closeSession("/session", token);
+        playerChannel = channelId;
+        reconnecting = true;
+        switching = false;
+        playbackNotice("Reconnecting to media server\nConnection temporarily unavailable · Retrying automatically");
+        scheduleEndpointRetry(health, revision);
+    }
+
+    private void cancelPlaybackResolution() {
+        DirectProvider.PlaybackRequest request = playbackResolution;
+        playbackResolution = null;
+        if (request == null) return;
+        java.net.HttpURLConnection old = request.cancel();
+        if (old != null) {
+            diagnosticEvent("Cancelling superseded provider request revision=" + tuneRevision);
+            mediaProbeNetwork.execute(old::disconnect);
+        }
+    }
+
+    private void discardMediaSource(String trigger) {
+        cancelPlaybackResolution();
+        diagnosticEvent("Playback source discarded trigger=" + trigger + " revision=" + tuneRevision);
+        recoverWithRanges = false;
+        stopPlaybackMonitor();
+        stopPlexRanges();
+        if (playbackListener != null) player.removeListener(playbackListener);
+        playbackListener = null;
+        player.stop();
+        player.clearMediaItems();
+        renewMediaPool = true;
+        if (playbackTransport != null) {
+            playbackTransport.dispatcher().cancelAll();
+            playbackTransport.connectionPool().evictAll();
+        }
+    }
+
+    private void scheduleEndpointRetry(EndpointRecovery health, long revision) {
+        if (recoveryTask != null) progress.removeCallbacks(recoveryTask);
+        recoveryTask = () -> {
+            recoveryTask = null;
+            if (active && foreground && revision == tuneRevision) followLive(scheduleNow(), true);
+        };
+        progress.postDelayed(recoveryTask, health.remaining(android.os.SystemClock.elapsedRealtime()));
+    }
+
+    private boolean isLiveChannelOccurrence(JSONObject item) {
+        return mediaBrowserReturn == null && ProgrammeLifecycle.scheduledForChannel(item, channelId);
+    }
+
+    private void exhaustedPlayback(JSONObject item, String category, String message) {
+        if (!isLiveChannelOccurrence(item)) {
+            stopWithPlaybackNotice(message);
+            return;
+        }
+        if (!PlaybackRecovery.isProgrammeFailure(category) || consecutiveSkips >= MAX_RECOVERY_SKIPS) {
+            channelUnavailable();
+            return;
+        }
+        if (player != null) {
+            prepareSwitch();
+            player.stop();
+            player.clearMediaItems();
+        } else {
+            createPlayer();
+            prepareSwitch();
+        }
+        if (playbackTransport != null) playbackTransport.dispatcher().cancelAll();
+        closeSession("/session", token);
+        playbackNotice("Playing the next programme…");
+        advanceAfterFailure(item, ++tuneRevision, category);
+    }
+
+    private void channelUnavailable() {
+        if (startingLastChannel) {
+            stopWithPlaybackNotice("The last channel is unavailable right now.");
+            return;
+        }
+        if (player == null) createPlayer();
+        prepareSwitch();
+        player.stop();
+        player.clearMediaItems();
+        stopPlaybackMonitor();
+        stopPlexRanges();
+        if (playbackTransport != null) playbackTransport.dispatcher().cancelAll();
+        closeSession("/session", token);
+        playerChannel = channelId;
+        startingLastChannel = false;
+        playingProgramme = null;
+        nextProgramme = null;
+        switching = false;
+        reconnecting = false;
+        setScreenAwake(false);
+        playerTitle.setText(channelName);
+        playerMode.setText("Channel unavailable");
+        playerTime.setText("Press Down to browse channels, or use Channel Up and Down.");
+        playbackNotice("Channel unavailable · Press Down to browse channels");
+        playerView.hideController();
+        playerView.requestFocus();
+    }
+
+    private void advanceAfterFailure(JSONObject item, long revision, String category) {
         long boundary = item.optLong("endsAt");
         String auth = token;
         String channel = channelId;
+        JSONObject cached = scheduledAt(channel, boundary);
         tuneLookup.execute(() -> {
-            JSONObject found = null;
-            boolean networkFailure = false;
-            try { found = lookupProgramme(channel, boundary, auth); }
-            catch (Exception unavailable) { networkFailure = true; }
+            JSONObject found = cached;
+            try { if (found == null) found = lookupProgramme(channel, boundary, auth); }
+            catch (Exception unavailable) { diagnosticEvent("Recovery could not look up next programme"); }
             JSONObject next = found;
-            boolean retry = networkFailure;
             runOnUiThread(() -> {
                 if (revision != tuneRevision || !foreground || !active) return;
-                if (next == null) {
-                    if (retry) stopWithPlaybackNotice("Could not load the next programme. Check your server connection.");
-                    else stopWithPlaybackNotice("No later programme is available on this channel.");
+                if (!PlaybackRecovery.isLaterProgramme(item, next, channel) || consecutiveSkips >= MAX_RECOVERY_SKIPS) {
+                    channelUnavailable();
                     return;
                 }
                 consecutiveSkips++;
+                diagnosticEvent("Programme skip reason=" + category + " count=" + consecutiveSkips +
+                    " revision=" + revision + " channel=" + channel + " programme=" + item.optString("id"));
                 recoveringLineup = true;
                 tuneProgrammeStream(next, false, false, 0, ++tuneRevision,
                     android.os.SystemClock.elapsedRealtime(), "recovery_next");
@@ -3243,6 +4134,21 @@ public final class MainActivity extends Activity {
         return button;
     }
 
+    private void configureSkipButton(View control, long offset) {
+        if (control == null) return;
+        String label = offset < 0 ? "-10s" : "+30s";
+        if (control instanceof TextView text) {
+            text.setText(label);
+            text.setTextSize(18);
+            text.setTypeface(TvTheme.MEDIUM);
+        } else if (control instanceof ImageView image) {
+            image.setScaleType(ImageView.ScaleType.CENTER);
+            image.setImageDrawable(new PlayerActionIcon.SkipLabel(label, dp(44), dp(28), dp(17)));
+        }
+        control.setContentDescription(offset < 0 ? "Back 10 seconds" : "Forward 30 seconds");
+        control.setOnClickListener(view -> seekRelative(offset));
+    }
+
     private void createPlayer() {
         PlayerView view = localPreview
             ? (PlayerView)getLayoutInflater().inflate(R.layout.jellycast_preview_player, null)
@@ -3252,8 +4158,8 @@ public final class MainActivity extends Activity {
         View forward = view.findViewById(androidx.media3.ui.R.id.exo_ffwd);
         if (rewind == null) rewind = view.findViewById(androidx.media3.ui.R.id.exo_rew_with_amount);
         if (forward == null) forward = view.findViewById(androidx.media3.ui.R.id.exo_ffwd_with_amount);
-        if (rewind != null) rewind.setOnClickListener(control -> seekRelative(-30000));
-        if (forward != null) forward.setOnClickListener(control -> seekRelative(30000));
+        configureSkipButton(rewind, SKIP_BACK_MS);
+        configureSkipButton(forward, SKIP_FORWARD_MS);
         View dimmer = view.findViewById(androidx.media3.ui.R.id.exo_controls_background);
         if (dimmer != null) dimmer.setBackgroundColor(android.graphics.Color.TRANSPARENT);
         View controlsBar = view.findViewById(androidx.media3.ui.R.id.exo_bottom_bar);
@@ -3320,6 +4226,10 @@ public final class MainActivity extends Activity {
             if (returnToLive != null && !switching) returnToLive.run();
         });
         live.setId(View.generateViewId());
+        Button queue = programmeTile("Queue Next Episode", TvTheme.surface(), false, this::toggleSequentialEpisode);
+        queue.setId(View.generateViewId());
+        queue.setEnabled(false);
+        queueNextEpisodeButton = mediaBrowserReturn == null ? queue : null;
         Button audio = programmeTile("Audio tracks", TvTheme.surface(), false, () -> chooseAudio(view));
         audio.setId(View.generateViewId());
         Button timer = programmeTile("Sleep timer", TvTheme.surface(), false, this::sleepTimer);
@@ -3331,8 +4241,8 @@ public final class MainActivity extends Activity {
         Button previousAction = null;
         TextView actionHint = guideLabel("", TvTheme.META, TvTheme.primary());
         actionHint.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
-        Button[] playerActions = {restart, scale, live, audio, timer, manage};
-        int[] icons = {0, 1, 2, 3, 4, 5};
+        Button[] playerActions = {restart, scale, live, queue, audio, timer, manage};
+        int[] icons = {0, 1, 2, PlayerActionIcon.DOWN, 3, 4, 5};
         if (controls instanceof LinearLayout) {
             LinearLayout transport = (LinearLayout)controls;
             View next = view.findViewById(androidx.media3.ui.R.id.exo_next);
@@ -3341,8 +4251,13 @@ public final class MainActivity extends Activity {
             if (previous != null) previous.setVisibility(View.GONE);
             View prior = programmeSkipButton(false);
             View skip = programmeSkipButton(true);
-            transport.addView(prior, 0, new LinearLayout.LayoutParams(dp(52), dp(48)));
-            transport.addView(skip, dp(52), dp(48));
+            if (mediaBrowserReturn == null) {
+                transport.addView(prior, 0, new LinearLayout.LayoutParams(dp(52), dp(48)));
+                transport.addView(skip, dp(52), dp(48));
+            } else {
+                prior = null;
+                skip = null;
+            }
             View left = null;
             for (View control : new View[]{prior, rewind, playPause, forward, skip}) {
                 if (control == null) continue;
@@ -3357,6 +4272,7 @@ public final class MainActivity extends Activity {
         }
         for (int icon = 0; icon < playerActions.length; icon++) {
             Button action = playerActions[icon];
+            if ((action == live || action == queue) && mediaBrowserReturn != null) continue;
             String label = action.getText().toString();
             action.setContentDescription(label);
             action.setText("");
@@ -3364,7 +4280,7 @@ public final class MainActivity extends Activity {
             action.setStateListAnimator(null);
             action.setCompoundDrawables(new PlayerActionIcon(icons[icon], dp(20)), null, null, null);
             action.setOnFocusChangeListener((control, focused) -> {
-                if (focused) actionHint.setText(label);
+                if (focused) actionHint.setText(action == queue ? queueActionLabel() : label);
                 else if (label.contentEquals(actionHint.getText())) actionHint.setText("");
             });
             action.setTextSize(12);
@@ -3419,15 +4335,28 @@ public final class MainActivity extends Activity {
         FrameLayout.LayoutParams noticeBounds = new FrameLayout.LayoutParams(-2, dp(32), Gravity.TOP | Gravity.CENTER_HORIZONTAL);
         noticeBounds.topMargin = dp(24);
         frame.addView(playbackNotice, noticeBounds);
+
+        skipIntroButton = new Button(this);
+        skipIntroButton.setText("Skip Intro");
+        skipIntroButton.setAllCaps(false);
+        styleTransportFocus(skipIntroButton);
+        skipIntroButton.setBackground(playbackActionBackground());
+        skipIntroButton.setVisibility(View.GONE);
+        FrameLayout.LayoutParams skipBounds = new FrameLayout.LayoutParams(-2, dp(42), Gravity.BOTTOM | Gravity.END);
+        skipBounds.setMargins(0, 0, dp(38), dp(104));
+        frame.addView(skipIntroButton, skipBounds);
+        skipIntroButton.setOnClickListener(button -> {
+            var marker = currentIntro();
+            if (marker != null) seekBrowserMarker(marker.endMs(), tuneRevision);
+            skipIntroButton.setVisibility(View.GONE);
+        });
         playbackNotice.setVisibility(View.GONE);
         refreshPlayerPalette = () -> {
-            int shadow = TvTheme.current().light() ? android.graphics.Color.WHITE : android.graphics.Color.BLACK;
-            overlay.setBackground(new GradientDrawable(GradientDrawable.Orientation.BOTTOM_TOP,
-                new int[]{TvTheme.tint(TvTheme.background(), 0xf5), TvTheme.tint(TvTheme.background(), 0xac),
-                    TvTheme.tint(TvTheme.background(), 0x56), TvTheme.transparent()}));
+            int shadow = android.graphics.Color.BLACK;
+            overlay.setBackground(null);
             playerMode.setTextColor(TvTheme.accent());
-            playerTitle.setTextColor(TvTheme.primary());
-            playerTime.setTextColor(TvTheme.secondary());
+            playerTitle.setTextColor(0xfffafafa);
+            playerTime.setTextColor(0xffeeeeee);
             actionHint.setTextColor(TvTheme.primary());
             for (TextView label : new TextView[]{playerMode, playerTitle, playerTime, actionHint})
                 label.setShadowLayer(dp(3), 0, dp(1), shadow);
@@ -3453,6 +4382,7 @@ public final class MainActivity extends Activity {
             boolean showing = visibility == View.VISIBLE;
             setPlayerOptionsAlpha(showing ? 0f : 1f, false);
             overlay.setVisibility(visibility);
+            updateSkipIntro();
             actions.setVisibility(visibility);
             actionHint.setVisibility(visibility);
             if (!showing) actionHint.setText("");
@@ -3466,7 +4396,7 @@ public final class MainActivity extends Activity {
         actions.setVisibility(View.GONE);
         actionHint.setVisibility(View.GONE);
         setContentView(playbackRoot);
-        back = mediaBrowserReturn != null ? this::finishBrowserPlayback : () -> { endPlayback(); showChannels(); };
+        back = mediaBrowserReturn != null ? this::finishBrowserPlayback : () -> { endPlayback("user_back"); showChannels(); };
         attachPlaybackEngine();
         applyVideoScaling();
         view.requestFocus();
@@ -3520,17 +4450,56 @@ public final class MainActivity extends Activity {
         return getSharedPreferences("channel-track-preferences", MODE_PRIVATE);
     }
 
+    private void styleMediaSettingsButton(Button button) {
+        button.setTextSize(17);
+        button.setTextColor(new android.content.res.ColorStateList(
+            new int[][]{new int[]{android.R.attr.state_focused}, new int[0]},
+            new int[]{TvTheme.current().light() ? 0xff76591f : TvTheme.Preset.ORIGINAL.accent, TvTheme.primary()}));
+        button.setBackground(mediaSettingsFocus(TvTheme.surface()));
+    }
+
+    private android.graphics.drawable.StateListDrawable mediaSettingsFocus(int fill) {
+        var states = new android.graphics.drawable.StateListDrawable();
+        states.addState(new int[]{android.R.attr.state_focused},
+            TvTheme.panel(this, TvTheme.selection(), TvTheme.Preset.ORIGINAL.accent, 7));
+        states.addState(new int[0], TvTheme.panel(this, fill, 0, 7));
+        return states;
+    }
+
+    private android.content.SharedPreferences browserTrackPreferences() {
+        var browser = getSharedPreferences("media-browser-tracks", MODE_PRIVATE);
+        if (!browser.getBoolean("initialised", false)) {
+            var old = trackPreferences();
+            browser.edit().putBoolean("initialised", true)
+                .putString("preferredAudio", old.getString("preferredAudio", "eng"))
+                .putString("preferredSubtitle", old.getString("preferredSubtitle", "eng"))
+                .putString("secondaryAudio", old.getString("secondaryAudio", ""))
+                .putBoolean("sameLanguageCaptions", old.getBoolean("sameLanguageCaptions", false))
+                .putBoolean("foreignCaptions", old.getBoolean("foreignCaptions", true))
+                .putBoolean("zoomVideo", getPreferences(MODE_PRIVATE).getBoolean("zoomVideo", false)).apply();
+        }
+        return browser;
+    }
+
+    private android.content.SharedPreferences activeTrackPreferences() {
+        return mediaBrowserReturn == null ? trackPreferences() : browserTrackPreferences();
+    }
+
     private String trackScope() { return "tracks:" + channelPrefsKey() + ":"; }
 
     private String savedTrack(String suffix, String toggle) {
-        return playerChannel == null || !trackPreferences().getBoolean(toggle, true) ? "" :
-            trackPreferences().getString(trackScope() + playerChannel + suffix, "");
+        var preferences = activeTrackPreferences();
+        String key = mediaBrowserReturn == null || playingProgramme == null ? trackScope() + playerChannel :
+            "media:" + playingProgramme.optString("itemId");
+        return playerChannel == null || !preferences.getBoolean(toggle, true) ? "" : preferences.getString(key + suffix, "");
     }
 
     private void rememberTrack(String suffix, String toggle, String language) {
-        if (playerChannel == null || !trackPreferences().getBoolean(toggle, true) || language.isEmpty()) return;
-        String key = trackScope() + playerChannel;
-        trackPreferences().edit().putString(key + suffix, language)
+        var preferences = activeTrackPreferences();
+        if (playerChannel == null || !preferences.getBoolean(toggle, true) || language.isEmpty()) return;
+        String key = mediaBrowserReturn == null || playingProgramme == null ? trackScope() + playerChannel :
+            "media:" + playingProgramme.optString("itemId");
+        preferences.edit().putString(key + suffix, language)
             .putString(key + ":name", channelName == null ? playerChannel : channelName).apply();
     }
 
@@ -3570,6 +4539,33 @@ public final class MainActivity extends Activity {
         return matches == 1 ? matchedLabel : null;
     }
 
+    private boolean applyBrowserTrack(Tracks tracks, int type, JSONObject choice, boolean converted) {
+        var current = player.getTrackSelectionParameters();
+        var next = current.buildUpon().clearOverridesOfType(type);
+        if (choice.optBoolean("off")) {
+            player.setTrackSelectionParameters(next.setTrackTypeDisabled(type, true).build());
+            return true;
+        }
+        int ordinal = 0;
+        String label = choice.optString("label");
+        String language = trackLanguage(choice.optString("language"));
+        for (Tracks.Group group : tracks.getGroups()) {
+            if (group.getType() != type) continue;
+            for (int i = 0; i < group.length; i++, ordinal++) {
+                var format = group.getTrackFormat(i);
+                boolean exactLabel = !label.isEmpty() && label.equalsIgnoreCase(format.label);
+                boolean samePosition = !converted && ordinal == choice.optInt("ordinal", -1);
+                if (!group.isTrackSupported(i) || !(exactLabel || samePosition) ||
+                    !language.isEmpty() && !language.equals(trackLanguage(format.language))) continue;
+                next.setTrackTypeDisabled(type, false).setOverrideForType(
+                    new androidx.media3.common.TrackSelectionOverride(group.getMediaTrackGroup(), i));
+                player.setTrackSelectionParameters(next.build());
+                return true;
+            }
+        }
+        return false;
+    }
+
     private void applyServerAudio(Tracks tracks) {
         if (manualAudio || !savedTrack(":audio", "rememberAudio").isEmpty()) return;
         var exact = exactServerTrack(tracks, C.TRACK_TYPE_AUDIO, "audioTrack");
@@ -3601,14 +4597,15 @@ public final class MainActivity extends Activity {
         if (player == null || manualCaptions) return;
         String saved = savedTrack(":text", "rememberCaptions");
         String subtitle = saved;
-        String preferredAudio = trackPreferences().getString("preferredAudio", "eng");
+        var preferences = activeTrackPreferences();
+        String preferredAudio = preferences.getString("preferredAudio", "eng");
         String mode = serverTrackPreference("subtitleMode", "inherit");
         if (subtitle.isEmpty()) {
             boolean enabled = automaticCaptions(selectedTrackLanguage(tracks), preferredAudio, mode,
-                trackPreferences().getBoolean("sameLanguageCaptions", false),
-                trackPreferences().getBoolean("foreignCaptions", true));
+                preferences.getBoolean("sameLanguageCaptions", false),
+                preferences.getBoolean("foreignCaptions", true));
             subtitle = enabled ? serverTrackPreference("subtitleLanguage",
-                trackPreferences().getString("preferredSubtitle", "eng")) : "off";
+                preferences.getString("preferredSubtitle", "eng")) : "off";
         }
         androidx.media3.common.TrackSelectionOverride best = saved.isEmpty() && !subtitle.equals("off") ?
             exactServerTrack(tracks, C.TRACK_TYPE_TEXT, "subtitleTrack") : null;
@@ -3647,10 +4644,12 @@ public final class MainActivity extends Activity {
         boolean captions = type == C.TRACK_TYPE_TEXT;
         java.util.List<String> labels = new java.util.ArrayList<>();
         java.util.List<androidx.media3.common.TrackSelectionOverride> choices = new java.util.ArrayList<>();
+        java.util.List<androidx.media3.common.Format> formats = new java.util.ArrayList<>();
         int selected = captions ? 0 : -1;
         if (captions) {
             labels.add("Off");
             choices.add(null);
+            formats.add(null);
         }
         androidx.media3.ui.DefaultTrackNameProvider names = new androidx.media3.ui.DefaultTrackNameProvider(getResources());
         for (Tracks.Group group : current.getCurrentTracks().getGroups()) {
@@ -3673,9 +4672,11 @@ public final class MainActivity extends Activity {
                 if (!role.isEmpty() && !title.contains(role)) title += " · " + role;
                 if (!supported) title += " · Unsupported";
                 else if (!captions && group.isTrackSelected(index))
-                    title += playingConverted ? " · Compatible stream" : " · Original stream";
+                    title += playingAudioOnly ? " · Audio transcoding, original video" :
+                        playingConverted ? " · Compatible stream" : " · Original stream";
                 labels.add(title);
                 choices.add(supported ? new androidx.media3.common.TrackSelectionOverride(group.getMediaTrackGroup(), index) : null);
+                formats.add(format);
             }
         }
         android.app.AlertDialog.Builder builder = TvTheme.dialog(this)
@@ -3689,6 +4690,10 @@ public final class MainActivity extends Activity {
             }
             androidx.media3.common.TrackSelectionOverride choice = choices.get(option);
             boolean off = captions && option == 0;
+            if (!captions && choice == null && mediaBrowserReturn != null && direct != null && !playingConverted) {
+                if (requestAudioOnly(formats.get(option), revision, true)) dialog.dismiss();
+                return;
+            }
             if (!off && (choice == null || !availableTrack(current.getCurrentTracks(), choice))) return;
             if (captions) {
                 manualCaptions = true;
@@ -3696,6 +4701,7 @@ public final class MainActivity extends Activity {
                     trackLanguage(choice.mediaTrackGroup.getFormat(choice.trackIndices.get(0)).language));
             } else {
                 manualAudio = true;
+                negotiatingAudioOnly = -1;
                 rememberTrack(":audio", "rememberAudio",
                     trackLanguage(choice.mediaTrackGroup.getFormat(choice.trackIndices.get(0)).language));
             }
@@ -3740,8 +4746,6 @@ public final class MainActivity extends Activity {
     }
 
     private void setPlayerOptionsAlpha(float alpha, boolean animate) {
-        androidx.media3.common.Format video = player == null ? null : player.getVideoFormat();
-        if (video != null && (video.width >= 3840 || video.height >= 2160)) animate = false;
         for (View element : new View[]{playerControls, playerInformation, externalPlayerActions, playerActionHint}) {
             if (element == null) continue;
             element.animate().cancel();
@@ -3765,7 +4769,8 @@ public final class MainActivity extends Activity {
     private void dismissPlayerOptions() {
         PlayerView view = playerView;
         progress.removeCallbacks(hidePlayerOptions);
-        if (view == null || !view.isControllerFullyVisible() || closingPlayerOptions) return;
+        if (view == null || !view.isControllerFullyVisible() || closingPlayerOptions || !hasWindowFocus() ||
+            playbackTrackDialog != null || pendingSeek != C.TIME_UNSET) return;
         closingPlayerOptions = true;
         setPlayerOptionsAlpha(0f, true);
         progress.postDelayed(finishHidingPlayerOptions, PLAYER_OPTIONS_FADE);
@@ -3774,7 +4779,15 @@ public final class MainActivity extends Activity {
     @Override public void onWindowFocusChanged(boolean focused) {
         super.onWindowFocusChanged(focused);
         if (focused) keepPlayerOptionsOpen();
-        else progress.removeCallbacks(hidePlayerOptions);
+        else {
+            finishSeek(false);
+            progress.removeCallbacks(hidePlayerOptions);
+            if (closingPlayerOptions) {
+                closingPlayerOptions = false;
+                progress.removeCallbacks(finishHidingPlayerOptions);
+                setPlayerOptionsAlpha(1f, false);
+            }
+        }
     }
 
     @Override public boolean dispatchTouchEvent(android.view.MotionEvent event) {
@@ -3782,8 +4795,47 @@ public final class MainActivity extends Activity {
         return super.dispatchTouchEvent(event);
     }
 
+    private Integer previousPlaybackMode;
+    private long cadenceRevision = -1;
+    private float cadenceFps;
+
+    private static DisplayCadence.Mode displayMode(android.view.Display.Mode mode) {
+        return new DisplayCadence.Mode(mode.getModeId(), mode.getPhysicalWidth(), mode.getPhysicalHeight(), mode.getRefreshRate());
+    }
+
+    private void matchBrowserRefreshRate(long revision, float fps) {
+        if (!Float.isFinite(fps) || fps < 20 || fps > 120 ||
+            (revision == cadenceRevision && Math.abs(cadenceFps - fps) < 0.005f)) return;
+        cadenceRevision = revision;
+        cadenceFps = fps;
+        android.view.Display display = getWindowManager().getDefaultDisplay();
+        DisplayCadence.Mode current = displayMode(display.getMode());
+        android.view.Display.Mode[] available = display.getSupportedModes();
+        DisplayCadence.Mode[] modes = new DisplayCadence.Mode[available.length];
+        for (int i = 0; i < available.length; i++) modes[i] = displayMode(available[i]);
+        DisplayCadence.Mode best = DisplayCadence.match(current, modes, fps);
+        diagnosticEvent("Plex direct cadence fps=" + fps + " display_hz=" + current.hz() + " requested_hz=" + best.hz());
+        var attributes = getWindow().getAttributes();
+        if (best.id() == current.id() && previousPlaybackMode == null) return;
+        if (previousPlaybackMode == null) previousPlaybackMode = attributes.preferredDisplayModeId;
+        if (attributes.preferredDisplayModeId != best.id()) {
+            attributes.preferredDisplayModeId = best.id();
+            getWindow().setAttributes(attributes);
+        }
+    }
+
+    private void restorePlaybackRefreshRate() {
+        cadenceRevision = -1;
+        if (previousPlaybackMode == null) return;
+        var attributes = getWindow().getAttributes();
+        attributes.preferredDisplayModeId = previousPlaybackMode;
+        previousPlaybackMode = null;
+        getWindow().setAttributes(attributes);
+    }
+
     private void applyVideoScaling() {
-        boolean zoom = !guideVisible && getPreferences(MODE_PRIVATE).getBoolean("zoomVideo", false);
+        var preferences = mediaBrowserReturn == null ? getPreferences(MODE_PRIVATE) : browserTrackPreferences();
+        boolean zoom = !guideVisible && preferences.getBoolean("zoomVideo", false);
         playerView.setResizeMode(zoom ? androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_ZOOM :
             androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT);
     }
@@ -3793,7 +4845,10 @@ public final class MainActivity extends Activity {
         String body = "";
         try { body = response.peekBody(512).string(); }
         catch (java.io.IOException ignored) { }
-        return " response=" + PlaybackRecovery.responseSignature(body, response.header("Server"), response.header("Via"));
+        return " retry_after_ms=" + retryAfterValue(response.header("Retry-After")) +
+            " server_signature=" + PlaybackRecovery.responseSignature("", response.header("Server"), "") +
+            " via_signature=" + PlaybackRecovery.responseSignature("", "", response.header("Via")) +
+            " body_signature=" + PlaybackRecovery.responseSignature(body, "", "");
     }
 
     private void preparePlexRecovery(long revision, String range, DirectProvider provider, DirectGuide source) {
@@ -3839,6 +4894,19 @@ public final class MainActivity extends Activity {
 
     private void attachPlaybackEngine() {
         DefaultRenderersFactory renderers = new DefaultRenderersFactory(this).setEnableDecoderFallback(true);
+        if (BuildConfig.FFMPEG_AUDIO && (mediaBrowserReturn == null ||
+            getPreferences(MODE_PRIVATE).getBoolean("browserFfmpegAudio", true)))
+            renderers.setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON);
+        if (mediaBrowserReturn != null && getPreferences(MODE_PRIVATE).getInt("browserDecoder", 0) == 1) {
+            renderers.setMediaCodecSelector((mime, secure, tunnelling) -> {
+                var decoders = androidx.media3.exoplayer.mediacodec.MediaCodecSelector.DEFAULT
+                    .getDecoderInfos(mime, secure, tunnelling);
+                if (mime == null || !mime.startsWith("video/") || secure || tunnelling) return decoders;
+                var ordered = new java.util.ArrayList<>(decoders);
+                ordered.sort(java.util.Comparator.comparing(decoder -> !decoder.softwareOnly));
+                return ordered;
+            });
+        }
         DirectGuide local = direct;
         DirectProvider mediaProvider = playbackEndpoint == null ?
             (local == null ? null : local.provider) : playbackEndpoint;
@@ -3871,7 +4939,7 @@ public final class MainActivity extends Activity {
                 if (!response.isSuccessful() && requestRevision == tuneRevision) {
                     if (PlaybackRecovery.isUnavailable(response.code())) {
                         unavailableHttpRevision = requestRevision;
-                        if (mediaProvider != null && mediaProvider.plex() && response.header("Retry-After") == null) {
+                        if (mediaBrowserReturn != null && mediaProvider != null && mediaProvider.plex() && response.header("Retry-After") == null) {
                             String range = PlaybackRecovery.safeRange(request.header("Range"));
                             runOnUiThread(() -> preparePlexRecovery(requestRevision, range, mediaProvider, local));
                         }
@@ -3885,10 +4953,11 @@ public final class MainActivity extends Activity {
                         " method=" + request.method() + " range=" + PlaybackRecovery.safeRange(request.header("Range")) +
                         " auth_header=" + authenticated + " redirect=" + response.isRedirect() +
                         " protocol=" + response.protocol() + " ms=" + (android.os.SystemClock.elapsedRealtime() - requestStarted) +
+
                         " endpoint=" + Integer.toHexString(origin.hashCode()) +
                         (trace == null ? "" : trace.connectionDetails()) + responseSignature(response));
                 }
-                return response;
+                return trace == null ? response : trace.observeBody(response);
             });
         if (origin.startsWith("http:")) transport.proxy(Proxy.NO_PROXY);
         android.app.ActivityManager memory = getSystemService(android.app.ActivityManager.class);
@@ -3898,10 +4967,23 @@ public final class MainActivity extends Activity {
 
             .setLoadControl(new DefaultLoadControl.Builder().setTargetBufferBytes(bufferMiB * 1024 * 1024)
                 .setPrioritizeTimeOverSizeThresholds(false).setBackBuffer(5000, false).build())
-            .setSeekBackIncrementMs(30000).setSeekForwardIncrementMs(30000).build();
+            .setSeekBackIncrementMs(-SKIP_BACK_MS).setSeekForwardIncrementMs(SKIP_FORWARD_MS).build();
         player.addAnalyticsListener(new androidx.media3.exoplayer.analytics.AnalyticsListener() {
+            private long lastFrameDropReport = -10_000;
+
+            @Override public void onDroppedVideoFrames(EventTime event, int count, long elapsedMs) {
+                if (mediaBrowserReturn == null || playingConverted || count == 0 || event.realtimeMs - lastFrameDropReport < 5000) return;
+                lastFrameDropReport = event.realtimeMs;
+                diagnosticEvent("Media Browser original playback dropped_frames=" + count + " window_ms=" + elapsedMs);
+            }
+            @Override public void onAudioDecoderInitialized(EventTime event, String decoder, long timestamp, long duration) {
+                String name = decoder != null && decoder.matches("[a-zA-Z0-9._-]{1,100}") ? decoder : "unknown";
+                diagnosticEvent("Audio decoder initialized revision=" + tuneRevision + " decoder=" + name + " ms=" + duration);
+            }
+
             @Override public void onVideoDecoderInitialized(EventTime event, String decoder, long timestamp, long duration) {
-                diagnosticEvent("Video decoder initialized revision=" + tuneRevision + " ms=" + duration);
+                String name = decoder != null && decoder.matches("[a-zA-Z0-9._-]{1,100}") ? decoder : "unknown";
+                diagnosticEvent("Video decoder initialized revision=" + tuneRevision + " decoder=" + name + " ms=" + duration);
             }
 
             @Override public void onVideoDecoderReleased(EventTime event, String decoder) {
@@ -3945,20 +5027,81 @@ public final class MainActivity extends Activity {
     private void showMpvPlayback(DirectProvider provider, DirectProvider.Playback media, long position,
                                  JSONObject programme) {
         android.app.Dialog dialog = new android.app.Dialog(this, android.R.style.Theme_Material_NoActionBar_Fullscreen);
-        DirectGuide browserSource = programme.optString("id").startsWith("media/") ? direct : null;
+        DirectGuide browserSource = mediaBrowserReturn != null ? direct : null;
+        long revision = tuneRevision;
         MpvComparison view = new MpvComparison(this, provider, media, position, report -> {
             if (mpvDialog != dialog || isFinishing() || isDestroyed()) return;
             diagnosticEvent(report);
+            if (browserSource != null && direct == browserSource && mediaBrowserReturn != null &&
+                    revision == tuneRevision && mpvPlayer != null) {
+                MpvComparison failed = mpvPlayer;
+                long resume = failed.fallbackPosition();
+                mpvDialog = null;
+                mpvPlayer = null;
+                rememberBrowserStop(failed.timelineSession());
+                dialog.dismiss();
+                diagnosticEvent("Media Browser mpv fallback to Media3 revision=" + revision + " position_ms=" + resume);
+                tuneLookup.execute(() -> {
+                    try { awaitBrowserProgress(browserSource); }
+                    catch (InterruptedException cancelled) { Thread.currentThread().interrupt(); return; }
+                    runOnUiThread(() -> {
+                        if (!foreground || !active || browserSource != direct || revision != tuneRevision ||
+                                mediaBrowserReturn == null || isFinishing() || isDestroyed()) return;
+                        startPlayback(media.path, resume, programme, false, false, revision,
+                            android.os.SystemClock.elapsedRealtime(), "mpv_fallback",
+                            provider == browserSource.provider ? null : provider);
+                    });
+                });
+                return;
+            }
             dialog.dismiss();
             TvTheme.dialog(this).setTitle(programme.optString("title", "Playback stopped"))
-                .setMessage(report).setPositiveButton("Back to guide", null).show();
+                .setMessage(report).setPositiveButton(browserSource == null ? "Back to guide" : "OK", null).show();
         }, dialog::dismiss, browserSource != null, browserSource == null ? null : saved -> {
             try { browserSource.cache.progress(media.item, saved); }
             catch (android.database.sqlite.SQLiteException ignored) { }
-        });
+        }, browserSource == null ? MpvComparison.Options.DEFAULT : browserMpvOptions());
         mpvDialog = dialog;
         mpvPlayer = view;
-        dialog.setContentView(view);
+        if (browserSource == null) {
+            view.observePlayback(null, event -> diagnosticEvent(event + " revision=" + revision));
+            dialog.setContentView(view);
+        } else {
+            FrameLayout layout = new FrameLayout(this);
+            layout.addView(view, new FrameLayout.LayoutParams(-1, -1));
+            Button skip = new Button(this);
+            skip.setText("Skip Intro");
+            skip.setAllCaps(false);
+            skip.setId(View.generateViewId());
+            view.setId(View.generateViewId());
+            view.setNextFocusDownId(skip.getId());
+            skip.setNextFocusUpId(view.getId());
+            styleTransportFocus(skip);
+            skip.setBackground(playbackActionBackground());
+            skip.setVisibility(View.GONE);
+            var bounds = new FrameLayout.LayoutParams(-2, dp(42), Gravity.BOTTOM | Gravity.END);
+            bounds.setMargins(0, 0, dp(38), dp(104));
+            layout.addView(skip, bounds);
+            java.util.concurrent.atomic.AtomicReference<java.util.List<DirectProvider.PlaybackMarker>> markers =
+                new java.util.concurrent.atomic.AtomicReference<>(java.util.Collections.emptyList());
+            DirectProvider.PlaybackMarker[] current = {null};
+            view.observePlayback(at -> {
+                if (revision != tuneRevision || mpvDialog != dialog) return;
+                current[0] = introAt(markers.get(), at);
+                if (current[0] == null && skip.hasFocus()) view.requestFocus();
+                skip.setVisibility(current[0] == null ? View.GONE : View.VISIBLE);
+            }, event -> diagnosticEvent(event + " revision=" + revision));
+            skip.setOnClickListener(button -> {
+                if (current[0] != null && revision == tuneRevision && mpvDialog == dialog)
+                    view.seekTo(current[0].endMs());
+                view.requestFocus();
+            });
+            playbackMetadataRequest = tuneLookup.submit(() -> {
+                try { markers.set(provider.browserPlaybackMarkers(media.item)); }
+                catch (Exception ignored) { /* Intro markers are optional on the provider. */ }
+            });
+            dialog.setContentView(layout);
+        }
         dialog.setOnDismissListener(ignored -> {
             if (mpvDialog != dialog) return;
             mpvDialog = null;
@@ -3968,14 +5111,34 @@ public final class MainActivity extends Activity {
                 rememberBrowserStop(view.timelineSession());
                 finishBrowserPlayback();
             }
-            else endPlayback();
+            else endPlayback("mpv_dismissed");
         });
         dialog.show();
         view.requestFocus();
     }
 
+    private MpvComparison.Options browserMpvOptions() {
+        var preferences = getPreferences(MODE_PRIVATE);
+        return new MpvComparison.Options(
+            preferences.getInt("browserDecoder", 0) == 1,
+            preferences.getBoolean("browserMpvPassthrough", false),
+            syncOffset(preferences.getInt("browserMpvAudioDelay", 0)),
+            syncOffset(preferences.getInt("browserMpvSubtitleDelay", 0)));
+    }
+
+    private static double syncOffset(int choice) {
+        return switch (choice) {
+            case 1 -> 0.1;
+            case 2 -> 0.25;
+            case 3 -> -0.1;
+            case 4 -> -0.25;
+            default -> 0;
+        };
+    }
+
     private void startPlayback(String path, long offset, JSONObject programme, boolean live, boolean conversion,
                                long revision, long startedAt, String reason, DirectProvider endpoint) {
+        stopPlaybackMonitor();
         stopPlexRanges();
         reportBrowserTimeline(true);
         boolean endpointChanged = playbackEndpoint != endpoint;
@@ -3987,6 +5150,26 @@ public final class MainActivity extends Activity {
         playingProgramme = programme;
         renderedPlaybackMs = 0;
         playingConverted = conversion;
+        playingAudioOnly = reason.equals("audio_only");
+        playingAudioDecision = null;
+        playingChapters = java.util.Collections.emptyList();
+        playingMarkers = java.util.Collections.emptyList();
+        if (mediaBrowserReturn != null && direct != null) {
+            DirectProvider provider = endpoint == null ? direct.provider : endpoint;
+            String item = programme.optString("itemId");
+            playbackMetadataRequest = tuneLookup.submit(() -> {
+                if (revision != tuneRevision) return;
+                try {
+                    var markers = provider.browserPlaybackMarkers(item);
+                    runOnUiThread(() -> { if (revision == tuneRevision && mediaBrowserReturn != null) playingMarkers = markers; });
+                } catch (Exception ignored) { /* Older providers may have no segment API. */ }
+                if (revision != tuneRevision || Thread.currentThread().isInterrupted()) return;
+                try {
+                    var chapters = provider.browserPlaybackChapters(item);
+                    runOnUiThread(() -> { if (revision == tuneRevision && mediaBrowserReturn != null) playingChapters = chapters; });
+                } catch (Exception ignored) { /* Chapter metadata is optional. */ }
+            });
+        }
         playingLive = live;
         boolean initial = player == null;
         if (initial) {
@@ -3996,17 +5179,61 @@ public final class MainActivity extends Activity {
             // A failed decoder may no longer be able to flush for a new source.
             if (playbackListener != null) player.removeListener(playbackListener);
             playerView.setPlayer(null);
+            diagnosticEvent("Playback engine disposed engine=Media3 reason=" +
+                (endpointChanged ? "endpoint_changed" : "compatibility_restart") + " revision=" + revision +
+                " position_ms=" + player.getCurrentPosition() + " buffered_ms=" + player.getBufferedPosition());
             player.release();
             playbackListener = null;
             attachPlaybackEngine();
         }
         manualCaptions = false;
         manualAudio = false;
+        player.setPlaybackSpeed(mediaBrowserReturn == null ? 1f : getPreferences(MODE_PRIVATE).getFloat("browserSpeed", 1f));
+        if (mediaBrowserReturn != null && playerView.getSubtitleView() != null) {
+            var preferences = getPreferences(MODE_PRIVATE);
+            var subtitles = playerView.getSubtitleView();
+            subtitles.setFractionalTextSize(switch (preferences.getInt("browserSubtitleSize", 1)) {
+                case 0 -> 0.043f;
+                case 2 -> 0.068f;
+                default -> 0.0533f;
+            });
+            subtitles.setBottomPaddingFraction(switch (preferences.getInt("browserSubtitlePosition", 1)) {
+                case 0 -> 0.03f;
+                case 2 -> 0.16f;
+                default -> 0.08f;
+            });
+            int appearance = preferences.getInt("browserSubtitleStyle", 0);
+            int colour = switch (preferences.getInt("browserSubtitleColour", 0)) {
+                case 1 -> android.graphics.Color.YELLOW;
+                case 2 -> android.graphics.Color.CYAN;
+                default -> android.graphics.Color.WHITE;
+            };
+            var font = switch (preferences.getInt("browserSubtitleFont", 0)) {
+                case 1 -> android.graphics.Typeface.SERIF;
+                case 2 -> android.graphics.Typeface.MONOSPACE;
+                default -> android.graphics.Typeface.DEFAULT;
+            };
+            int alpha = switch (preferences.getInt("browserSubtitleOpacity", 2)) {
+                case 0 -> 0x40;
+                case 1 -> 0x80;
+                case 3 -> 0xff;
+                default -> 0xcc;
+            };
+            subtitles.setApplyEmbeddedStyles(preferences.getBoolean("browserEmbeddedSubtitleStyles", true));
+            subtitles.setStyle(new androidx.media3.ui.CaptionStyleCompat(colour,
+                appearance == 1 ? alpha << 24 : android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT,
+                appearance == 2 ? androidx.media3.ui.CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW :
+                    androidx.media3.ui.CaptionStyleCompat.EDGE_TYPE_OUTLINE, android.graphics.Color.BLACK, font));
+        }
         String savedAudio = savedTrack(":audio", "rememberAudio");
+        String primaryAudio = savedAudio.isEmpty() ? serverTrackPreference("audioLanguage",
+            activeTrackPreferences().getString("preferredAudio", "eng")) : savedAudio;
+        String secondaryAudio = mediaBrowserReturn == null ? "" : browserTrackPreferences().getString("secondaryAudio", "");
         player.setTrackSelectionParameters(player.getTrackSelectionParameters().buildUpon()
             .clearOverridesOfType(C.TRACK_TYPE_AUDIO).clearOverridesOfType(C.TRACK_TYPE_TEXT)
-            .setPreferredAudioLanguage(savedAudio.isEmpty() ? serverTrackPreference("audioLanguage",
-                trackPreferences().getString("preferredAudio", "eng")) : savedAudio)
+            .setPreferredAudioLanguages(secondaryAudio.isEmpty() ? new String[]{primaryAudio} :
+                new String[]{primaryAudio, secondaryAudio})
+            .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build());
         streamPath = path;
         nextProgramme = null;
@@ -4015,9 +5242,10 @@ public final class MainActivity extends Activity {
         setScreenAwake(true);
         setPlayerTitle(programme, "");
         previewLabel.setText("Playing  ·  " + programme.optString("title"));
-        playerTime.setText(scheduleLabel(programme));
+        playerTime.setText(mediaBrowserReturn == null ? scheduleLabel(programme) : "");
         restartPlayback.setEnabled(true);
         returnToLive = mediaBrowserReturn == null ? () -> goLive(programme, live) : null;
+        resolveSequentialEpisode(programme, revision);
         restartAction = () -> {
             if (player.isCurrentMediaItemSeekable() && player.isCommandAvailable(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)) {
                 if (liveTransition != null) progress.removeCallbacks(liveTransition);
@@ -4031,13 +5259,37 @@ public final class MainActivity extends Activity {
         };
         if (playbackListener != null) player.removeListener(playbackListener);
         DirectProvider rangeProvider = endpoint != null ? endpoint : direct == null ? null : direct.provider;
-        if (mediaBrowserReturn != null && rangeProvider != null && rangeProvider.plex())
-            browserPlexTimeline = new PlexTimelineSession(rangeProvider, programme.optString("itemId"),
-                java.util.UUID.randomUUID().toString());
-        boolean usePlexRanges = !conversion && rangeProvider != null && rangeProvider.plex() &&
+        if (mediaBrowserReturn != null && !programme.optBoolean("browserTrailer") && rangeProvider != null && rangeProvider.plex()) {
+            String session = conversion ? android.net.Uri.parse(path).getQueryParameter("session") : null;
+            if (session == null || !session.matches("[a-fA-F0-9-]{36}")) session = java.util.UUID.randomUUID().toString();
+            browserPlexTimeline = new PlexTimelineSession(rangeProvider, programme.optString("itemId"), session);
+        }
+        boolean liveTvTransport = mediaBrowserReturn == null && (live || recoveringLineup) &&
+            isLiveChannelOccurrence(programme);
+        boolean scheduledChannel = isLiveChannelOccurrence(programme);
+        String playbackMode = mediaBrowserReturn != null ? "MEDIA_BROWSER" : "LIVE_TV";
+        boolean shiftedLineup = recoveringLineup;
+        diagnosticEvent("Playback started mode=" + playbackMode + " channel=" + playerChannel +
+            " programme=" + programme.optString("id") + " revision=" + revision + " trigger=" + reason +
+            " requested_position_ms=" + offset);
+        boolean preferRanges = mediaBrowserReturn != null
+            ? !browserStandardFallback && getPreferences(MODE_PRIVATE).getBoolean("browserPlexPrefetch", false)
+            : recoverWithRanges || (!scheduledChannel || !endpointRecovery.containsKey(playbackServerKey())) &&
+                (!liveTvTransport || ("handoff".equals(reason) && playingPlexRanges) ||
+                    getPreferences(MODE_PRIVATE).getBoolean("livePlexPrefetch", true));
+        boolean usePlexRanges = preferRanges && !conversion && rangeProvider != null && rangeProvider.plex() &&
             path.matches("/library/parts/[0-9]+(?:/[0-9]+)?/[^?&#]+") && !localPreview;
+        playingPlexRanges = usePlexRanges;
+        boolean matchRefresh = mediaBrowserReturn != null && !conversion && !playingAudioOnly &&
+            !programme.optBoolean("browserTrailer") && rangeProvider != null && rangeProvider.plex() &&
+            player.getPlaybackParameters().speed == 1f &&
+            getPreferences(MODE_PRIVATE).getBoolean("browserMatchRefresh", false);
+        if (!matchRefresh) restorePlaybackRefreshRate();
+        JSONObject preplayTracks = mediaBrowserReturn == null ? null : programme.optJSONObject("browserTracks");
         playbackListener = new Player.Listener() {
             private boolean firstFrame;
+            private boolean endedReported;
+            private final ProgrammeLifecycle.Completion completion = new ProgrammeLifecycle.Completion();
             private long bufferingSince = -1;
 
             @Override public void onVideoSizeChanged(androidx.media3.common.VideoSize size) {
@@ -4056,13 +5308,22 @@ public final class MainActivity extends Activity {
                 if (changed && guideVisible) showGrid(gridStart);
                 startingLastChannel = false;
                 androidx.media3.common.Format video = player.getVideoFormat();
+                if (matchRefresh && video != null) matchBrowserRefreshRate(revision, video.frameRate);
                 if (video != null) android.util.Log.i("JellyCastPlayback", "video mode=" +
-                    (conversion ? "compatible" : "original") + " dimensions=" + video.width + "x" + video.height +
+                    (playingAudioOnly ? "audio_only" : conversion ? "compatible" : "original") +
+                    " dimensions=" + video.width + "x" + video.height +
                     " mime=" + video.sampleMimeType + " bitrate=" + video.bitrate +
                     " color_transfer=" + (video.colorInfo == null ? 0 : video.colorInfo.colorTransfer));
-                if (mediaBrowserReturn == null)
-                    getPreferences(MODE_PRIVATE).edit().putString("lastTuned:" + channelPrefsKey(), playerChannel).apply();
+                if (mediaBrowserReturn == null) {
+                    String scope = channelPrefsKey();
+                    getPreferences(MODE_PRIVATE).edit().putString("lastTuned:" + scope, playerChannel)
+                        .putString("lastTunedName:" + scope, channelName).apply();
+                }
                 playbackNotice("");
+                if ("handoff".equals(reason)) diagnosticEvent("Transition complete trigger=natural_end revision=" +
+                    revision + " channel=" + playerChannel + " programme=" + programme.optString("id") +
+                    " duration_ms=" + (android.os.SystemClock.elapsedRealtime() - startedAt) +
+                    " requested_position_ms=" + offset + " actual_position_ms=" + player.getCurrentPosition());
                 if (BuildConfig.DEBUG) android.util.Log.d("JellyCastPlayback", reason +
                     (conversion ? " compatible" : " original") + " first_frame_ms=" +
                     (android.os.SystemClock.elapsedRealtime() - startedAt));
@@ -4070,7 +5331,15 @@ public final class MainActivity extends Activity {
 
             @Override public void onPlaybackStateChanged(int playbackState) {
                 if (revision != tuneRevision || switching) return;
-                if (playbackState == Player.STATE_READY) reportBrowserTimeline(false);
+                if (playbackState == Player.STATE_READY) {
+                    reportBrowserTimeline(false);
+                    if (endedReported && !completion.claimed()) {
+                        endedReported = false;
+                        if (liveTransition != null) progress.removeCallbacks(liveTransition);
+                        liveTransition = null;
+                        if (playbackMonitor != null) progress.post(playbackMonitor);
+                    }
+                }
                 setScreenAwake(player.getPlayWhenReady());
                 if (bufferingWatch != null) progress.removeCallbacks(bufferingWatch);
                 if (!usePlexRanges && playbackState == Player.STATE_BUFFERING && player.getPlayWhenReady()) {
@@ -4110,15 +5379,37 @@ public final class MainActivity extends Activity {
                 }
 
                 if (playbackState != Player.STATE_ENDED || !active) return;
-                diagnosticEvent("Programme ended revision=" + revision + " live=" + live);
-                if (player.getPlayWhenReady() && queuedSeries != null && queuedSeries.equals(programme.optString("seriesId"))) {
-                    advanceEpisodeQueue(programme, revision);
-                } else if (live) {
+                if (endedReported) {
+                    if (scheduledChannel) advanceAfterEnd();
+                    return;
+                }
+                endedReported = true;
+                if (playbackMonitor != null) progress.removeCallbacks(playbackMonitor);
+                stopPlexRanges();
+                diagnosticEvent("Programme ended mode=" + playbackMode +
+                    " stream_type=" + (player.isCurrentMediaItemLive() ? "live" : "finite") +
+                    " revision=" + revision + " channel=" + playerChannel +
+                    " programme=" + programme.optString("id") +
+                    " next=" + (nextProgramme == null ? "" : nextProgramme.optString("id")) +
+                    " reason=natural_end position_ms=" + player.getCurrentPosition() +
+                    " range_transport_released=true monitor_active=false");
+                if (mediaBrowserReturn == null && player.getPlayWhenReady() &&
+                        ProgrammeLifecycle.reachedMediaEnd(player.getDuration(), player.getCurrentPosition()) &&
+                        playQueuedEpisode()) {
+                    return;
+                }
+                if (scheduledChannel) {
                     advanceAfterEnd();
-                } else if (recoveringLineup && player.getPlayWhenReady()) {
+                } else if (player.getPlayWhenReady() && mediaBrowserNext != null &&
+                    getPreferences(MODE_PRIVATE).getBoolean("browserAutoNext", false)) {
+                    Runnable next = mediaBrowserNext;
+                    mediaBrowserNext = null;
                     reportProgress(true);
                     progressId = null;
-                    followLive(programme.optLong("endsAt"), false);
+                    next.run();
+                } else if (mediaBrowserReturn == null && programme.optBoolean("temporarySequentialEpisode")) {
+                    queuedEpisode = null;
+                    followLive(scheduleNow(), true);
                 } else {
                     reportProgress(true);
                     progressId = null;
@@ -4134,30 +5425,43 @@ public final class MainActivity extends Activity {
                     }
                     if (player.getPlaybackState() == Player.STATE_BUFFERING) onPlaybackStateChanged(Player.STATE_BUFFERING);
                 }
-                if (live && playWhenReady && revision == tuneRevision && !switching &&
+                if (scheduledChannel && playWhenReady && revision == tuneRevision && !switching &&
                     player.getPlaybackState() == Player.STATE_ENDED) advanceAfterEnd();
             }
 
             private void advanceAfterEnd() {
-                if (!player.getPlayWhenReady()) return;
+                if (player == null || switching || !player.getPlayWhenReady() ||
+                        revision != tuneRevision || completion.claimed()) return;
                 long boundary = programme.optLong("endsAt");
                 if (liveTransition != null) progress.removeCallbacks(liveTransition);
-                long remaining = boundary - scheduleNow();
-                if (remaining <= 0) followLive(boundary, false);
+                long remaining = ProgrammeLifecycle.boundaryWait(live && !shiftedLineup, boundary, scheduleNow());
+                boolean reachedMediaEnd = ProgrammeLifecycle.reachedMediaEnd(player.getDuration(), player.getCurrentPosition());
+                if (remaining == 0 || remaining > 30000 && reachedMediaEnd) completeHandoff(boundary);
                 else if (remaining > 30000) {
+                    if (!completion.claim(revision, tuneRevision)) return;
                     diagnosticEvent("Premature end revision=" + revision + " remaining_ms=" + remaining);
                     recoverPlayback(programme, conversion, true, Math.max(0, player.getCurrentPosition() - 1000),
                         "early_end", revision);
                 } else {
                     liveTransition = () -> {
                         if (revision == tuneRevision && player != null && player.getPlayWhenReady() &&
-                            player.getPlaybackState() == Player.STATE_ENDED) followLive(boundary, false);
+                            player.getPlaybackState() == Player.STATE_ENDED) completeHandoff(boundary);
                     };
                     progress.postDelayed(liveTransition, remaining);
                 }
             }
 
+            private void completeHandoff(long boundary) {
+                if (!completion.claim(revision, tuneRevision)) return;
+                long target = ProgrammeLifecycle.handoffTime(shiftedLineup, boundary, scheduleNow());
+                diagnosticEvent("Transition start trigger=natural_end revision=" + revision + " channel=" +
+                    playerChannel + " programme=" + programme.optString("id") + " schedule_at_ms=" + target);
+                followLive(target, false);
+            }
+
             private boolean audioFallbackAttempted;
+            private boolean examinedPrimaryAudio;
+            private boolean appliedPreplayTracks;
             private Tracks recentAudioTracks = Tracks.EMPTY;
             private String selectedAudioLanguage;
 
@@ -4165,9 +5469,54 @@ public final class MainActivity extends Activity {
                 if (switching || revision != tuneRevision) return;
                 for (Tracks.Group group : tracks.getGroups()) {
                     if (group.getType() != C.TRACK_TYPE_AUDIO) continue;
+                    if (recentAudioTracks == Tracks.EMPTY && mediaBrowserReturn != null) logAudioTracks(tracks, revision);
                     recentAudioTracks = tracks;
                     for (int index = 0; index < group.length; index++)
                         if (group.isTrackSelected(index)) selectedAudioLanguage = group.getTrackFormat(index).language;
+                }
+                if (preplayTracks != null && !appliedPreplayTracks && !tracks.getGroups().isEmpty()) {
+                    appliedPreplayTracks = true;
+                    JSONObject audio = preplayTracks.optJSONObject("audio");
+                    JSONObject subtitle = preplayTracks.optJSONObject("subtitle");
+                    if (audio != null) {
+                        manualAudio = applyBrowserTrack(tracks, C.TRACK_TYPE_AUDIO, audio, conversion);
+                        audioFallbackAttempted = manualAudio;
+                        if (!manualAudio) showAudioOnlyMessage("Selected audio stream is unavailable in this playback mode.");
+                    }
+                    if (subtitle != null) {
+                        manualCaptions = applyBrowserTrack(tracks, C.TRACK_TYPE_TEXT, subtitle, conversion);
+                        if (!manualCaptions) showAudioOnlyMessage("Selected subtitle stream is unavailable in this playback mode.");
+                    }
+                }
+                if (!examinedPrimaryAudio && !manualAudio && !conversion && (mediaBrowserReturn != null || scheduledChannel)) {
+                    String preferred = trackLanguage(primaryAudio);
+                    androidx.media3.common.Format unsupportedPrimary = null;
+                    boolean supportedAudio = false;
+                    boolean supportedPrimary = false;
+                    boolean audioAvailable = false;
+                    for (Tracks.Group group : tracks.getGroups()) {
+                        if (group.getType() != C.TRACK_TYPE_AUDIO) continue;
+                        for (int index = 0; index < group.length; index++) {
+                            audioAvailable = true;
+                            supportedAudio |= group.isTrackSupported(index);
+                            androidx.media3.common.Format format = group.getTrackFormat(index);
+                            if (preferred.isEmpty() || !preferred.equals(trackLanguage(format.language)) ||
+                                !audioRole(format).isEmpty()) continue;
+                            if (group.isTrackSupported(index)) supportedPrimary = true;
+                            else if (unsupportedPrimary == null) unsupportedPrimary = format;
+                        }
+                    }
+                    examinedPrimaryAudio = audioAvailable;
+                    if (!supportedAudio && unsupportedPrimary == null) unsupportedPrimary = audioOnlyCandidate(tracks);
+                    if (!supportedPrimary && unsupportedPrimary != null) {
+                        audioFallbackAttempted = true;
+                        if ((scheduledChannel || getPreferences(MODE_PRIVATE).getBoolean("browserAudioOnly", true))) {
+                            if (requestAudioOnly(unsupportedPrimary, revision)) player.pause();
+                        } else showAudioOnlyMessage("Preferred audio is unsupported. Choose another track or enable audio-only transcoding.");
+                    } else if (audioAvailable) {
+                        audioFallbackAttempted = true;
+                        chooseBrowserAudio(tracks, preferred, trackLanguage(secondaryAudio));
+                    }
                 }
                 if (!audioFallbackAttempted) {
                     java.util.List<String> languages = player.getTrackSelectionParameters().preferredAudioLanguages;
@@ -4189,6 +5538,12 @@ public final class MainActivity extends Activity {
 
             @Override public void onPlayerError(PlaybackException error) {
                 if (!active || switching || revision != tuneRevision) return;
+                if (playingAudioOnly) {
+                    diagnosticEvent("Audio-only stream failed revision=" + revision + failureDetails(error));
+                    playbackNotice("The audio-only stream stopped. Open Playback quality to try Original or another option.");
+                    revealPlaybackControls();
+                    return;
+                }
                 MediaRequestTrace previous = lastMediaHeaders;
                 Runtime runtime = Runtime.getRuntime();
                 diagnosticEvent("Playback error " + error.getErrorCodeName() + " (" + error.errorCode + ") revision=" + revision +
@@ -4201,12 +5556,27 @@ public final class MainActivity extends Activity {
                     " item=" + Integer.toHexString(programme.optString("itemId").hashCode()) +
                     " part=" + Integer.toHexString(path.hashCode()) +
                     " java_heap_bytes=" + (runtime.totalMemory() - runtime.freeMemory()) +
-                    " sockets=" + playbackTransport.connectionPool().connectionCount() +
+                    " native_heap_bytes=" + android.os.Debug.getNativeHeapAllocatedSize() +
+                    " pss_kib=" + android.os.Debug.getPss() + " sockets=" + playbackTransport.connectionPool().connectionCount() +
                     (previous != null && previous.revision == revision ? previous.successDetails() : "") +
                     failureDetails(error));
                 long retryAt = Math.max(0, player.getCurrentPosition());
-                if (!audioFallbackAttempted && (error.errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED ||
-                    error.errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_WRITE_FAILED)) {
+                boolean audioFailure = error.errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED ||
+                    error.errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_WRITE_FAILED ||
+                    error instanceof androidx.media3.exoplayer.ExoPlaybackException decoder &&
+                        decoder.rendererFormat != null && decoder.rendererFormat.sampleMimeType != null &&
+                        decoder.rendererFormat.sampleMimeType.startsWith("audio/");
+                if (audioFailure && (mediaBrowserReturn != null || scheduledChannel) && !conversion) {
+                    if (negotiatingAudioOnly == revision) return;
+                    var failedAudio = error instanceof androidx.media3.exoplayer.ExoPlaybackException renderer &&
+                        renderer.rendererFormat != null ? renderer.rendererFormat : selectedAudioFormat(recentAudioTracks);
+                    if ((scheduledChannel || getPreferences(MODE_PRIVATE).getBoolean("browserAudioOnly", true)) &&
+                        requestAudioOnly(failedAudio, revision)) return;
+                    playbackNotice("The device could not play this audio track. Open Audio tracks or Playback quality.");
+                    revealPlaybackControls();
+                    return;
+                }
+                if (!audioFallbackAttempted && audioFailure) {
                     audioFallbackAttempted = true;
                     if (chooseCompatibleAudio(recentAudioTracks, selectedAudioLanguage, true)) {
                         player.prepare();
@@ -4217,18 +5587,32 @@ public final class MainActivity extends Activity {
                     recoverPlayback(programme, false, live, retryAt, "unsupported", revision);
                     return;
                 }
-                if (usePlexRanges) {
-                    stopWithPlaybackNotice("Original Plex playback stopped. Select the programme again to retry.");
-                    return;
+                String category = playbackErrorCategory(error);
+                if (scheduledChannel && !conversion && !usePlexRanges && rangeProvider != null && rangeProvider.plex() &&
+                    PlaybackRecovery.interruptedResponse(error)) {
+                    recoverWithRanges = true;
+                    diagnosticEvent("Interrupted direct HTTP response; next verified Plex tune uses bounded ranges revision=" + revision);
+                } else if (scheduledChannel && usePlexRanges && PlaybackRecovery.isTransport(category)) {
+                    recoverWithRanges = false;
                 }
-                recoverPlayback(programme, conversion, live, retryAt, playbackErrorCategory(error), revision, retryAfterMillis(error));
+                if (mediaBrowserReturn != null && usePlexRanges && PlaybackRecovery.isTransport(category)) {
+                    browserStandardFallback = true;
+                    diagnosticEvent("On-demand falling back to authenticated standard HTTP revision=" + revision);
+                }
+                recoverPlayback(programme, conversion, live, retryAt, category, revision, retryAfterMillis(error));
             }
         };
         player.addListener(playbackListener);
+        if (renewMediaPool) {
+            renewMediaPool = false;
+            playbackTransport = playbackTransport.newBuilder().dispatcher(new okhttp3.Dispatcher())
+                .connectionPool(new okhttp3.ConnectionPool()).build();
+            diagnosticEvent("Fresh media transport revision=" + revision + " trigger=" + reason);
+        }
         okhttp3.OkHttpClient sourceTransport = playbackTransport;
         okhttp3.Call.Factory sourceCalls = request -> sourceTransport.newCall(request.newBuilder()
             .tag(MediaRequestTrace.class, new MediaRequestTrace(revision,
-                System.identityHashCode(sourceTransport.connectionPool()))).build());
+                System.identityHashCode(sourceTransport.connectionPool()), this::diagnosticEvent)).build());
         MediaItem media = MediaItem.fromUri((endpoint == null ? base : endpoint.origin) + path);
         androidx.media3.datasource.DataSource.Factory mediaSource = new OkHttpDataSource.Factory(sourceCalls);
         if (usePlexRanges) {
@@ -4240,9 +5624,16 @@ public final class MainActivity extends Activity {
             mediaSource = () -> new PrefetchedPlexSource(rangeClient, BuildConfig.PLEX_WINDOW_MIB,
                 event -> diagnosticEvent(event + " route=" + route + " revision=" + revision));
         }
+        if (!usePlexRanges) diagnosticEvent("Playback engine=Media3 transport=standard HTTP revision=" + revision +
+            " mode=" + playbackMode + " converted=" + conversion + " audio_only=" + playingAudioOnly);
         DefaultMediaSourceFactory sourceFactory = new DefaultMediaSourceFactory(mediaSource);
-        if (usePlexRanges) sourceFactory.setLoadErrorHandlingPolicy(
-            new androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy(0));
+        if (usePlexRanges || liveTvTransport || mediaBrowserReturn != null) sourceFactory.setLoadErrorHandlingPolicy(
+            new androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy(0) {
+                @Override public long getRetryDelayMsFor(
+                        androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy.LoadErrorInfo failure) {
+                    return C.TIME_UNSET;
+                }
+            });
         player.setMediaSource(sourceFactory.createMediaSource(media), offset);
         player.prepare();
         player.play();
@@ -4250,19 +5641,34 @@ public final class MainActivity extends Activity {
         if (progressId != null) progress.postDelayed(saveProgress, 15000);
         progress.postDelayed(keepPlayback, 20000);
         ExoPlayer playing = player;
-        if (programme.optLong("endsAt") > 0) lookupNextProgramme(programme, revision);
+        if (scheduledChannel) lookupNextProgramme(programme, revision);
 
         Runnable updateMode = new Runnable() {
             private long priorPosition = offset;
             private long lastSample;
             private long lastRangeSample;
+            private final java.util.Set<DirectProvider.PlaybackMarker> skipped = new java.util.HashSet<>();
 
             @Override public void run() {
-                if (player != playing || revision != tuneRevision) return;
+                if (player != playing || revision != tuneRevision || playbackMonitor != this) return;
                 long position = playing.getCurrentPosition();
+                if (playing.isPlaying() && playing.isCurrentMediaItemSeekable() && pendingSeek == C.TIME_UNSET) {
+                    long duration = playing.getDuration();
+                    for (DirectProvider.PlaybackMarker marker : playingMarkers) {
+                        String preference = marker.type().equals("intro") ? "browserSkipIntro" : "browserSkipCredits";
+                        if (!getPreferences(MODE_PRIVATE).getBoolean(preference, false)) continue;
+                        if (position < marker.startMs() || position >= marker.endMs() || !skipped.add(marker)) continue;
+                        long target = duration > 0 ? Math.min(marker.endMs(), duration) : marker.endMs();
+                        if (target > position) playing.seekTo(target);
+                        break;
+                    }
+                }
+                updateSkipIntro();
                 if (playing.isPlaying() && position > priorPosition && position - priorPosition < 2500) {
                     renderedPlaybackMs += position - priorPosition;
-                    if (renderedPlaybackMs >= 10000 && recoveryItem != null) {
+                    if (scheduledChannel && renderedPlaybackMs >= 10000 && endpointRecovery.remove(playbackServerKey()) != null)
+                        diagnosticEvent("Endpoint healthy after ten seconds of advancing playback");
+                    if (renderedPlaybackMs >= 10000 && (recoveryItem != null || consecutiveSkips > 0)) {
                         diagnosticEvent("Playback resumed after " +
                             (android.os.SystemClock.elapsedRealtime() - recoveryStarted) + " ms");
                         boolean shifted = recoveringLineup;
@@ -4277,7 +5683,10 @@ public final class MainActivity extends Activity {
                     Runtime runtime = Runtime.getRuntime();
                     diagnosticEvent("Plex range playback revision=" + revision + " elapsed_ms=" + (clock - startedAt) +
                         " position_ms=" + position + " forward_ms=" + Math.max(0, playing.getBufferedPosition() - position) +
-                        " heap_bytes=" + (runtime.totalMemory() - runtime.freeMemory()));
+                        " heap_bytes=" + (runtime.totalMemory() - runtime.freeMemory()) +
+                        " pss_kib=" + android.os.Debug.getPss() +
+                        " active_http=" + (plexRanges == null ? 0 : plexRanges.dispatcher().runningCallsCount()) +
+                        " monitor_active=true");
                 }
                 if (BuildConfig.DEBUG) {
                     long now = android.os.SystemClock.elapsedRealtime();
@@ -4290,22 +5699,38 @@ public final class MainActivity extends Activity {
                     }
                 }
                 long lag = scheduleNow() - programme.optLong("startsAt") + programme.optLong("mediaOffsetMs") - playing.getCurrentPosition();
-                String label = live ? (lag > 12000 ? "TIME SHIFT" : "LIVE") : "ON DEMAND";
+                String label = recoveringLineup || scheduledChannel && (!live || lag > 12000) ? "TIME SHIFT" :
+                    scheduledChannel ? "LIVE" : "ON DEMAND";
                 int displayedNumber = studioStationNumber(playerChannel);
-                String badge = (displayedNumber > 0 ? String.format(java.util.Locale.ROOT, "%02d  ", displayedNumber) : "") + channelName + "  ·  " + label + "  ·  " + (conversion ? "Server transcoding" : "Original");
+                String badge = (displayedNumber > 0 ? String.format(java.util.Locale.ROOT, "%02d  ", displayedNumber) : "") +
+                    channelName + "  ·  " + label + "  ·  " +
+                    (playingAudioOnly ? "Audio transcoding only" : conversion ? "Server transcoding" : "Original");
+                if (mediaBrowserReturn != null)
+                    badge = playingAudioOnly ? "Audio transcoding only" : conversion ? "Server transcoding" : "Original";
                 if (!badge.contentEquals(playerMode.getText())) playerMode.setText(badge);
                 if (pendingSeek == C.TIME_UNSET && playerView.isControllerFullyVisible()) {
                     long duration = playing.getDuration();
-                    String time = timeRange(programme);
-                    if (duration > 0) time += "  ·  " + android.text.format.DateUtils.formatElapsedTime(
+                    String time = mediaBrowserReturn != null ? "" : recoveringLineup ? "Playing now" : timeRange(programme);
+                    if (duration > 0 && mediaBrowserReturn != null)
+                        time = android.text.format.DateUtils.formatElapsedTime(position / 1000) + " / " +
+                            android.text.format.DateUtils.formatElapsedTime(duration / 1000);
+                    else if (duration > 0) time += (time.isEmpty() ? "" : "  ·  ") + android.text.format.DateUtils.formatElapsedTime(
                         Math.max(0, duration - position) / 1000) + " remaining";
-                    if (nextProgramme != null) time += "  ·  Next: " + guideTitle(nextProgramme);
+                    if (mediaBrowserReturn == null && nextProgramme != null) time += "  ·  Next: " + guideTitle(nextProgramme);
                     if (!time.contentEquals(playerTime.getText())) playerTime.setText(time);
                 }
                 progress.postDelayed(this, 1000);
             }
         };
+        playbackMonitor = updateMode;
         updateMode.run();
+    }
+
+    private void stopPlaybackMonitor() {
+        if (playbackMetadataRequest != null) playbackMetadataRequest.cancel(true);
+        playbackMetadataRequest = null;
+        if (playbackMonitor != null) progress.removeCallbacks(playbackMonitor);
+        playbackMonitor = null;
     }
 
     private void setPlayerTitle(JSONObject programme, String actual) {
@@ -4318,7 +5743,7 @@ public final class MainActivity extends Activity {
     }
 
     private void goLive(JSONObject programme, boolean live) {
-        queuedSeries = null;
+        queuedEpisode = null;
         long now = scheduleNow();
         if (player != null && live && player.isCurrentMediaItemSeekable()
             && now < programme.optLong("endsAt") && now >= programme.optLong("startsAt")) {
@@ -4806,7 +6231,7 @@ public final class MainActivity extends Activity {
     }
 
     private void openMiniGuide() {
-        if (player == null || guideVisible) return;
+        if (mediaBrowserReturn != null || player == null || guideVisible) return;
         long measure = android.os.SystemClock.elapsedRealtime();
         closeMiniGuide();
         playerView.hideController();
@@ -4815,7 +6240,6 @@ public final class MainActivity extends Activity {
         miniGuide.setPadding(dp(18), dp(12), dp(18), dp(12));
         GradientDrawable panel = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
             new int[]{TvTheme.tint(TvTheme.surface(), 0xe9), TvTheme.tint(TvTheme.background(), 0xf8)});
-        panel.setCornerRadius(dp(TvTheme.ART_RADIUS));
         miniGuide.setBackground(panel);
         LinearLayout header = new LinearLayout(this);
         miniLogo = new ImageView(this);
@@ -4846,8 +6270,9 @@ public final class MainActivity extends Activity {
         information.addView(miniProgress, -1, dp(5));
         information.addView(miniNext, -1, dp(22));
         FrameLayout.LayoutParams bounds = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
-        bounds.setMargins(dp(TvTheme.SAFE_HORIZONTAL), 0, dp(TvTheme.SAFE_HORIZONTAL), dp(TvTheme.SAFE_VERTICAL));
         playbackRoot.addView(miniGuide, bounds);
+        miniGuide.setAlpha(0f);
+        miniGuide.animate().alpha(1f).setDuration(160).start();
         long now = scheduleNow(), from = now - now % SLOT;
         JSONArray cached = guideWindows.get(from);
         miniRows = cached == null ? guideChannels : visibleChannels(cached);
@@ -5004,11 +6429,13 @@ public final class MainActivity extends Activity {
         }
         String name = row == null ? channelName : row.optString("name");
         String id = row == null ? playerChannel : row.optString("id");
+        boolean shifted = recoveringLineup && java.util.Objects.equals(playerChannel, id) && playingProgramme != null;
+        if (shifted) { current = playingProgramme; next = nextProgramme; }
         String number = row == null ? "" : channelNumber(row) + "  ·  ";
         if (channelDigits.length() == 0) miniChannel.setText(number + name +
             (java.util.Objects.equals(playerChannel,id) ? "  ·  Watching" : "  ·  OK to tune")
             + "  ·  " + DateFormat.getTimeInstance(DateFormat.SHORT).format(new Date(now)));
-        miniNow.setText(miniProgramme("Now playing",current));
+        miniNow.setText(shifted ? "Now playing · " + guideTitle(current) : miniProgramme("Now playing",current));
         browsedMiniProgramme = current;
         String summary = current == null ? "" : current.optString("summary");
         if (summary.isEmpty() && current != null) {
@@ -5017,8 +6444,9 @@ public final class MainActivity extends Activity {
         }
         if (summary.isEmpty()) loadMiniText(current);
         showText(miniSummary, summary);
-        miniNext.setText(miniProgramme("Next",next));
-        miniProgress.setProgress(current == null ? 0 : (int)(100 * (now - current.optLong("startsAt")) /
+        miniNext.setText(shifted && next != null ? "Next · " + guideTitle(next) : miniProgramme("Next",next));
+        miniProgress.setProgress(shifted && player != null && player.getDuration() > 0 ?
+            (int)(100 * player.getCurrentPosition() / player.getDuration()) : current == null ? 0 : (int)(100 * (now - current.optLong("startsAt")) /
             Math.max(1,current.optLong("endsAt") - current.optLong("startsAt"))));
         renderMiniArtwork(current);
     }
@@ -5090,8 +6518,12 @@ public final class MainActivity extends Activity {
         progress.removeCallbacks(tickMini);
         if (miniGuide == null) return;
         logGuidePlayback("mini_close");
-        if (playbackRoot != null) playbackRoot.removeView(miniGuide);
+        View closing = miniGuide;
         miniGuide = null;
+        closing.animate().cancel();
+        closing.animate().alpha(0f).setDuration(140).withEndAction(() -> {
+            if (closing.getParent() instanceof ViewGroup parent) parent.removeView(closing);
+        }).start();
         miniLogo = null;
         miniChannel = null;
         miniRows = null;
@@ -5100,20 +6532,16 @@ public final class MainActivity extends Activity {
     }
 
     private void tuneChannel(JSONObject row) {
-        if (row == null || player == null) return;
+        if (mediaBrowserReturn != null || row == null || player == null) return;
         String id = row.optString("id");
         closeMiniGuide();
-        if (id.equals(playerChannel)) return;
-        if (mediaBrowserReturn != null) {
-            mediaBrowserReturn = null;
-            back = () -> { endPlayback(); showChannels(); };
-        }
-        queuedSeries = null;
+        if (id.equals(playerChannel) && !reconnecting && !switching && player.getPlayerError() == null) return;
+        queuedEpisode = null;
         if (guideVisible) returnToVideo();
         channelId = id;
         channelName = row.optString("name");
         focusedProgramme = null;
-        followLive(scheduleNow(),true);
+        followLive(scheduleNow(), true, true);
     }
 
     private void confirmChannelNumber() {
@@ -5158,7 +6586,7 @@ public final class MainActivity extends Activity {
         if (event.getAction() != KeyEvent.ACTION_DOWN) return false;
         if (event.getRepeatCount() != 0) return remappedRemoteKeys.get(key);
         remappedRemoteKeys.delete(key);
-        if (player == null || playerView == null || guideVisible) return false;
+        if (mediaBrowserReturn != null || player == null || playerView == null || guideVisible) return false;
         boolean navigation = miniGuide != null || playerView.isControllerFullyVisible() ||
             channelDigits.length() != 0 || pendingSeek != C.TIME_UNSET;
         RemoteControls.Action action = RemoteControls.override(getPreferences(MODE_PRIVATE), key, navigation);
@@ -5176,8 +6604,8 @@ public final class MainActivity extends Activity {
             case TOGGLE_PLAY -> { if (player.getPlayWhenReady()) player.pause(); else player.play(); }
             case PLAY -> player.play();
             case PAUSE -> player.pause();
-            case REWIND -> seekRelative(-30000);
-            case FORWARD -> seekRelative(30000);
+            case REWIND -> seekRelative(SKIP_BACK_MS);
+            case FORWARD -> seekRelative(SKIP_FORWARD_MS);
             case PREVIOUS -> adjacentProgramme(false);
             case NEXT -> adjacentProgramme(true);
             case CHANNEL_UP -> changeChannel(1);
@@ -5190,13 +6618,31 @@ public final class MainActivity extends Activity {
             case OPTIONS -> playbackOptions();
             case AUDIO -> { closeMiniGuide(); playerView.showController(); chooseAudio(playerView); }
             case CAPTIONS -> { closeMiniGuide(); playerView.showController(); chooseTracks(playerView, C.TRACK_TYPE_TEXT); }
-            case STOP -> { if (mediaBrowserReturn != null) finishBrowserPlayback(); else { endPlayback(); showChannels(); } }
+            case STOP -> { if (mediaBrowserReturn != null) finishBrowserPlayback(); else { endPlayback("user_stop"); showChannels(); } }
             case NONE, DEFAULT -> { }
         }
         return true;
     }
 
+    private void revealPlaybackControls() {
+        playerView.showController();
+        View playPause = playerView.findViewById(androidx.media3.ui.R.id.exo_play_pause);
+        if (playPause != null) playPause.requestFocus();
+    }
+
+    private static boolean isLiveTvKey(int key) {
+        return switch (key) {
+            case KeyEvent.KEYCODE_GUIDE, KeyEvent.KEYCODE_L,
+                 KeyEvent.KEYCODE_CHANNEL_UP, KeyEvent.KEYCODE_CHANNEL_DOWN,
+                 KeyEvent.KEYCODE_PAGE_UP, KeyEvent.KEYCODE_PAGE_DOWN,
+                 KeyEvent.KEYCODE_LAST_CHANNEL, KeyEvent.KEYCODE_MEDIA_NEXT,
+                 KeyEvent.KEYCODE_MEDIA_PREVIOUS -> true;
+            default -> key >= KeyEvent.KEYCODE_0 && key <= KeyEvent.KEYCODE_9;
+        };
+    }
+
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
+        if (playerView != null && !guideVisible && hasWindowFocus()) keepPlayerOptionsOpen();
         if (handleRemoteOverride(event)) return true;
         int key = event.getKeyCode();
         boolean pressed = event.getAction() == KeyEvent.ACTION_DOWN;
@@ -5206,6 +6652,8 @@ public final class MainActivity extends Activity {
             if (event.getAction() == KeyEvent.ACTION_UP) revealControlsKey = KeyEvent.KEYCODE_UNKNOWN;
             return true;
         }
+        boolean onDemand = mediaBrowserReturn != null;
+        if (onDemand && isLiveTvKey(key)) return true;
         if ((player != null || guideScroll != null && guideScroll.isShown()) &&
             key >= KeyEvent.KEYCODE_0 && key <= KeyEvent.KEYCODE_9) {
             if (first) {
@@ -5223,7 +6671,10 @@ public final class MainActivity extends Activity {
             return true;
         }
         if (player != null && key == KeyEvent.KEYCODE_MEDIA_STOP) {
-            if (first) { endPlayback(); showChannels(); }
+            if (first) {
+                if (onDemand) finishBrowserPlayback();
+                else { endPlayback("user_stop"); showChannels(); }
+            }
             return true;
         }
         if (player != null && (key == KeyEvent.KEYCODE_MEDIA_PLAY || key == KeyEvent.KEYCODE_MEDIA_PAUSE ||
@@ -5234,8 +6685,8 @@ public final class MainActivity extends Activity {
                 case KeyEvent.KEYCODE_MEDIA_PLAY: player.play(); break;
                 case KeyEvent.KEYCODE_MEDIA_PAUSE: player.pause(); break;
                 case KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE: if (player.getPlayWhenReady()) player.pause(); else player.play(); break;
-                case KeyEvent.KEYCODE_MEDIA_REWIND: seekRelative(-30000); break;
-                case KeyEvent.KEYCODE_MEDIA_FAST_FORWARD: seekRelative(30000); break;
+                case KeyEvent.KEYCODE_MEDIA_REWIND: seekRelative(SKIP_BACK_MS); break;
+                case KeyEvent.KEYCODE_MEDIA_FAST_FORWARD: seekRelative(SKIP_FORWARD_MS); break;
                 case KeyEvent.KEYCODE_MEDIA_PREVIOUS: adjacentProgramme(false); break;
                 case KeyEvent.KEYCODE_MEDIA_NEXT: adjacentProgramme(true); break;
                 case KeyEvent.KEYCODE_LAST_CHANNEL:
@@ -5249,7 +6700,8 @@ public final class MainActivity extends Activity {
             key == KeyEvent.KEYCODE_MEDIA_AUDIO_TRACK || key == KeyEvent.KEYCODE_CAPTIONS)) {
             if (first) {
                 if (key == KeyEvent.KEYCODE_INFO) {
-                    if (guideVisible) showHighlightedInformation();
+                    if (onDemand) revealPlaybackControls();
+                    else if (guideVisible) showHighlightedInformation();
                     else if (miniGuide != null) closeMiniGuide();
                     else openMiniGuide();
                 } else if (key == KeyEvent.KEYCODE_MENU) {
@@ -5291,13 +6743,13 @@ public final class MainActivity extends Activity {
             if (!playerView.isControllerFullyVisible()) {
                 if (first) {
                     revealControlsKey = key;
-                    if (key == KeyEvent.KEYCODE_DPAD_UP) showChannels();
-                    else if (key == KeyEvent.KEYCODE_DPAD_DOWN) openMiniGuide();
-                    else {
-                        playerView.showController();
-                        View playPause = playerView.findViewById(androidx.media3.ui.R.id.exo_play_pause);
-                        if (playPause != null) playPause.requestFocus();
-                    }
+                    if (onDemand && skipIntroButton != null && skipIntroButton.isShown() &&
+                            key == KeyEvent.KEYCODE_DPAD_DOWN) skipIntroButton.requestFocus();
+                    else if (onDemand && ok && skipIntroButton != null && skipIntroButton.hasFocus())
+                        skipIntroButton.performClick();
+                    else if (onDemand || ok) revealPlaybackControls();
+                    else if (key == KeyEvent.KEYCODE_DPAD_UP) showChannels();
+                    else openMiniGuide();
                 }
                 return true;
             }
@@ -5312,25 +6764,36 @@ public final class MainActivity extends Activity {
         if (player != null && !guideVisible && !switching &&
             (key == KeyEvent.KEYCODE_DPAD_LEFT || key == KeyEvent.KEYCODE_DPAD_RIGHT)) {
             View seekBar = playerView.findViewById(androidx.media3.ui.R.id.exo_progress);
-            if (pendingSeek != C.TIME_UNSET || (!playerView.isControllerFullyVisible() &&
+            boolean focusedTimeline = seekBar != null && seekBar.hasFocus();
+            if (pendingSeek == C.TIME_UNSET && !playerView.isControllerFullyVisible() && miniGuide == null) {
+                if (first) seekRelative(key == KeyEvent.KEYCODE_DPAD_RIGHT ? SKIP_FORWARD_MS : SKIP_BACK_MS);
+                return true;
+            }
+            if (pendingSeek != C.TIME_UNSET || (focusedTimeline &&
                 player.isCurrentMediaItemSeekable() && player.getDuration() > 0)) {
                 if (event.getAction() == KeyEvent.ACTION_DOWN) {
                     if (pendingSeek == C.TIME_UNSET) {
                         pendingSeek = player.getCurrentPosition();
+                        seekStepAt = 0;
+                        seekDirection = key;
                         seekLabel = playerTime.getText();
                         progress.removeCallbacks(hidePlayerOptions);
                     }
-                    long held = event.getEventTime() - event.getDownTime();
-                    long step = held < 2000 ? 30000 : held < 4000 ? 60000 : held < 6000 ? 120000 : 300000;
+                    if (key != seekDirection) return true;
+                    long eventAt = event.getEventTime();
+                    if (event.getRepeatCount() > 0 && eventAt - seekStepAt < 175) return true;
+                    seekStepAt = eventAt;
+                    long step = PlaybackRecovery.timelineStep(event.getRepeatCount(),
+                        eventAt - event.getDownTime());
                     long target = pendingSeek + (key == KeyEvent.KEYCODE_DPAD_RIGHT ? step : -step);
                     pendingSeek = Math.max(0, Math.min(player.getDuration() - 1, target));
                     String time = android.text.format.DateUtils.formatElapsedTime(pendingSeek / 1000);
                     playerTime.setText("Seek to " + time);
                     if (miniGuide != null) refreshMiniTimeout();
                     if (miniGuide == null && playerView.isControllerFullyVisible()) playerView.showController();
-                } else if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) {
-                    finishSeek(true);
-                } else finishSeek(false);
+                } else if (event.getAction() == KeyEvent.ACTION_UP && key == seekDirection) {
+                    finishSeek(!event.isCanceled());
+                }
                 return true;
             }
         }
@@ -5361,9 +6824,11 @@ public final class MainActivity extends Activity {
         if (pendingSeek == C.TIME_UNSET) return;
         long target = pendingSeek;
         pendingSeek = C.TIME_UNSET;
-        playerTime.setText(seekLabel);
+        seekDirection = KeyEvent.KEYCODE_UNKNOWN;
+        if (playerTime != null) playerTime.setText(seekLabel);
         keepPlayerOptionsOpen();
-        if (commit) seekToWithFeedback(target);
+        if (commit && player != null && player.isCurrentMediaItemSeekable() && player.getDuration() > 0)
+            seekToWithFeedback(Math.min(target, player.getDuration() - 1));
     }
 
     private void seekRelative(long offset) {
@@ -5488,14 +6953,9 @@ public final class MainActivity extends Activity {
         java.util.ArrayList<Runnable> actions = new java.util.ArrayList<>();
         labels.add("View Show");
         actions.add(() -> viewShow(entry, fromMini));
-        if (playingSeries) {
-            boolean queued = entry.optString("seriesId").equals(queuedSeries);
-            labels.add(queued ? "Cancel episode queue" : "Queue Next Episode");
-            actions.add(() -> {
-                queuedSeries = queued ? null : entry.optString("seriesId");
-                android.widget.Toast.makeText(this, queued ? "Episode queue cancelled." : "Episode queue enabled for " + guideTitle(entry),
-                    android.widget.Toast.LENGTH_SHORT).show();
-            });
+        if (playingSeries && sequentialCandidate != null) {
+            labels.add(queueActionLabel());
+            actions.add(this::toggleSequentialEpisode);
         }
         settingsMenu(guideTitle(entry), labels.toArray(new String[0]), actions, null);
     }
@@ -5557,7 +7017,7 @@ public final class MainActivity extends Activity {
             channelId = stationId;
             channelName = guideChannels.optJSONObject(index).optString("name");
         }
-        queuedSeries = null;
+        queuedEpisode = null;
         if (player == null) requestPlayback(entry, false, false, 0);
         else {
             if (guideVisible) returnToVideo();
@@ -5565,20 +7025,45 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private void advanceEpisodeQueue(JSONObject programme, long revision) {
-        DirectGuide connection = direct;
-        String series = queuedSeries;
+    private String queueActionLabel() {
+        return queuedEpisode == null ? "Queue Next Episode" : "Cancel episode queue";
+    }
+
+    private void resolveSequentialEpisode(JSONObject programme, long revision) {
+        sequentialCandidate = null;
+        if (queueNextEpisodeButton != null) queueNextEpisodeButton.setEnabled(false);
+        DirectGuide source = direct;
+        if (source == null || mediaBrowserReturn != null || programme.optString("seriesId").isEmpty() ||
+                (!isLiveChannelOccurrence(programme) && !programme.optBoolean("temporarySequentialEpisode"))) return;
         tuneLookup.execute(() -> {
-            JSONObject next = null;
-            try { if (connection != null) next = connection.nextEpisode(programme); }
-            catch (Exception ignored) { }
-            JSONObject episode = next;
-            runOnUiThread(() -> {
-                if (revision != tuneRevision || player == null || !java.util.Objects.equals(series, queuedSeries)) return;
-                if (episode == null) { queuedSeries = null; followLive(scheduleNow(), true); }
-                else switchProgramme(episode, false, false, 0, "episode_queue", android.os.SystemClock.elapsedRealtime());
-            });
+            try {
+                JSONObject next = source.nextEpisode(programme);
+                runOnUiThread(() -> {
+                    if (revision != tuneRevision || direct != source || mediaBrowserReturn != null) return;
+                    sequentialCandidate = next;
+                    if (queueNextEpisodeButton != null) queueNextEpisodeButton.setEnabled(next != null);
+                });
+            } catch (Exception ignored) { /* The button remains disabled without a next episode. */ }
         });
+    }
+
+    private void toggleSequentialEpisode() {
+        if (sequentialCandidate == null || switching || mediaBrowserReturn != null) return;
+        queuedEpisode = queuedEpisode == null ? sequentialCandidate : null;
+        if (queueNextEpisodeButton != null) queueNextEpisodeButton.setContentDescription(queueActionLabel());
+        android.widget.Toast.makeText(this, queuedEpisode == null ? "Episode queue cancelled." :
+            "Queued: " + WhatsOnPage.programmeTitle(queuedEpisode), android.widget.Toast.LENGTH_SHORT).show();
+    }
+
+    private boolean playQueuedEpisode() {
+        JSONObject next = queuedEpisode;
+        if (next == null) return false;
+        queuedEpisode = null;
+        try {
+            JSONObject temporary = new JSONObject(next.toString()).put("temporarySequentialEpisode", true);
+            switchProgramme(temporary, false, false, 0, "episode_queue", android.os.SystemClock.elapsedRealtime());
+            return true;
+        } catch (org.json.JSONException invalid) { return false; }
     }
 
     private void showProgrammeInformation(JSONObject entry) {
@@ -5594,26 +7079,146 @@ public final class MainActivity extends Activity {
 
     private void playbackOptions() {
         closeMiniGuide();
-        String[] choices = {"Programme information", "Audio tracks", "Subtitles", "Video scaling",
-            "Channel management", "Go live", "Playback quality"};
-        TvTheme.dialog(this).setTitle("Playback options").setItems(choices, (dialog, choice) -> {
+        if (playerView != null && !guideVisible) playerView.showController();
+        boolean onDemand = mediaBrowserReturn != null;
+        String[] choices = onDemand
+            ? new String[]{"Media information", "Audio tracks", "Subtitles", "Video scaling", "Playback quality",
+                "Restart playback", "Playback speed", "Playback details"}
+            : new String[]{"Programme information", "Audio tracks", "Subtitles", "Video scaling",
+                "Channel management", "Go live", "Playback quality"};
+        var available = new java.util.ArrayList<>(java.util.Arrays.asList(choices));
+        long revision = tuneRevision;
+        java.util.List<DirectProvider.PlaybackChapter> chapters = playingChapters;
+        boolean chapterMenu = onDemand && !chapters.isEmpty() && player != null && player.isCurrentMediaItemSeekable();
+        var chapterTargets = new java.util.ArrayList<Long>();
+        if (chapterMenu) {
+            available.add("Chapters");
+            long position = player.getCurrentPosition();
+            long earlier = -1;
+            long later = -1;
+            for (var chapter : chapters) {
+                if (chapter.startMs() < position - 1500) earlier = chapter.startMs();
+                if (chapter.startMs() > position && later < 0) later = chapter.startMs();
+            }
+            if (earlier >= 0) {
+                available.add("Previous chapter");
+                chapterTargets.add(earlier);
+            }
+            if (later >= 0) {
+                available.add("Next chapter");
+                chapterTargets.add(later);
+            }
+        }
+        DirectProvider.PlaybackMarker segment = null;
+        if (onDemand && player != null && player.isCurrentMediaItemSeekable()) {
+            long position = player.getCurrentPosition();
+            for (var marker : playingMarkers) {
+                if (position >= marker.startMs() && position < marker.endMs()) { segment = marker; break; }
+            }
+        }
+        final var skip = segment;
+        if (skip != null) available.add(skip.type().equals("intro") ? "Skip intro" : "Skip credits");
+        TvTheme.dialog(this).setTitle("Playback options").setItems(available.toArray(new String[0]), (dialog, choice) -> {
+            if (revision != tuneRevision) return;
+            if (choice >= choices.length) {
+                int action = choice - choices.length;
+                if (chapterMenu && action == 0) showPlaybackChapters(chapters, revision);
+                else if (chapterMenu && action <= chapterTargets.size())
+                    seekBrowserMarker(chapterTargets.get(action - 1), revision);
+                else if (skip != null) seekBrowserMarker(skip.endMs(), revision);
+                return;
+            }
             if (player == null) return;
             switch (choice) {
-                case 0: showProgrammeInformation(playingProgramme); break;
+                case 0:
+                    if (!onDemand) showProgrammeInformation(playingProgramme);
+                    else if (playingProgramme != null) TvTheme.dialog(this)
+                        .setTitle(playingProgramme.optString("title"))
+                        .setMessage(playingProgramme.optString("summary"))
+                        .setPositiveButton("Close", null).show();
+                    break;
                 case 1: chooseAudio(playerView); break;
                 case 2: chooseTracks(playerView, C.TRACK_TYPE_TEXT); break;
                 case 3:
                     TvTheme.dialog(this).setTitle("Video scaling")
                         .setItems(new String[]{"Fit", "Zoom"}, (scaling, index) -> {
-                            getPreferences(MODE_PRIVATE).edit().putBoolean("zoomVideo", index == 1).apply();
+                            (mediaBrowserReturn == null ? getPreferences(MODE_PRIVATE) : browserTrackPreferences())
+                                .edit().putBoolean("zoomVideo", index == 1).apply();
                             if (playerView != null) applyVideoScaling();
                         }).show();
                     break;
-                case 4: channelManagement(); break;
-                case 5: if (returnToLive != null && !switching) returnToLive.run(); break;
-                case 6: qualityOptions(); break;
+                case 4: if (onDemand) qualityOptions(); else channelManagement(); break;
+                case 5:
+                    if (onDemand && player.isCurrentMediaItemSeekable()) player.seekTo(0);
+                    else if (!onDemand && returnToLive != null && !switching) returnToLive.run();
+                    break;
+                case 6: if (onDemand) playbackSpeedOptions(); else qualityOptions(); break;
+                case 7: showPlaybackDetails(); break;
             }
         }).show();
+    }
+
+    private void showPlaybackChapters(java.util.List<DirectProvider.PlaybackChapter> chapters, long revision) {
+        String[] labels = chapters.stream().map(chapter -> android.text.format.DateUtils
+            .formatElapsedTime(chapter.startMs() / 1000) + "  " + chapter.name()).toArray(String[]::new);
+        TvTheme.dialog(this).setTitle("Chapters").setItems(labels,
+            (dialog, item) -> seekBrowserMarker(chapters.get(item).startMs(), revision))
+            .setNegativeButton("Back", (dialog, which) -> playbackOptions()).show();
+    }
+
+    private void seekBrowserMarker(long position, long revision) {
+        if (revision != tuneRevision || mediaBrowserReturn == null || player == null ||
+            !player.isCurrentMediaItemSeekable()) return;
+        long duration = player.getDuration();
+        player.seekTo(duration > 0 ? Math.min(position, duration - 1) : position);
+    }
+
+    private void playbackSpeedOptions() {
+        float[] speeds = {.75f, 1f, 1.25f, 1.5f, 1.75f, 2f};
+        String[] labels = {"0.75×", "1×", "1.25×", "1.5×", "1.75×", "2×"};
+        int selected = -1;
+        for (int i = 0; i < speeds.length; i++)
+            if (player.getPlaybackParameters().speed == speeds[i]) selected = i;
+        long revision = tuneRevision;
+        TvTheme.dialog(this).setTitle("Playback speed").setSingleChoiceItems(labels, selected, (popup, index) -> {
+            popup.dismiss();
+            if (player != null && tuneRevision == revision && mediaBrowserReturn != null)
+                player.setPlaybackSpeed(speeds[index]);
+        }).setNegativeButton("Back", (popup, which) -> playbackOptions()).show();
+    }
+
+    private void showPlaybackDetails() {
+        if (player == null) return;
+        String type = playingAudioOnly ? "Audio-only transcoding · original video" :
+            playingConverted ? "Server conversion" : "Original playback";
+        StringBuilder report = new StringBuilder(type);
+        var video = player.getVideoFormat();
+        var audio = player.getAudioFormat();
+        if (video != null) {
+            report.append("\nVideo  ").append(validMime(video.sampleMimeType));
+            if (video.width > 0 && video.height > 0)
+                report.append(" · ").append(video.width).append(" × ").append(video.height);
+            if (video.frameRate > 0) report.append(" · ").append(video.frameRate).append(" fps");
+            if (video.bitrate > 0) report.append(" · ").append(video.bitrate / 1000).append(" kbps");
+        }
+        if (audio != null) {
+            report.append("\nAudio  ").append(validMime(audio.sampleMimeType));
+            if (audio.channelCount > 0) report.append(" · ").append(audio.channelCount).append(" channels");
+            if (audio.language != null) report.append(" · ").append(audio.language);
+        }
+        for (Tracks.Group group : player.getCurrentTracks().getGroups()) {
+            if (group.getType() != C.TRACK_TYPE_TEXT) continue;
+            for (int i = 0; i < group.length; i++) {
+                if (!group.isTrackSelected(i)) continue;
+                var format = group.getTrackFormat(i);
+                report.append("\nSubtitles  ").append(validMime(format.sampleMimeType));
+                if (format.language != null) report.append(" · ").append(format.language);
+            }
+        }
+        report.append("\nTransport  ").append(playingPlexRanges ? "Bounded Plex ranges" : "HTTP");
+        report.append("\nForward buffer  ").append(player.getTotalBufferedDuration() / 1000).append(" s");
+        TvTheme.dialog(this).setTitle("Playback details").setMessage(report.toString())
+            .setPositiveButton("Back", (popup, which) -> playbackOptions()).show();
     }
 
     private boolean unsupportedOnDevice(int code) {
@@ -5629,6 +7234,9 @@ public final class MainActivity extends Activity {
         finishSeek(false);
         switching = true;
         if (playbackTrackDialog != null) playbackTrackDialog.dismiss();
+        stopPlaybackMonitor();
+        if (bufferingWatch != null) progress.removeCallbacks(bufferingWatch);
+        bufferingWatch = null;
         setScreenAwake(true);
         reportProgress(false);
         progressId = null;
@@ -5645,6 +7253,10 @@ public final class MainActivity extends Activity {
                                  String reason, long startedAt) {
         if (!reason.equals("compatibility")) resetRecovery();
         prepareSwitch();
+        if (reason.startsWith("guide_")) {
+            if (pendingTune != null) progress.removeCallbacks(pendingTune);
+            discardMediaSource("manual_" + reason);
+        }
         tuneProgrammeStream(programme, conversion, live, position, ++tuneRevision, startedAt, reason);
     }
 
@@ -5686,17 +7298,23 @@ public final class MainActivity extends Activity {
     }
 
     private void followLive(long at, boolean useClock) {
+        followLive(at, useClock, false);
+    }
+
+    private void followLive(long at, boolean useClock, boolean manual) {
         if (player == null || !foreground) return;
         if (useClock) resetRecovery();
         long startedAt = android.os.SystemClock.elapsedRealtime();
         long revision = ++tuneRevision;
         prepareSwitch();
+        stopPlaybackMonitor();
         playerMode.setText("Tuning " + channelName + "…");
         if (pendingTune != null) progress.removeCallbacks(pendingTune);
         String channel = channelId;
         String auth = token;
-        long position = useClock ? LIVE_POSITION : 0;
-        String reason = useClock ? "retune" : "handoff";
+        long position = useClock || !recoveringLineup ? LIVE_POSITION : 0;
+        if (manual) discardMediaSource("manual_channel");
+        String reason = manual ? "manual_channel" : useClock ? "retune" : "handoff";
         boolean scheduledLive = useClock || !recoveringLineup;
         JSONObject cached = !useClock && nextProgramme != null && nextProgramme.optLong("startsAt") <= at &&
             nextProgramme.optLong("endsAt") > at && nextProgramme.optString("id").startsWith(channel + "/") ?
@@ -5709,26 +7327,33 @@ public final class MainActivity extends Activity {
             }
             tuneLookup.execute(() -> {
                 JSONObject result = null;
+                Exception lookupFailure = null;
                 try { result = lookupProgramme(channel, at, auth); }
                 catch (Exception failure) {
+                    lookupFailure = failure;
                     diagnosticEvent("Handoff lookup failed revision=" + revision + failureDetails(failure));
                 }
-                if (result == null && revision == tuneRevision && !useClock) {
+                if (result == null && revision == tuneRevision && !useClock && scheduledLive) {
                     long now = scheduleNow();
                     if (now > at) try { result = lookupProgramme(channel, now, auth); }
                     catch (Exception failure) {
+                        lookupFailure = failure;
                         diagnosticEvent("Live handoff lookup failed revision=" + revision + failureDetails(failure));
                     }
                 }
                 JSONObject next = result;
+                Exception fault = lookupFailure;
                 runOnUiThread(() -> {
                     if (revision != tuneRevision || !foreground) return;
                     if (next != null) tuneProgrammeStream(next, false, scheduledLive, position, revision, startedAt, reason);
-                    else stopWithPlaybackNotice("The next programme could not be loaded.");
+                    else if (fault != null && PlaybackRecovery.isTransport(playbackErrorCategory(fault)) ||
+                            scheduledLive && endpointRecovery.containsKey(playbackServerKey()))
+                        waitForEndpoint(revision, retryAfterMillis(fault), "schedule_lookup");
+                    else channelUnavailable();
                 });
             });
         };
-        if (useClock) progress.postDelayed(pendingTune, 120);
+        if (useClock && !manual) progress.postDelayed(pendingTune, 120);
         else pendingTune.run();
     }
 
@@ -5747,10 +7372,41 @@ public final class MainActivity extends Activity {
         });
     }
 
-    private void endPlayback() {
+    private DirectProvider.PlaybackMarker currentIntro() {
+        if (mediaBrowserReturn == null || player == null || !player.isCurrentMediaItemSeekable() ||
+                pendingSeek != C.TIME_UNSET) return null;
+        return introAt(playingMarkers, player.getCurrentPosition());
+    }
+
+    private static DirectProvider.PlaybackMarker introAt(java.util.List<DirectProvider.PlaybackMarker> markers, long position) {
+        for (var marker : markers) {
+            if ("intro".equals(marker.type()) && position >= marker.startMs() && position < marker.endMs())
+                return marker;
+        }
+        return null;
+    }
+
+    private void updateSkipIntro() {
+        if (skipIntroButton == null || playerView == null) return;
+        boolean visible = currentIntro() != null && !playerView.isControllerFullyVisible();
+        if (!visible && skipIntroButton.hasFocus()) playerView.requestFocus();
+        skipIntroButton.setVisibility(visible ? View.VISIBLE : View.GONE);
+    }
+
+    private void endPlayback(String reason) {
+        if (active || player != null || mpvPlayer != null || playbackTransport != null) {
+            diagnosticEvent("Playback session disposed reason=" + reason + " revision=" + tuneRevision +
+                " engine=" + (mpvPlayer != null ? "mpv" : player != null ? "Media3" : "pending") +
+                " cancelled_requests=" + (playbackTransport == null ? 0 : playbackTransport.dispatcher().runningCallsCount()));
+        }
+        skipIntroButton = null;
+        restorePlaybackRefreshRate();
         boolean browserPlayback = mediaBrowserReturn != null;
+        cancelPlaybackResolution();
+        stopPlaybackMonitor();
         reportBrowserTimeline(true);
         mediaBrowserReturn = null;
+        mediaBrowserNext = null;
         stopPlexRanges();
         if (mpvPlayer != null) {
             if (browserPlayback) rememberBrowserStop(mpvPlayer.timelineSession());
@@ -5778,7 +7434,7 @@ public final class MainActivity extends Activity {
         channelDigits.setLength(0);
         playerChannel = previousChannel = null;
         playingProgramme = null;
-        queuedSeries = null;
+        queuedEpisode = null;
         finishSeek(false);
         active = false;
         ++tuneRevision;
@@ -5791,7 +7447,10 @@ public final class MainActivity extends Activity {
         progress.removeCallbacks(keepPlayback);
         streamPath = null;
         playbackEndpoint = null;
-        if (playbackTransport != null) playbackTransport.connectionPool().evictAll();
+        if (playbackTransport != null) {
+            playbackTransport.dispatcher().cancelAll();
+            playbackTransport.connectionPool().evictAll();
+        }
         playbackTransport = null;
         returnToLive = null;
         if (liveTransition != null) progress.removeCallbacks(liveTransition);
@@ -5799,6 +7458,8 @@ public final class MainActivity extends Activity {
         reportProgress(false);
         progressId = null;
         if (player != null) { player.release(); player = null; }
+        playingPlexRanges = false;
+        recoverWithRanges = renewMediaPool = false;
         playbackListener = null;
         restartAction = null;
         restartPlayback = null;
@@ -5812,9 +7473,9 @@ public final class MainActivity extends Activity {
         guideVisible = false;
         if (browserPlayback && direct != null) {
             DirectGuide source = direct;
-            network.execute(() -> {
+            playbackNetwork.execute(() -> {
                 try { source.request("DELETE", "/session", null); }
-                catch (Exception ignored) { }
+                catch (Exception failure) { diagnosticEvent("Playback session cleanup failed" + failureDetails(failure)); }
             });
         } else closeSession("/session", token);
     }
@@ -5833,15 +7494,17 @@ public final class MainActivity extends Activity {
     }
 
     void signOut() {
-        endPlayback();
+        endPlayback("sign_out");
         if (direct != null) {
             directSetup.signOut(direct);
+            mediaBrowser = null;
+            mediaBrowserSource = null;
             getPreferences(MODE_PRIVATE).edit().putBoolean("chooseConnectionOnLaunch", true).apply();
             direct = null;
             base = "";
             token = null;
             returnChannel = null;
-            restoreLiveOnStartup = false;
+            startupHomePending = false;
             resetGuide();
             directSetup.welcome();
             return;
@@ -5868,13 +7531,16 @@ public final class MainActivity extends Activity {
             finishSeek(false);
             if (miniGuide != null) closeMiniGuide();
             else if (guideVisible) returnToVideo();
-            else if (playerView.isControllerFullyVisible()) dismissPlayerOptions();
+            else if (playerView.isControllerFullyVisible()) {
+                if (mediaBrowserReturn != null) playerView.hideController();
+                else dismissPlayerOptions();
+            }
             else if (mediaBrowserReturn != null) finishBrowserPlayback();
             else showWhatsOn();
             return;
         }
         if (active && mediaBrowserReturn != null) { finishBrowserPlayback(); return; }
-        if (active) endPlayback();
+        if (active) endPlayback("user_back");
         if (back != null) back.run();
     }
 
@@ -5900,8 +7566,11 @@ public final class MainActivity extends Activity {
         super.onStop();
         if (active || player != null || mpvPlayer != null) {
             viewGeneration++;
-            endPlayback();
-            if (returnChannel == null && !isFinishing()) showChannels();
+            if (mediaBrowserReturn != null && !isFinishing()) finishBrowserPlayback("activity_stop");
+            else {
+                endPlayback("activity_stop");
+                if (returnChannel == null && !isFinishing()) showChannels();
+            }
         }
     }
 
@@ -5909,7 +7578,7 @@ public final class MainActivity extends Activity {
         stopGuideBackdrop();
         closeStartup();
         progress.removeCallbacks(expireSleepTimer);
-        endPlayback();
+        endPlayback("activity_destroy");
         if (localPreview) closeSession("/auth/session", token);
         network.shutdown();
         playbackNetwork.shutdown();
@@ -5917,10 +7586,16 @@ public final class MainActivity extends Activity {
         guideNetwork.shutdownNow();
         detailsNetwork.shutdownNow();
         artworkNetwork.shutdownNow();
+        browserHomeNetwork.shutdownNow();
         browserArtworkNetwork.shutdownNow();
+        browserPortraitNetwork.shutdownNow();
+        browserBiographyNetwork.shutdownNow();
+        browserCreditsNetwork.shutdownNow();
+        browserVisibleArtwork.shutdownNow();
         browserHeroNetwork.shutdownNow();
         directSetup.close();
         tuneLookup.shutdownNow();
+        progress.removeCallbacks(refreshArtworkWhenDue);
         super.onDestroy();
     }
 }

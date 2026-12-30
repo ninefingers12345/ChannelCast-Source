@@ -618,6 +618,7 @@ final class DirectGuide {
 
     private volatile boolean varyCycles;
     private DirectProvider.Playback playing;
+    private DirectProvider playingProvider;
 
     DirectGuide(Context context, String connection, DirectProvider provider) throws Exception {
         this.provider = provider; this.connection = connection;
@@ -1205,7 +1206,11 @@ final class DirectGuide {
         if (method.equals("POST") && localMedia.matches()) {
             String id = localMedia.group(1);
             if (!provider.plex()) browserProgramme(id);
-            return playItem(id, path.endsWith("/720p"), payload == null ? 0 : payload.optInt("profile"), true);
+            JSONObject track = payload == null ? null : payload.optJSONObject("audioSelection");
+            DirectProvider.AudioSelection audio = track == null ? null : new DirectProvider.AudioSelection(
+                track.optString("language"), track.optString("codec"), track.optInt("channels"),
+                track.optString("label"), track.optInt("ordinal", -1));
+            return playItem(id, path.endsWith("/720p"), payload == null ? 0 : payload.optInt("profile"), true, audio);
         }
         Matcher localEpisode = LOCAL_EPISODE.matcher(path);
         if (method.equals("POST") && localEpisode.matches()) {
@@ -1281,8 +1286,10 @@ final class DirectGuide {
             if (trackViewing) {
                 if (payload != null) playbackPosition = payload.optLong("positionMs", playbackPosition);
                 report(playing, playbackPosition, payload != null && payload.optBoolean("isPaused") ? "paused" : "progress");
-            } else {
-                try { provider.keepEncodingAlive(playing); }
+            }
+            DirectProvider owner = playingProvider == null ? provider : playingProvider;
+            if (!trackViewing || owner.plex()) {
+                try { owner.keepEncodingAlive(playing); }
                 catch (Exception ignored) { }
             }
         }
@@ -1290,19 +1297,33 @@ final class DirectGuide {
     }
 
     JSONObject playItem(String id, boolean converted, int profile, boolean track) throws Exception {
+        return playItem(id, converted, profile, track, null);
+    }
+
+    JSONObject playItem(String id, boolean converted, int profile, boolean track, DirectProvider.AudioSelection audio) throws Exception {
         stopPlayback();
         DirectProvider.Playback next;
         try {
-            next = provider.play(id, converted, profile);
+            next = provider.play(id, converted, profile, audio);
         } catch (IllegalStateException failure) {
             if (provider.plex() || converted || failure instanceof DirectProvider.Rejected) throw failure;
             next = provider.play(id, true);
         }
         playing = next;
+        playingProvider = provider;
         trackViewing = track;
         playbackPosition = 0;
         if (trackViewing) report(next, 0, "start");
         return DirectProvider.json("path", next.path, "playbackId", id, "conversion", next.conversion, "resumeMs", cache.resume(id));
+    }
+
+    void useAudioOnly(DirectProvider.Playback next, long position, DirectProvider owner, boolean track) {
+        stopPlayback();
+        playing = next;
+        playingProvider = owner;
+        trackViewing = track;
+        playbackPosition = Math.max(0, position);
+        if (trackViewing) report(next, playbackPosition, "start");
     }
 
     private void stopPlayback() {
@@ -1310,13 +1331,14 @@ final class DirectGuide {
         if (session == null) return;
         playing = null;
         if (trackViewing) report(session, playbackPosition, "stop");
-        else try { provider.stopEncoding(session); }
+        else try { (playingProvider == null ? provider : playingProvider).stopEncoding(session); }
         catch (Exception ignored) { }
         trackViewing = false;
+        playingProvider = null;
     }
 
     private void report(DirectProvider.Playback play, long position, String event) {
-        try { provider.report(play, position, event); }
+        try { (playingProvider == null ? provider : playingProvider).report(play, position, event); }
         catch (Exception ignored) { }
     }
 }

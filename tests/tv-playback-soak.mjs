@@ -3,11 +3,11 @@ import { createWriteStream, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 
-const [serial, output, minutes = '480', mode = 'channelcast'] = process.argv.slice(2);
+const [serial, output, minutes = '480', mode = 'channelcast', appPackage = 'local.channelcast.tv.beta'] = process.argv.slice(2);
 const independent = mode === 'independent';
 const duration = Number(minutes) * 60_000;
-if (!serial || !output || !Number.isFinite(duration) || duration < 60_000 || !['independent', 'channelcast'].includes(mode)) {
-    throw new Error('Usage: node tests/tv-playback-soak.mjs <ADB serial> <new log directory> [minutes] [channelcast|independent]');
+if (!serial || !output || !Number.isFinite(duration) || duration < 60_000 || !['independent', 'channelcast'].includes(mode) || !/^([a-zA-Z][a-zA-Z0-9_]*\.)+[a-zA-Z][a-zA-Z0-9_]*$/.test(appPackage)) {
+    throw new Error('Usage: node tests/tv-playback-soak.mjs <ADB serial> <new log directory> [minutes] [channelcast|independent] [ChannelCast package]');
 }
 mkdirSync(output);
 const adb = join(process.env.ANDROID_HOME, 'platform-tools', process.platform === 'win32' ? 'adb.exe' : 'adb');
@@ -62,7 +62,7 @@ createInterface({ input: capture.stdout }).on('line', line => {
 
 const stats = setInterval(() => {
     try {
-        const info = execFileSync(adb, ['-s', serial, 'shell', 'dumpsys', 'meminfo', independent ? 'local.channelcast.plexbaseline' : 'local.channelcast.tv.dev'],
+        const info = execFileSync(adb, ['-s', serial, 'shell', 'dumpsys', 'meminfo', independent ? 'local.channelcast.plexbaseline' : appPackage],
             { encoding: 'utf8', timeout: 4000 });
         memory.write(new Date().toISOString() + ' ' + (info.match(/TOTAL PSS:.*$/m)?.[0] ?? 'unavailable') + '\n');
     } catch {

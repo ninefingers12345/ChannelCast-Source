@@ -55,7 +55,7 @@ final class WhatsOnPage extends Dialog {
     private static final int INSET = 36;
 
     WhatsOnPage(Activity activity, JSONArray guide, long now, String tunedChannel, Tune tune, Artwork artwork,
-            Runnable openGuide, java.util.Map<String, Runnable> actions) {
+            Runnable openGuide, java.util.Map<String, Runnable> actions, Runnable manageFavourites) {
         super(activity);
         this.tunedChannel = tunedChannel;
         requestWindowFeature(Window.FEATURE_NO_TITLE);
@@ -118,6 +118,28 @@ final class WhatsOnPage extends Dialog {
             opening.addView(down, cue);
         }
         if (first == null) first = applicationRow.getChildAt(0);
+        var favourites = new ArrayList<Programme>();
+        for (Programme item : current) if (item.channel.optBoolean("favourite")) favourites.add(item);
+        boolean hasFavouriteChannel = false;
+        for (int i = 0; i < guide.length(); i++) {
+            JSONObject channel = guide.optJSONObject(i);
+            if (channel != null && channel.optBoolean("favourite")) hasFavouriteChannel = true;
+        }
+        if (hasFavouriteChannel) addRow(body, "Favourite channels", favourites, false, now, artwork, play);
+        else {
+            LinearLayout empty = new LinearLayout(activity);
+            empty.setOrientation(LinearLayout.VERTICAL);
+            empty.setPadding(dp(INSET), dp(12), dp(INSET), dp(12));
+            empty.addView(text("Make ChannelCast your own", 20, TvTheme.primary()));
+            empty.addView(text("Add your favourite channels for quick access to the programmes you enjoy most.", 15, TvTheme.secondary()));
+            TextView add = text("Add Favourite Channels", 17, TvTheme.primary());
+            add.setPadding(dp(12), dp(10), dp(12), dp(10));
+            add.setFocusable(true);
+            add.setOnFocusChangeListener((view, focused) -> add.setTextColor(focused ? TvTheme.accent() : TvTheme.primary()));
+            add.setOnClickListener(view -> { dismiss(); manageFavourites.run(); });
+            empty.addView(add);
+            body.addView(empty);
+        }
         addRow(body, "Starting Soon", upcoming, false, now, artwork, item -> { dismiss(); openGuide.run(); });
         addRow(body, "Films On Now", films, true, now, artwork, play);
         if (current.isEmpty() && upcoming.isEmpty()) {

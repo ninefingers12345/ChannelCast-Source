@@ -36,7 +36,7 @@ Run backend tests with node --test tests/*.test.mjs. Run the portal smoke test w
 
 ChannelCast source in this repository is licensed under GPL-3.0-only. See [LICENSE](LICENSE). The public source is a clean snapshot of the release and includes build scripts and test fixtures.
 
-The Android application bundles the io.github.makd:mpv-android:2026.12.17 build. The matching bindings, patches, dependency pins and build instructions are available in the [native source tree](https://github.com/MakD/mpv-build/tree/6955cbb42cd5ac675785ec1aa3e355626e6a8944) and from the release. The APK includes native library notices under assets/licenses. Android Media3 is available from the [version 1.6.1 source tree](https://github.com/androidx/media/tree/1.6.1).
+The Android application bundles the io.github.makd:mpv-android:2026.12.17 build. The matching bindings, patches, dependency pins and build instructions are available in the [native source tree](https://github.com/MakD/mpv-build/tree/6955cbb42cd5ac675785ec1aa3e355626e6a8944) and from the release. The APK includes native library notices under assets/licenses. Android Media3 is available from the [version 1.11.0 source tree](https://github.com/androidx/media/tree/1.11.0).
 
 ChannelCast is unaffiliated with Plex, Jellyfin and Plezy.
 
@@ -51,3 +51,5 @@ gradle -p tv :app:assembleDebug -PchannelcastEnvironment=beta -PjellycastVersion
 For every beta update, publish the signed beta APK as ChannelCast-TV-Beta.apk in the latest release of this source repository. Attach the checksum, channelcast-update.json and corresponding source. GitHub must treat that release as latest here so the [permanent beta Downloader URL](https://github.com/ninefingers12345/ChannelCast-Source/releases/latest/download/ChannelCast-TV-Beta.apk) consistently serves the newest beta. Verify the downloaded APK has the beta package ID and expected version. Keep the stable release and updater metadata in the separate ChannelCast distribution repository.
 
 Before publishing a beta, run `./release/Check-BetaUpgrade.ps1 -Apk path/to/ChannelCast-TV-Beta.apk -UpdateManifest channelcast-update.json` on Windows. It compares the candidate with the current beta download and rejects a change to the package ID or signing certificate, or a versionCode that does not increase. Keep the beta install in place when upgrading so Android retains its per-connection channel databases. Catalogue refresh may rebuild schedules, but custom channel definitions live in the database settings table. Clearing app storage, uninstalling, or explicitly removing a media-server connection can erase its local channel data.
+
+Beta **0.93.9-beta.73 (93)** updates in place from beta.72. Use Downloader code **1596816** or the permanent beta download above. See the [beta.73 changelog and testing limitations](release/beta.73-notes.md).

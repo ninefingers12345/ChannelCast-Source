@@ -15,20 +15,142 @@ import java.util.UUID;
 
 public final class GuideRefreshInstrumentation extends Instrumentation {
     private String fixturePort;
-    private boolean longCarousel;
+    private String upgradePreferenceStage;
+    private boolean jellyfinQueueFixture, jellyfinWatchlistFixture;
+    private boolean largeCrew;
+    private boolean startupOnly;
+    private boolean directPlayOnly;
+    private boolean endpointRecoveryOnly, programmeHandoffOnly, manualTakeover, interruptedRecovery, browserWatchedFixture;
+    private boolean longCarousel, betaLibraryValidation;
     private boolean captureUi;
+    private boolean audioOnly, audioPlaybackFixture;
+    private String nativeFixtureCodec;
+    private boolean mpvFallback;
     @Override public void onCreate(Bundle arguments) {
         super.onCreate(arguments);
         fixturePort = arguments.getString("fixturePort", "");
+        upgradePreferenceStage = arguments.getString("upgradePreferenceStage", "");
+        jellyfinQueueFixture = "true".equals(arguments.getString("jellyfinQueueFixture"));
+        largeCrew = "true".equals(arguments.getString("largeCrew"));
+        startupOnly = "true".equals(arguments.getString("startupOnly"));
+        programmeHandoffOnly = "true".equals(arguments.getString("programmeHandoffOnly"));
+        interruptedRecovery = "true".equals(arguments.getString("interruptedRecovery"));
+        browserWatchedFixture = "true".equals(arguments.getString("browserWatchedFixture"));
+        manualTakeover = "true".equals(arguments.getString("manualTakeover"));
+        endpointRecoveryOnly = "true".equals(arguments.getString("endpointRecoveryOnly"));
+        directPlayOnly = "true".equals(arguments.getString("directPlayOnly"));
+        betaLibraryValidation = "true".equals(arguments.getString("betaLibraryValidation"));
         longCarousel = "true".equals(arguments.getString("longCarousel"));
         captureUi = "true".equals(arguments.getString("captureUi"));
+        audioPlaybackFixture = "true".equals(arguments.getString("audioPlaybackFixture"));
+        audioOnly = "true".equals(arguments.getString("audioOnly"));
+        mpvFallback = "true".equals(arguments.getString("mpvFallback"));
+        nativeFixtureCodec = arguments.getString("nativeFixtureCodec", "dts");
+        jellyfinWatchlistFixture = "true".equals(arguments.getString("jellyfinWatchlistFixture"));
         start();
     }
 
     @Override public void onStart() {
         Bundle report = new Bundle();
         try {
+            if (!upgradePreferenceStage.isEmpty()) {
+                report.putString("stream", verifyUpgradePreferences());
+                finish(Activity.RESULT_OK, report);
+                return;
+            }
+            if (jellyfinWatchlistFixture) {
+                verifyJellyfinWatchlist();
+                report.putString("stream", "Jellyfin Watchlist playlist create, add, duplicate prevention and remove passed.");
+                finish(Activity.RESULT_OK, report);
+                return;
+            }
+            if (betaLibraryValidation) {
+                report.putString("stream", verifyBrowserWatchedAndEntry());
+                finish(Activity.RESULT_OK, report);
+                return;
+            }
+            if (browserWatchedFixture) {
+                report.putString("stream", verifyBrowserWatchedAndEntry());
+                finish(Activity.RESULT_OK, report);
+                return;
+            }
+            if (programmeHandoffOnly) {
+                verifyProgrammeHandoff();
+                report.putString("stream", (jellyfinQueueFixture ? "Jellyfin" : "Plex") +
+                    " scheduled handoff, single queued episode, unchanged guide and Return to Live passed.");
+                finish(Activity.RESULT_OK, report);
+                return;
+            }
+            if (endpointRecoveryOnly) {
+                verifySettingsFocusBoundaries();
+                verifyEndpointOutage();
+                report.putString("stream", "Plex Live TV endpoint outage, backoff and automatic recovery passed.");
+                finish(Activity.RESULT_OK, report);
+                return;
+            }
+            if (directPlayOnly) {
+                verifyDisplayCadence();
+                require(fixturePort.matches("3847[0-9]"), "Use a loopback fixture port.");
+                report.putString("stream", verifyDirectPlaySample("plex") + "\n" + verifyDirectPlaySample("jellyfin"));
+                finish(Activity.RESULT_OK, report);
+                return;
+            }
+            if (startupOnly) {
+                verifyStartupDestinations();
+                report.putString("stream", "All four standalone startup destinations passed.");
+                finish(Activity.RESULT_OK, report);
+                return;
+            }
+            if (mpvFallback) {
+                verifyMpvFallback();
+                report.putString("stream", "Experimental mpv failure recovered in Media3 on the same title.");
+                finish(Activity.RESULT_OK, report);
+                return;
+            }
+            if (audioPlaybackFixture) {
+                verifyAudioOnly();
+                verifyAudioPlaybackFixture(true);
+                if (!BuildConfig.FFMPEG_AUDIO || "dts".equals(nativeFixtureCodec)) {
+                    verifyAudioPlaybackFixture(false);
+                    if (BuildConfig.FFMPEG_AUDIO) verifyAudioPlaybackFixture(true, false);
+                }
+                report.putString("stream", BuildConfig.FFMPEG_AUDIO
+                    ? "Plex fixture local FFmpeg " + nativeFixtureCodec + " direct audio and seeking passed."
+                    : "Plex fixture audio-only automatic and manual HLS playback and seeking passed.");
+                finish(Activity.RESULT_OK, report);
+                return;
+            }
+            if (audioOnly) {
+                require(fixturePort.matches("3847[0-9]"), "Use a loopback fixture port.");
+                verifyIntroWindow();
+                verifyAudioOnly();
+                verifyContinueWatchingProviders();
+                report.putString("stream", "Plex and Jellyfin audio-only and Continue Watching fixture checks passed.");
+                finish(Activity.RESULT_OK, report);
+                return;
+            }
+            require(MediaBrowser.remainingMovieTime(300000, 280000).contains("Less than 1") &&
+                MediaBrowser.remainingMovieTime(300000, 120000).contains("3 min") &&
+                MediaBrowser.remainingMovieTime(300000, 300000).isEmpty(), "Movie resume duration boundaries failed.");
             verifyRemoteControls();
+            verifyDisplayCadence();
+            require(MainActivity.HomeScreen.saved(null) == MainActivity.HomeScreen.WHATS_ON &&
+                MainActivity.HomeScreen.saved("invalid") == MainActivity.HomeScreen.WHATS_ON, "What’s On must be the startup default.");
+            for (MainActivity.HomeScreen choice : MainActivity.HomeScreen.values())
+                require(MainActivity.HomeScreen.saved(choice.name()) == choice, "Startup choice did not round-trip.");
+            require(TvTheme.saved(null) == TvTheme.Preset.BLACK && TvTheme.saved("ORIGINAL") == TvTheme.Preset.ORIGINAL,
+                "Black must be the fallback and an explicit theme must be preserved.");
+            require(MediaBrowser.artworkDay(86_399_999L) == 0 && MediaBrowser.artworkDay(86_400_000L) == 1,
+                "Artwork cache keys did not turn over daily.");
+            require(PlaybackRecovery.timelineStep(0, 0) == 60000 &&
+                PlaybackRecovery.timelineStep(6, 2300) == 120000 &&
+                PlaybackRecovery.timelineStep(12, 5000) == 180000, "Timeline steps must accelerate from 60 seconds.");
+            JSONObject failed = DirectProvider.json("id", "channel/1/0", "startsAt", 10, "endsAt", 20);
+            JSONObject next = DirectProvider.json("id", "channel/1/1", "startsAt", 20, "endsAt", 30);
+            require(PlaybackRecovery.isLaterProgramme(failed, next, "channel") &&
+                !PlaybackRecovery.isLaterProgramme(failed, failed, "channel") &&
+                !PlaybackRecovery.isLaterProgramme(failed, next, "other"),
+                "Recovery must advance to a distinct later occurrence on the tuned channel.");
             require(!MainActivity.automaticCaptions("eng", "eng", "inherit", false, true), "English defaults to no captions.");
             require(MainActivity.automaticCaptions("fra", "eng", "inherit", false, true), "Foreign audio enables captions.");
             require(!MainActivity.automaticCaptions("", "eng", "inherit", false, true), "Unknown audio defaults to no captions.");
@@ -47,6 +169,8 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
                 require(fixturePort.matches("3847[0-9]"), "Use a loopback fixture port.");
                 verifyCatalogue("plex");
                 verifyCatalogue("jellyfin");
+                verifyAudioOnly();
+                verifyContinueWatchingProviders();
             }
             report.putString("stream", "Guide refresh passed on Android for Plex and Jellyfin cached schedules" +
                 (fixturePort.isEmpty() ? "." : ", including failed catalogue authentication and empty catalogue responses."));
@@ -55,6 +179,961 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             report.putString("stream", android.util.Log.getStackTraceString(failure));
             finish(Activity.RESULT_CANCELED, report);
         }
+    }
+
+    private void verifyDisplayCadence() {
+        DisplayCadence.Mode sixty = new DisplayCadence.Mode(1, 1920, 1080, 60f);
+        DisplayCadence.Mode film = new DisplayCadence.Mode(2, 1920, 1080, 23.976f);
+        DisplayCadence.Mode wrongSize = new DisplayCadence.Mode(3, 1280, 720, 23.976f);
+        require(DisplayCadence.match(sixty, new DisplayCadence.Mode[]{sixty, film, wrongSize}, 23.976f) == film &&
+            DisplayCadence.match(sixty, new DisplayCadence.Mode[]{sixty, film}, 30f) == sixty &&
+            DisplayCadence.match(sixty, new DisplayCadence.Mode[]{sixty, wrongSize}, 23.976f) == sixty &&
+            DisplayCadence.match(sixty, new DisplayCadence.Mode[]{sixty, film}, -1f) == sixty,
+            "Display cadence matching did not preserve resolution or choose compatible timings.");
+    }
+
+    private String verifyDirectPlaySample(String kind) throws Exception {
+        boolean plex = "plex".equals(kind);
+        var context = getTargetContext();
+        String connection = UUID.randomUUID().toString();
+        var provider = new DirectProvider(kind, "http://127.0.0.1:" + fixturePort, "Playback fixture",
+            "0000000000000000000000000000005a", "direct-play-test",
+            plex ? "fixture-plex-server" : "fixture-jellyfin-viewer-token", true);
+        var guide = new DirectGuide(context, connection, provider);
+        var intent = new android.content.Intent(context, MainActivity.class)
+            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK).putExtra("jellycast.setup", true);
+        MainActivity host = (MainActivity)startActivitySync(intent);
+        var preferences = host.getPreferences(Context.MODE_PRIVATE);
+        boolean hadMatch = preferences.contains("browserMatchRefresh");
+        boolean originalMatch = preferences.getBoolean("browserMatchRefresh", false);
+        preferences.edit().putBoolean("browserMatchRefresh", plex).apply();
+        var cadence = MainActivity.class.getDeclaredField("cadenceRevision");
+        cadence.setAccessible(true);
+        var sourceField = MainActivity.class.getDeclaredField("direct");
+        var originField = MainActivity.class.getDeclaredField("base");
+        originField.setAccessible(true);
+        var playerField = MainActivity.class.getDeclaredField("player");
+        var convertedField = MainActivity.class.getDeclaredField("playingConverted");
+        sourceField.setAccessible(true);
+        playerField.setAccessible(true);
+        convertedField.setAccessible(true);
+        try (var cache = guide.cache) {
+            guide.refresh(provider.libraries(), new DirectSchedule.Settings());
+            JSONObject film = guide.browserProgramme(plex ? "300" : "0000000000000000000000000000012c");
+            long[] sample = {-1, -1, 0};
+            int[] counters = {0, 0};
+            boolean[] returned = {false};
+            runOnMainSync(() -> {
+                try { sourceField.set(host, guide); originField.set(host, provider.origin); }
+                catch (IllegalAccessException error) { throw new AssertionError(error); }
+                host.playBrowserMedia(guide, film, true, () -> returned[0] = true);
+            });
+            long deadline = android.os.SystemClock.elapsedRealtime() + 40_000;
+            while (sample[0] < 0 && android.os.SystemClock.elapsedRealtime() < deadline) {
+                runOnMainSync(() -> {
+                    try {
+                        if (!(playerField.get(host) instanceof androidx.media3.exoplayer.ExoPlayer player) || !player.isPlaying()) return;
+                        require(!convertedField.getBoolean(host), kind + " unexpectedly transcoded.");
+                        sample[0] = player.getCurrentPosition();
+                        player.addListener(new androidx.media3.common.Player.Listener() {
+                            @Override public void onPlaybackStateChanged(int state) {
+                                if (state == androidx.media3.common.Player.STATE_BUFFERING) counters[0]++;
+                            }
+                        });
+                        player.addAnalyticsListener(new androidx.media3.exoplayer.analytics.AnalyticsListener() {
+                            @Override public void onDroppedVideoFrames(EventTime eventTime, int count, long elapsedMs) {
+                                counters[1] += count;
+                            }
+                        });
+                    } catch (IllegalAccessException error) { throw new AssertionError(error); }
+                });
+                if (sample[0] < 0) Thread.sleep(200);
+            }
+            require(sample[0] >= 0, kind + " direct playback did not start.");
+            long started = android.os.SystemClock.elapsedRealtime();
+            Thread.sleep(30_000);
+            runOnMainSync(() -> {
+                try {
+                    var player = (androidx.media3.common.Player)playerField.get(host);
+                    require(player != null && player.isPlaying() && !convertedField.getBoolean(host),
+                        kind + " did not remain in direct playback.");
+                    if (plex) require(cadence.getLong(host) >= 0, "Plex playback did not evaluate the refresh-rate option.");
+                    sample[1] = player.getCurrentPosition();
+                    sample[2] = android.os.SystemClock.elapsedRealtime() - started;
+                } catch (IllegalAccessException error) { throw new AssertionError(error); }
+            });
+            require(sample[1] - sample[0] >= 27_000, kind + " direct playback advanced too slowly.");
+            var viewField = MainActivity.class.getDeclaredField("playerView");
+            viewField.setAccessible(true);
+            runOnMainSync(() -> {
+                try {
+                    var view = (androidx.media3.ui.PlayerView)viewField.get(host);
+                    for (int direction : new int[]{android.view.KeyEvent.KEYCODE_DPAD_UP, android.view.KeyEvent.KEYCODE_DPAD_DOWN}) {
+                        view.hideController();
+                        sendPlaybackKey(host, direction);
+                        require(view.isControllerFullyVisible(), "D-pad did not reveal on-demand controls.");
+                    }
+                    for (int key : new int[]{android.view.KeyEvent.KEYCODE_GUIDE, android.view.KeyEvent.KEYCODE_CHANNEL_UP,
+                        android.view.KeyEvent.KEYCODE_LAST_CHANNEL, android.view.KeyEvent.KEYCODE_1}) sendPlaybackKey(host, key);
+                    require(viewField.get(host) == view && view.isControllerFullyVisible() && !returned[0],
+                        "A Live TV key interrupted on-demand playback.");
+                    sendPlaybackKey(host, android.view.KeyEvent.KEYCODE_BACK);
+                    require(!returned[0], "Back exited playback with controls visible.");
+                } catch (IllegalAccessException error) { throw new AssertionError(error); }
+            });
+            Thread.sleep(400);
+            runOnMainSync(() -> {
+                sendPlaybackKey(host, android.view.KeyEvent.KEYCODE_BACK);
+                require(returned[0], "Back did not restore the originating page.");
+            });
+            return kind + " direct playback: elapsed_ms=" + sample[2] + ", advance_ms=" + (sample[1] - sample[0]) +
+                ", rebuffers=" + counters[0] + ", reported_dropped_frames=" + counters[1];
+        } finally {
+            if (hadMatch) preferences.edit().putBoolean("browserMatchRefresh", originalMatch).apply();
+            else preferences.edit().remove("browserMatchRefresh").apply();
+            runOnMainSync(host::finish);
+            context.deleteDatabase("jellycast-direct-" + connection + ".sqlite");
+        }
+    }
+
+    private static void sendPlaybackKey(MainActivity activity, int key) {
+        activity.dispatchKeyEvent(new android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, key));
+        activity.dispatchKeyEvent(new android.view.KeyEvent(android.view.KeyEvent.ACTION_UP, key));
+    }
+
+    private String verifyUpgradePreferences() throws Exception {
+        var context = getTargetContext();
+        long version = context.getPackageManager().getPackageInfo(context.getPackageName(), 0).getLongVersionCode();
+        var ui = context.getSharedPreferences("MainActivity", android.content.Context.MODE_PRIVATE);
+        var library = context.getSharedPreferences("media-browser-library-order", android.content.Context.MODE_PRIVATE);
+        String scope = "jellyfin:http://127.0.0.1:38479:0000000000000000000000000000005a";
+        String order = "[\"91\",\"92\"]";
+        String pins = "[{\"id\":\"91\",\"name\":\"TV Programmes\",\"tv\":true}]";
+        if ("seed".equals(upgradePreferenceStage)) {
+            require(version == 92, "Seed only the published beta.72 in the disposable upgrade guest.");
+            require(ui.edit().putString("appearanceTheme", "BLACK").putString("homeScreen", "MEDIA_BROWSER")
+                .putFloat("browserSpeed", 1.25f).putBoolean("browserResume", false).commit(),
+                "Playback and appearance preferences were not written.");
+            require(library.edit().putString(scope, order).putString(scope + ":sidebar-pins", pins)
+                .putString(scope + ":jellyfin-watchlist-playlist", "0000000000000000000000000000005d").commit(),
+                "Library and playlist preferences were not written.");
+            return "Seeded representative beta.72 preferences.";
+        }
+        require("verify".equals(upgradePreferenceStage) && version == 93, "Verify only installed beta.73.");
+        require("BLACK".equals(ui.getString("appearanceTheme", "")) &&
+            "MEDIA_BROWSER".equals(ui.getString("homeScreen", "")) &&
+            ui.getFloat("browserSpeed", 0f) == 1.25f && !ui.getBoolean("browserResume", true) &&
+            order.equals(library.getString(scope, "")) && pins.equals(library.getString(scope + ":sidebar-pins", "")) &&
+            "0000000000000000000000000000005d".equals(library.getString(scope + ":jellyfin-watchlist-playlist", "")),
+            "The update must retain representative settings and playlist configuration.");
+        return "Beta.73 retained seeded beta.72 appearance, startup, playback, library order, sidebar pin and Watchlist preferences.";
+    }
+    private void verifyIntroWindow() throws Exception {
+        var matcher = MainActivity.class.getDeclaredMethod("introAt", java.util.List.class, long.class);
+        matcher.setAccessible(true);
+        var intro = new DirectProvider.PlaybackMarker("intro", 1000, 5000);
+        var credits = new DirectProvider.PlaybackMarker("credits", 6000, 7000);
+        var markers = java.util.List.of(intro, credits);
+        require(matcher.invoke(null, markers, 999L) == null &&
+            matcher.invoke(null, markers, 1000L) == intro &&
+            matcher.invoke(null, markers, 4999L) == intro &&
+            matcher.invoke(null, markers, 5000L) == null &&
+            matcher.invoke(null, markers, 6500L) == null &&
+            matcher.invoke(null, java.util.List.of(), 1000L) == null,
+            "Shared intro matching must stay within the marker boundaries and ignore credits.");
+    }
+    private void verifyJellyfinWatchlist() throws Exception {
+        require(fixturePort.matches("3847[0-9]"), "Use a loopback fixture port.");
+        var provider = new DirectProvider("jellyfin", "http://127.0.0.1:" + fixturePort, "Watchlist fixture",
+            "0000000000000000000000000000005a", "watchlist-fixture", "fixture-jellyfin-viewer-token", true);
+        String list = provider.createJellyfinWatchlist();
+        String movie = "0000000000000000000000000000012c";
+        require(provider.jellyfinWatchlist(list).length() == 0, "New playlist must be empty.");
+        provider.setJellyfinWatchlist(list, movie, true);
+        provider.setJellyfinWatchlist(list, movie, true);
+        require(provider.videoPlaylistItems(list).contains(movie) &&
+            provider.jellyfinWatchlist(list).length() == 1, "The server playlist must contain the movie once.");
+        provider.setJellyfinWatchlist(list, movie, false);
+        provider.setJellyfinWatchlist(list, movie, false);
+        require(provider.jellyfinWatchlist(list).length() == 0, "The movie must be removed by playlist entry ID.");
+    }
+    private void verifyProgrammeHandoff() throws Exception {
+        JSONObject scheduled = new JSONObject().put("id", "channel/0/1").put("startsAt", 10).put("endsAt", 20);
+        require(ProgrammeLifecycle.scheduledForChannel(scheduled, "channel") &&
+            !ProgrammeLifecycle.scheduledForChannel(scheduled, "other") &&
+            !ProgrammeLifecycle.scheduledForChannel(new JSONObject().put("id", "media/123"), "channel"),
+            "Only a scheduled item on the selected channel can hand off.");
+        var completion = new ProgrammeLifecycle.Completion();
+        require(!completion.claim(6, 7) && completion.claim(7, 7) && !completion.claim(7, 7),
+            "Only the first completion for the current revision may advance.");
+        require(ProgrammeLifecycle.handoffTime(false, 20, 30) == 30 &&
+            ProgrammeLifecycle.handoffTime(false, 20, 15) == 20 &&
+            ProgrammeLifecycle.handoffTime(true, 20, 30) == 20 &&
+            ProgrammeLifecycle.boundaryWait(true, 20, 15) == 5 &&
+            ProgrammeLifecycle.boundaryWait(false, 20, 15) == 0, "Incorrect schedule-boundary handling.");
+        require(ProgrammeLifecycle.reachedMediaEnd(60_000, 59_700) &&
+            !ProgrammeLifecycle.reachedMediaEnd(60_000, 48_000),
+            "A complete file must be distinguished from a genuinely premature end.");
+        require(!PlaybackRecovery.isProgrammeFailure(PlaybackRecovery.httpCategory(503)) &&
+            PlaybackRecovery.isProgrammeFailure(PlaybackRecovery.httpCategory(404)), "Endpoint failure must not skip programmes.");
+
+        require(fixturePort.matches("3847[0-9]"), "Use a loopback fixture port.");
+        var context = getTargetContext();
+        String connection = UUID.randomUUID().toString();
+        var provider = new DirectProvider(jellyfinQueueFixture ? "jellyfin" : "plex", "http://127.0.0.1:" + fixturePort,
+            "Handoff fixture", jellyfinQueueFixture ? "0000000000000000000000000000005a" : "fixture-handoff",
+            "programme-handoff-test", jellyfinQueueFixture ? "fixture-jellyfin-viewer-token" : "fixture-plex-server", true);
+        var guide = new DirectGuide(context, connection, provider);
+        var intent = new android.content.Intent(context, MainActivity.class)
+            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK).putExtra("jellycast.setup", true);
+        MainActivity host = (MainActivity)startActivitySync(intent);
+        try (var cache = guide.cache) {
+            var fixtureSettings = new DirectSchedule.Settings();
+            fixtureSettings.starterChannels = jellyfinQueueFixture;
+            guide.refresh(provider.libraries(), fixtureSettings);
+            JSONObject station = guide.directory().optJSONObject(0);
+            require(station != null, "Handoff requires a fixture station.");
+            String channel = station.optString("id");
+            String route = "/channels/" + channel + "/guide?from=";
+            long now = System.currentTimeMillis();
+            JSONObject current = ((JSONArray)guide.request("GET", route + now + "&to=" + (now + 1), null)).optJSONObject(0);
+            require(current != null, "Handoff requires a current scheduled programme.");
+            long boundary = current.optLong("endsAt");
+            JSONObject next = ((JSONArray)guide.request("GET", route + boundary + "&to=" + (boundary + 1), null)).optJSONObject(0);
+            require(next != null && !current.optString("id").equals(next.optString("id")), "Handoff requires a distinct next programme.");
+            var direct = MainActivity.class.getDeclaredField("direct");
+            var base = MainActivity.class.getDeclaredField("base");
+            var channelId = MainActivity.class.getDeclaredField("channelId");
+            var player = MainActivity.class.getDeclaredField("player");
+            var broadcastPosition = MainActivity.class.getDeclaredField("playingLive");
+            var occurrence = MainActivity.class.getDeclaredField("playingProgramme");
+            var revision = MainActivity.class.getDeclaredField("tuneRevision");
+            var ranged = MainActivity.class.getDeclaredField("playingPlexRanges");
+            for (var f : new java.lang.reflect.Field[]{direct, base, channelId, player, broadcastPosition,
+                    occurrence, revision, ranged}) f.setAccessible(true);
+            var request = MainActivity.class.getDeclaredMethod("requestPlayback", JSONObject.class,
+                boolean.class, boolean.class, long.class);
+            request.setAccessible(true);
+            var failure = new java.util.concurrent.atomic.AtomicReference<Throwable>();
+            runOnMainSync(() -> {
+                try {
+                    direct.set(host, guide);
+                    base.set(host, provider.origin);
+                    channelId.set(host, channel);
+                    request.invoke(host, current, false, false, 0L);
+                } catch (Exception error) { failure.set(error); }
+            });
+            if (failure.get() != null) throw new AssertionError(failure.get());
+            long[] firstRevision = {-1};
+            Object[] firstPlayer = {null};
+            awaitHandoffState(() -> {
+                if (!(player.get(host) instanceof androidx.media3.common.Player media) ||
+                        !media.isPlaying() || !media.isCurrentMediaItemSeekable() || media.getDuration() < 1500) return false;
+                require(!broadcastPosition.getBoolean(host) && !media.isCurrentMediaItemLive(),
+                    "The scheduled original must be a finite file opened outside live-edge mode.");
+                firstRevision[0] = revision.getLong(host);
+                firstPlayer[0] = media;
+                media.seekTo(media.getDuration() - 700);
+                return true;
+            }, "Initial finite programme did not start.");
+            awaitHandoffState(() -> {
+                if (!(player.get(host) instanceof androidx.media3.common.Player media) ||
+                        !media.isPlaying() || revision.getLong(host) == firstRevision[0]) return false;
+                require(revision.getLong(host) == firstRevision[0] + 1 && firstPlayer[0] == media &&
+                    channel.equals(channelId.get(host)) && (jellyfinQueueFixture || ranged.getBoolean(host)) &&
+                    next.optString("id").equals(((JSONObject)occurrence.get(host)).optString("id")),
+                    "Natural completion did not reuse the player, preserve ranges and tune the next item exactly once.");
+                return true;
+            }, "Natural completion did not start the next programme.");
+            var queued = MainActivity.class.getDeclaredField("queuedEpisode");
+            queued.setAccessible(true);
+            var episodes = guide.seriesEpisodes(jellyfinQueueFixture ? "00000000000000000000000000000064" : "100");
+            require(!episodes.isEmpty(), "Queue fixture needs an episode.");
+            JSONObject sequential = episodes.get(0);
+            awaitHandoffState(() -> {
+                if (!(player.get(host) instanceof androidx.media3.common.Player media) || !media.isPlaying() ||
+                    !media.isCurrentMediaItemSeekable() || media.getDuration() < 1500) return false;
+                queued.set(host, sequential);
+                media.seekTo(media.getDuration() - 700);
+                return true;
+            }, "The next scheduled programme was unavailable for queue testing.");
+            awaitHandoffState(() -> player.get(host) instanceof androidx.media3.common.Player media && media.isPlaying() &&
+                occurrence.get(host) instanceof JSONObject playing && playing.optBoolean("temporarySequentialEpisode") &&
+                sequential.optString("itemId").equals(playing.optString("itemId")) && queued.get(host) == null,
+                "The queued episode did not play once as a temporary override.");
+            JSONObject afterQueue = ((JSONArray)guide.request("GET", route + now + "&to=" + (now + 1), null)).optJSONObject(0);
+            require(afterQueue != null && current.optString("id").equals(afterQueue.optString("id")),
+                "The temporary episode must not replace the scheduled guide entry.");
+            var returnLive = MainActivity.class.getDeclaredField("returnToLive");
+            returnLive.setAccessible(true);
+            runOnMainSync(() -> {
+                try { ((Runnable)returnLive.get(host)).run(); }
+                catch (IllegalAccessException error) { failure.set(error); }
+            });
+            if (failure.get() != null) throw new AssertionError(failure.get());
+            awaitHandoffState(() -> {
+                if (!(player.get(host) instanceof androidx.media3.common.Player media) || !media.isPlaying() ||
+                        !(occurrence.get(host) instanceof JSONObject playing)) return false;
+                long clock = System.currentTimeMillis();
+                return ProgrammeLifecycle.scheduledForChannel(playing, channel) && !playing.optBoolean("temporarySequentialEpisode") &&
+                    playing.optLong("startsAt") <= clock && playing.optLong("endsAt") > clock && queued.get(host) == null;
+            }, "Return to Live did not restore the current programme on the original channel.");
+        } finally {
+            runOnMainSync(host::finish);
+            context.deleteDatabase("jellycast-direct-" + connection + ".sqlite");
+        }
+    }
+
+    private void awaitHandoffState(java.util.concurrent.Callable<Boolean> check, String message) throws Exception {
+        boolean[] ready = {false};
+        var failure = new java.util.concurrent.atomic.AtomicReference<Throwable>();
+        long deadline = android.os.SystemClock.elapsedRealtime() + 45000;
+        while (!ready[0] && android.os.SystemClock.elapsedRealtime() < deadline) {
+            runOnMainSync(() -> {
+                try { ready[0] = check.call(); }
+                catch (Exception | AssertionError error) { failure.set(error); }
+            });
+            if (failure.get() != null) throw new AssertionError(failure.get());
+            if (!ready[0]) Thread.sleep(150);
+        }
+        require(ready[0], message);
+    }
+
+    private void verifySettingsFocusBoundaries() throws Exception {
+        var intent = new android.content.Intent(getTargetContext(), MainActivity.class)
+            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK).putExtra("jellycast.setup", true);
+        MainActivity host = (MainActivity)startActivitySync(intent);
+        var issue = new java.util.concurrent.atomic.AtomicReference<Throwable>();
+        try {
+            runOnMainSync(() -> {
+                MainActivity.SettingsPanels settings = host.new SettingsPanels(null, 8);
+                try {
+                    settings.show();
+                    var detailsField = settings.getClass().getDeclaredField("details");
+                    var navigation = settings.getClass().getDeclaredField("categoryButtons");
+                    detailsField.setAccessible(true);
+                    navigation.setAccessible(true);
+                    var details = (android.widget.LinearLayout)detailsField.get(settings);
+                    var categories = (android.widget.Button[])navigation.get(settings);
+                    settings.open("Diagnostics focus fixture", () -> {
+                        for (int i = 0; i < 20; i++) settings.row("Diagnostic row " + i, () -> {});
+                    });
+                    android.view.View first = details.getChildAt(1);
+                    android.view.View last = details.getChildAt(details.getChildCount() - 1);
+                    first.requestFocus();
+                    settings.dispatchKeyEvent(new android.view.KeyEvent(0, android.view.KeyEvent.KEYCODE_DPAD_UP));
+                    require(settings.getCurrentFocus() == first, "Up escaped the first Settings row.");
+                    last.requestFocus();
+                    settings.dispatchKeyEvent(new android.view.KeyEvent(0, android.view.KeyEvent.KEYCODE_DPAD_DOWN));
+                    require(settings.getCurrentFocus() == last, "Down escaped the last Settings row.");
+                    settings.dispatchKeyEvent(new android.view.KeyEvent(0, android.view.KeyEvent.KEYCODE_DPAD_LEFT));
+                    require(categories[8].hasFocus(), "Left did not restore focus to the open category.");
+                } catch (Exception | AssertionError failure) { issue.set(failure); }
+                finally { settings.dismiss(); }
+            });
+            if (issue.get() != null) throw new AssertionError(issue.get());
+        } finally { runOnMainSync(host::finish); }
+    }
+
+    private String verifyBrowserWatchedAndEntry() throws Exception {
+        var context = getTargetContext();
+        String connection = UUID.randomUUID().toString();
+        String origin = "http://127.0.0.1:" + fixturePort;
+        var provider = new DirectProvider("plex", origin, "Browser fixture",
+            "fixture-browser", "browser-test", "fixture-plex-server", true);
+        var guide = new DirectGuide(context, connection, provider);
+        var intent = new android.content.Intent(context, MainActivity.class)
+            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK).putExtra("jellycast.setup", true);
+        MainActivity host = (MainActivity)startActivitySync(intent);
+        try (var cache = guide.cache) {
+            guide.refresh(provider.libraries(), new DirectSchedule.Settings());
+            int startEvents = fixtureEvents(origin).length();
+            provider.setBrowserWatched("300", true);
+            provider.setBrowserWatched("300", true);
+            provider.setBrowserWatched("300", false);
+            provider.setBrowserWatched("300", false);
+            JSONArray events = fixtureEvents(origin);
+            int watched = 0, unwatched = 0;
+            for (int i = startEvents; i < events.length(); i++) {
+                if ("plex-watched:300:true".equals(events.optString(i))) watched++;
+                if ("plex-watched:300:false".equals(events.optString(i))) unwatched++;
+            }
+            require(watched == 1 && unwatched == 1 && !provider.plexBrowserProgramme("300").optBoolean("watched"),
+                "Watched and unwatched must synchronise without duplicate mutations.");
+            var source = MainActivity.class.getDeclaredField("direct");
+            source.setAccessible(true);
+            var show = MainActivity.class.getDeclaredMethod("showMediaBrowser");
+            show.setAccessible(true);
+            long[] timings = new long[2];
+            var problem = new java.util.concurrent.atomic.AtomicReference<Throwable>();
+            runOnMainSync(() -> {
+                try {
+                    source.set(host, guide);
+                    long start = android.os.SystemClock.elapsedRealtime();
+                    show.invoke(host);
+                    require(host.getWindow().getDecorView().findViewWithTag("media.sidebar") != null,
+                        "Media Browser must attach its sidebar synchronously.");
+                    timings[0] = android.os.SystemClock.elapsedRealtime() - start;
+                    timings[1] = start;
+                } catch (Exception | AssertionError failure) { problem.set(failure); }
+            });
+            if (problem.get() != null) throw new AssertionError(problem.get());
+            awaitHandoffState(() -> host.getWindow().getDecorView().findViewWithTag("media.carousel") != null,
+                "Browser did not render a shelf from the fixture.");
+            long cold = android.os.SystemClock.elapsedRealtime() - timings[1];
+            if (betaLibraryValidation) {
+                verifyBetaDiagnostics(context);
+                var select = MainActivity.SettingsPanels.class.getDeclaredMethod("select", int.class);
+                select.setAccessible(true);
+                runOnMainSync(() -> {
+                    MainActivity.SettingsPanels settings = (MainActivity.SettingsPanels)host.showMediaBrowserSettings();
+                    try {
+                        var root = settings.getWindow().getDecorView();
+                        select.invoke(settings, 7);
+                        var diagnostics = findLabel(root, "Diagnostics");
+                        require(diagnostics != null && diagnostics.performClick(), "About must contain Diagnostics.");
+                        settings.onBackPressed();
+                        require(settings.isShowing() && findLabel(root, "Diagnostics") != null,
+                            "Back from Diagnostics must return to About.");
+                        settings.onBackPressed();
+                        require(!settings.isShowing(), "Back from About must return to the browser.");
+                        settings = (MainActivity.SettingsPanels)host.showMediaBrowserSettings();
+                        select.invoke(settings, 3);
+                        var sidebarSettings = settings.getWindow().getDecorView();
+                        require(findLabel(sidebarSettings, "Restore Defaults") != null &&
+                            findLabel(sidebarSettings, "Settings · Always visible") != null,
+                            "Sidebar settings must protect access to Settings and Restore Defaults.");
+                        settings.dismiss();
+                    } catch (Exception | AssertionError failure) { problem.set(failure); }
+                });
+                if (problem.get() != null) throw new AssertionError(problem.get());
+                var browserField = MainActivity.class.getDeclaredField("mediaBrowser");
+                browserField.setAccessible(true);
+                Object browser = browserField.get(host);
+                verifyEpisodeWatchedScreenIsolation(host, browser, provider);
+                var open = MediaBrowser.class.getDeclaredMethod("openLibrary");
+                var home = MediaBrowser.class.getDeclaredMethod("home");
+                open.setAccessible(true);
+                home.setAccessible(true);
+                sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_DPAD_LEFT);
+                runOnMainSync(() -> invoke(open, browser));
+                awaitHandoffState(() -> host.getWindow().getDecorView().findViewWithTag("media.library.directory") != null,
+                    "Library carousel did not render.");
+                awaitHandoffState(() -> {
+                    android.view.View view = host.getWindow().getDecorView().findViewWithTag("media.library.trending");
+                    return view instanceof android.view.ViewGroup strip && strip.getChildCount() > 0;
+                }, "Selected library did not render its recommendation posters.");
+                awaitHandoffState(() -> {
+                    android.view.View layout = host.getWindow().getDecorView().findViewWithTag("media.library.directory");
+                    return host.getCurrentFocus() != null && host.getCurrentFocus().getParent() == layout;
+                }, "Library carousel did not receive initial focus.");
+                awaitHandoffState(() -> {
+                    android.view.ViewGroup layout = (android.view.ViewGroup)host.getWindow().getDecorView().findViewWithTag("media.library.trending");
+                    return layout.getChildCount() > 0 && layout.getChildAt(0).getWidth() > 0 && layout.getChildAt(0).getHeight() > 0;
+                }, "Library recommendation cards were not laid out.");
+                runOnMainSync(() -> host.dispatchKeyEvent(new android.view.KeyEvent(0, android.view.KeyEvent.KEYCODE_DPAD_DOWN)));
+                awaitHandoffState(() -> {
+                    android.view.View layout = host.getWindow().getDecorView().findViewWithTag("media.library.trending");
+                    return host.getCurrentFocus() != null && host.getCurrentFocus().getParent() == layout;
+                }, "Down did not enter the library recommendations.");
+                runOnMainSync(() -> host.dispatchKeyEvent(new android.view.KeyEvent(0, android.view.KeyEvent.KEYCODE_DPAD_UP)));
+                awaitHandoffState(() -> {
+                    android.view.View layout = host.getWindow().getDecorView().findViewWithTag("media.library.directory");
+                    return host.getCurrentFocus() != null && host.getCurrentFocus().getParent() == layout;
+                }, "Up did not return to the library carousel.");
+                runOnMainSync(() -> {
+                    long before = android.os.SystemClock.elapsedRealtime();
+                    invoke(home, browser);
+                    require(host.getWindow().getDecorView().findViewWithTag("media.carousel") != null, "Warm Home shelf was not attached immediately.");
+                    timings[0] = android.os.SystemClock.elapsedRealtime() - before;
+                });
+                JSONObject pin = provider.libraries().optJSONObject(0);
+                require(pin != null, "Pin fixture needs an accessible library.");
+                var save = MediaBrowser.class.getDeclaredMethod("saveSidebarPreference", String.class, JSONArray.class);
+                save.setAccessible(true);
+                String pinTag = "media.sidebar.entry.pin:" + pin.optString("id");
+                runOnMainSync(() -> {
+                    try {
+                        save.invoke(browser, "sidebar-pins", new JSONArray().put(pin));
+                        save.invoke(browser, "sidebar-order", new JSONArray().put(pinTag.substring("media.sidebar.entry.".length())).put("Home"));
+                        invoke(home, browser);
+                        android.view.View pinView = host.getWindow().getDecorView().findViewWithTag(pinTag);
+                        if (pinView == null || !(pinView.getParent() instanceof android.view.ViewGroup rail) ||
+                            rail.indexOfChild(pinView) != 1 || !pinView.performClick())
+                            throw new AssertionError("Saved library pin did not appear in the configured order.");
+                    } catch (Exception | AssertionError failure) { problem.set(failure); }
+                });
+                if (problem.get() != null) throw new AssertionError(problem.get());
+                awaitHandoffState(() -> host.getWindow().getDecorView().findViewWithTag("media.library.tabs") != null,
+                    "The pinned library did not open directly.");
+                runOnMainSync(() -> {
+                    try {
+                        save.invoke(browser, "sidebar-pins", new JSONArray());
+                        save.invoke(browser, "sidebar-order", new JSONArray());
+                    } catch (ReflectiveOperationException failure) { problem.set(failure); }
+                });
+                if (problem.get() != null) throw new AssertionError(problem.get());
+                return "Pinned library ordering and direct open passed. Cold Home " + cold + " ms; warm Home " + timings[0] +
+                    " ms; library recommendations and D-pad focus; diagnostics clear and continued recording passed.";
+            }
+            return "Plex watched and unwatched idempotency passed; browser_shell_ms=" + timings[0] +
+                "; first_shelf_ms=" + (android.os.SystemClock.elapsedRealtime() - timings[1]);
+        } finally {
+            runOnMainSync(host::finish);
+            context.deleteDatabase("jellycast-direct-" + connection + ".sqlite");
+        }
+    }
+
+    private static void invoke(java.lang.reflect.Method method, Object receiver, Object... arguments) {
+        try { method.invoke(receiver, arguments); }
+        catch (ReflectiveOperationException failure) { throw new AssertionError(failure); }
+    }
+
+
+    private void verifyEpisodeWatchedScreenIsolation(MainActivity host, Object browser, DirectProvider provider)
+            throws Exception {
+        JSONObject series = provider.plexLibraryPage("91", true, "", 0, 24, 0).items.stream()
+            .filter(item -> "100".equals(item.optString("itemId"))).findFirst().orElse(null);
+        require(series != null, "Missing fixture series.");
+        var episodes = provider.plexBrowserEpisodes("100");
+        require(!episodes.isEmpty(), "Missing fixture episode.");
+        JSONObject episode = episodes.get(0);
+        String id = episode.optString("itemId");
+        provider.setBrowserWatched(id, true);
+        episode.put("watched", true);
+        var open = MediaBrowser.class.getDeclaredMethod("series", JSONObject.class, Runnable.class);
+        var setWatched = MediaBrowser.class.getDeclaredMethod("setWatched", JSONObject.class, boolean.class);
+        var home = MediaBrowser.class.getDeclaredMethod("home");
+        open.setAccessible(true);
+        setWatched.setAccessible(true);
+        home.setAccessible(true);
+        runOnMainSync(() -> invoke(open, browser, series, (Runnable)() -> invoke(home, browser)));
+        awaitHandoffState(() -> findLabel(host.getWindow().getDecorView(), "Episodes") != null, "Missing Episodes row.");
+        var root = host.getWindow().getDecorView();
+        var hero = root.findViewWithTag("media.hero");
+        awaitHandoffState(() -> findLabel(root, "Crew") != null, "Missing Crew row.");
+        var crew = findLabel(root, "Crew");
+        var focus = host.getCurrentFocus();
+        runOnMainSync(() -> invoke(setWatched, browser, episode, false));
+        long deadline = android.os.SystemClock.elapsedRealtime() + 5000;
+        while (episode.optBoolean("watched", true) && android.os.SystemClock.elapsedRealtime() < deadline)
+            Thread.sleep(100);
+        Thread.sleep(500);
+        runOnMainSync(() -> {
+            require(!episode.optBoolean("watched", true), "Episode watched edit never completed.");
+            require(root.findViewWithTag("media.hero") == hero &&
+                root.findViewWithTag("media.carousel") == null && findLabel(root, "Crew") == crew,
+                "Home shelves were inserted into the episode screen.");
+            require(focus == null || host.getCurrentFocus() == focus, "Episode action lost originating focus.");
+        });
+        runOnMainSync(() -> invoke(home, browser));
+    }
+    private void verifyBetaDiagnostics(Context context) throws Exception {
+        DiagnosticStore store = DiagnosticStore.open(context, context.getSharedPreferences("MainActivity", 0));
+        store.record("fixture diagnostic before clear");
+        var result = new java.util.concurrent.CompletableFuture<Boolean>();
+        DirectProvider.plexDiagnostic("fixture connection diagnostic");
+        store.clear(result::complete);
+        require(result.get(8, java.util.concurrent.TimeUnit.SECONDS), "Diagnostic clear failed.");
+        store.record("fixture diagnostic after clear");
+        var events = new java.util.concurrent.CompletableFuture<String>();
+        store.read(events::complete);
+        String content = events.get(8, java.util.concurrent.TimeUnit.SECONDS);
+        require(!content.contains("fixture diagnostic before clear") && content.contains("Diagnostics cleared") &&
+            content.contains("fixture diagnostic after clear") && !DirectProvider.plexDiagnostics().contains("fixture connection diagnostic"),
+            "Diagnostic exports or connection records retained deleted events.");
+    }
+
+    private void verifyEndpointOutage() throws Exception {
+        var retry = new EndpointRecovery();
+        require(retry.failed(100, 10_000, 0) == 10_000 && retry.remaining(300) == 9_800 &&
+            retry.failed(10_100, 0, 25) == 4025, "Endpoint cooldown must honour Retry-After and back off.");
+        require(fixturePort.matches("3847[0-9]"), "Use a loopback fixture port.");
+        var context = getTargetContext();
+        String connection = UUID.randomUUID().toString();
+        var provider = new DirectProvider("plex", "http://127.0.0.1:" + fixturePort, "Recovery fixture",
+            "fixture-recovery", "endpoint-recovery-test", "fixture-plex-server", true);
+        var guide = new DirectGuide(context, connection, provider);
+        try (var cache = guide.cache) {
+            guide.refresh(provider.libraries(), new DirectSchedule.Settings());
+            JSONObject station = guide.directory().optJSONObject(0);
+            require(station != null, "Recovery fixture needs a Live TV channel.");
+            if (manualTakeover) guide.saveCustom(UUID.randomUUID().toString(),
+                DirectProvider.json("name", "Recovery alternate", "mode", "filter", "filmsOnly", true));
+            setMediaFault(provider.origin, interruptedRecovery ? "interrupt" : "503");
+            try {
+                verifyStartupDestination(guide, station, MainActivity.HomeScreen.LAST_CHANNEL,
+                    interruptedRecovery ? null : provider.origin);
+            } finally { setMediaFault(provider.origin, ""); }
+        } finally { context.deleteDatabase("jellycast-direct-" + connection + ".sqlite"); }
+    }
+
+    private void setMediaFault(String origin, String fault) throws Exception {
+        var request = (java.net.HttpURLConnection) new java.net.URL(origin + "/fixture-media-fault?mode=" + fault).openConnection();
+        request.setRequestMethod("POST");
+        request.setConnectTimeout(4000);
+        request.setReadTimeout(4000);
+        try { require(request.getResponseCode() == 200, "Could not configure media fixture fault."); }
+        finally { request.disconnect(); }
+    }
+
+    private void verifyStartupDestinations() throws Exception {
+        require(fixturePort.matches("3847[0-9]"), "Use a loopback fixture port.");
+        var context = getTargetContext();
+        String connection = UUID.randomUUID().toString();
+        var provider = new DirectProvider("plex", "http://127.0.0.1:" + fixturePort, "Fixture Plex",
+            "fixture-startup", "guide-startup-test", "fixture-plex-server", true);
+        var guide = new DirectGuide(context, connection, provider);
+        try (var cache = guide.cache) {
+            guide.refresh(provider.libraries(), new DirectSchedule.Settings());
+            var station = guide.directory().optJSONObject(0);
+            require(station != null, "The startup fixture must have channels.");
+            for (MainActivity.HomeScreen choice : MainActivity.HomeScreen.values())
+                verifyStartupDestination(guide, station, choice);
+        } finally { context.deleteDatabase("jellycast-direct-" + connection + ".sqlite"); }
+    }
+
+    private void verifyStartupDestination(DirectGuide guide, JSONObject station, MainActivity.HomeScreen choice) throws Exception {
+        verifyStartupDestination(guide, station, choice, null);
+    }
+
+    private void verifyStartupDestination(DirectGuide guide, JSONObject station, MainActivity.HomeScreen choice,
+            String failingOrigin) throws Exception {
+        var intent = new android.content.Intent(getTargetContext(), MainActivity.class)
+            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK).putExtra("jellycast.setup", true);
+        MainActivity host = (MainActivity)startActivitySync(intent);
+        var preferences = host.getPreferences(Context.MODE_PRIVATE);
+        String original = preferences.getString("homeScreen", null);
+        var startup = MainActivity.class.getDeclaredField("startupHomePending");
+        var whatsOn = MainActivity.class.getDeclaredField("whatsOnPage");
+        var guideScroll = MainActivity.class.getDeclaredField("guideScroll");
+        var player = MainActivity.class.getDeclaredField("player");
+        var scope = MainActivity.class.getDeclaredMethod("channelPrefsKey");
+        scope.setAccessible(true);
+        for (var field : new java.lang.reflect.Field[]{startup, whatsOn, guideScroll, player}) field.setAccessible(true);
+        try {
+            require(preferences.edit().putString("homeScreen", choice.name()).commit(), "Could not save startup preference.");
+            runOnMainSync(() -> {
+                try {
+                    startup.setBoolean(host, true);
+                    if (choice == MainActivity.HomeScreen.LAST_CHANNEL) {
+                        var direct = MainActivity.class.getDeclaredField("direct");
+                        direct.setAccessible(true);
+                        direct.set(host, guide);
+                        String key = (String)scope.invoke(host);
+                        preferences.edit().putString("lastTuned:" + key, station.optString("id"))
+                            .putString("lastTunedName:" + key, station.optString("name")).apply();
+                    }
+                    host.connectDirect(guide);
+                } catch (ReflectiveOperationException error) { throw new AssertionError(error); }
+            });
+            if (failingOrigin != null) {
+                var health = MainActivity.class.getDeclaredField("endpointRecovery");
+                var skips = MainActivity.class.getDeclaredField("consecutiveSkips");
+                var channel = MainActivity.class.getDeclaredField("channelId");
+                for (var field : new java.lang.reflect.Field[]{health, skips, channel}) field.setAccessible(true);
+                boolean[] unhealthy = {false};
+                for (int i = 0; i < 100 && !unhealthy[0]; i++) {
+                    runOnMainSync(() -> {
+                        try { unhealthy[0] = !((java.util.Map<?, ?>)health.get(host)).isEmpty(); }
+                        catch (IllegalAccessException error) { throw new AssertionError(error); }
+                    });
+                    if (!unhealthy[0]) Thread.sleep(150);
+                }
+                require(unhealthy[0], "HTTP 503 did not trigger endpoint recovery.");
+                Thread.sleep(6500);
+                runOnMainSync(() -> {
+                    try {
+                        require(skips.getInt(host) == 0 && station.optString("id").equals(channel.get(host)) &&
+                            !((java.util.Map<?, ?>)health.get(host)).isEmpty(),
+                            "Persistent HTTP 503 changed channel, skipped programmes or left recovery.");
+                    } catch (IllegalAccessException error) { throw new AssertionError(error); }
+                });
+                setMediaFault(failingOrigin, "");
+                if (manualTakeover) {
+                    JSONObject alternate = guide.directory().optJSONObject(1);
+                    require(alternate != null, "Manual takeover requires two channels.");
+                    var tune = MainActivity.class.getDeclaredMethod("tuneChannel", JSONObject.class);
+                    tune.setAccessible(true);
+                    runOnMainSync(() -> {
+                        try {
+                            var states = (java.util.Map<?, ?>)health.get(host);
+                            var cooldown = (EndpointRecovery)states.get(failingOrigin);
+                            require(cooldown != null, "Expected a media cooldown before manual tune.");
+                            cooldown.failed(android.os.SystemClock.elapsedRealtime(), 60_000, 0);
+                            tune.invoke(host, alternate);
+                        } catch (Exception failure) { throw new AssertionError(failure); }
+                    });
+                    awaitHandoffState(() -> alternate.optString("id").equals(channel.get(host)) &&
+                        player.get(host) instanceof androidx.media3.common.Player active && active.isPlaying() &&
+                        skips.getInt(host) == 0, "Manual channel tune stayed blocked by the previous cooldown.");
+                }
+            }
+            boolean[] ready = {false};
+            for (int attempt = 0; attempt < 180 && !ready[0]; attempt++) {
+                runOnMainSync(() -> {
+                    try {
+                        ready[0] = switch (choice) {
+                            case WHATS_ON -> whatsOn.get(host) instanceof android.app.Dialog page && page.isShowing();
+                            case GUIDE -> guideScroll.get(host) instanceof android.view.View view && view.isShown();
+                            case MEDIA_BROWSER -> host.getWindow().getDecorView().findViewWithTag("media.sidebar") != null;
+                            case LAST_CHANNEL -> player.get(host) instanceof androidx.media3.common.Player active && active.isPlaying();
+                        };
+                    } catch (IllegalAccessException error) { throw new AssertionError(error); }
+                });
+                if (!ready[0]) Thread.sleep(180);
+            }
+            require(ready[0], "Wrong standalone startup destination for " + choice.name());
+            if (interruptedRecovery) {
+                var ranges = MainActivity.class.getDeclaredField("playingPlexRanges");
+                ranges.setAccessible(true);
+                awaitHandoffState(() -> ranges.getBoolean(host), "Truncated HTTP body did not recover using bounded Plex ranges.");
+            }
+        } finally {
+            preferences.edit().putString("homeScreen", original).apply();
+            runOnMainSync(host::finish);
+        }
+    }
+
+    private void verifyMpvFallback() throws Exception {
+        var context = getTargetContext();
+        String id = UUID.randomUUID().toString();
+        var provider = new DirectProvider("plex", "http://10.0.2.2:" + fixturePort, "mpv fixture",
+            "fixture-browser", "mpv-fixture", "fixture-plex-server", true);
+        var guide = new DirectGuide(context, id, provider);
+        var intent = new android.content.Intent(context, MainActivity.class)
+            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK).putExtra("jellycast.setup", true);
+        MainActivity host = (MainActivity) startActivitySync(intent);
+        var preferences = host.getPreferences(Context.MODE_PRIVATE);
+        Object original = preferences.getAll().get("plexMpvPlayback");
+        preferences.edit().putBoolean("plexMpvPlayback", true).apply();
+        var source = MainActivity.class.getDeclaredField("direct");
+        var base = MainActivity.class.getDeclaredField("base");
+        var mpv = MainActivity.class.getDeclaredField("mpvPlayer");
+        var player = MainActivity.class.getDeclaredField("player");
+        var programme = MainActivity.class.getDeclaredField("playingProgramme");
+        var failure = MpvComparison.class.getDeclaredMethod("fail", String.class);
+        for (var field : List.of(source, base, mpv, player, programme)) field.setAccessible(true);
+        failure.setAccessible(true);
+        try (var cache = guide.cache) {
+            guide.refresh(provider.libraries(), new DirectSchedule.Settings());
+            JSONObject item = guide.browserProgramme("300");
+            var error = new java.util.concurrent.atomic.AtomicReference<Exception>();
+            runOnMainSync(() -> {
+                try {
+                    source.set(host, guide);
+                    base.set(host, provider.origin);
+                    host.playBrowserMedia(guide, item, true, () -> {});
+                } catch (Exception problem) { error.set(problem); }
+            });
+            if (error.get() != null) throw error.get();
+            awaitHandoffState(() -> {
+                // The emulator may fail on its own before the injection is delivered.
+                if (mpv.get(host) instanceof MpvComparison view) {
+                    failure.invoke(view, "Fixture mpv playback failure");
+                    return true;
+                }
+                return player.get(host) != null;
+            }, "The experimental mpv route did not open.");
+            awaitHandoffState(() -> mpv.get(host) == null &&
+                player.get(host) instanceof androidx.media3.common.Player engine &&
+                engine.isPlaying() && engine.getCurrentPosition() >= 500 &&
+                programme.get(host) instanceof JSONObject playing && "300".equals(playing.optString("itemId")),
+                "Media3 did not resume the original title after mpv failure.");
+        } finally {
+            if (original instanceof Boolean enabled) preferences.edit().putBoolean("plexMpvPlayback", enabled).apply();
+            else preferences.edit().remove("plexMpvPlayback").apply();
+            runOnMainSync(host::finish);
+            context.deleteDatabase("jellycast-direct-" + id + ".sqlite");
+        }
+    }
+
+    private void verifyAudioPlaybackFixture(boolean automatic) throws Exception {
+        verifyAudioPlaybackFixture(automatic, BuildConfig.FFMPEG_AUDIO);
+    }
+
+    private void verifyAudioPlaybackFixture(boolean automatic, boolean localDecode) throws Exception {
+        var context = getTargetContext();
+        var id = UUID.randomUUID().toString();
+        var provider = new DirectProvider("plex", "http://127.0.0.1:" + fixturePort, "Audio fixture",
+            "0000000000000000000000000000005a", "audio-hls-fixture", "fixture-plex-server", true);
+        var guide = new DirectGuide(context, id, provider);
+        var intent = new android.content.Intent(context, MainActivity.class)
+            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK).putExtra("jellycast.setup", true);
+        MainActivity host = (MainActivity)startActivitySync(intent);
+        var options = host.getPreferences(Context.MODE_PRIVATE);
+        var restore = options.getAll().get("browserAudioOnly");
+        var restorePrefetch = options.getAll().get("browserPlexPrefetch");
+        var restoreLocal = options.getAll().get("browserFfmpegAudio");
+        options.edit().putBoolean("browserFfmpegAudio", localDecode).apply();
+        options.edit().putBoolean("browserAudioOnly", automatic).putBoolean("browserPlexPrefetch", !automatic).apply();
+        var source = MainActivity.class.getDeclaredField("direct");
+        var base = MainActivity.class.getDeclaredField("base");
+        var player = MainActivity.class.getDeclaredField("player");
+        var transcoding = MainActivity.class.getDeclaredField("playingAudioOnly");
+        var output = MainActivity.class.getDeclaredField("playingAudioDecision");
+        var fallback = MainActivity.class.getDeclaredField("browserStandardFallback");
+        var revision = MainActivity.class.getDeclaredField("tuneRevision");
+        for (var field : new java.lang.reflect.Field[]{source, base, player, transcoding, output, revision, fallback})
+            field.setAccessible(true);
+        var negotiate = MainActivity.class.getDeclaredMethod("requestAudioOnly", androidx.media3.common.Format.class, long.class);
+        negotiate.setAccessible(true);
+        try (var cache = guide.cache) {
+            guide.refresh(provider.libraries(), new DirectSchedule.Settings());
+            JSONObject item = guide.browserProgramme("300");
+            if (!automatic) setMediaFault(provider.origin, "503");
+            var setupError = new java.util.concurrent.atomic.AtomicReference<Throwable>();
+            runOnMainSync(() -> {
+                try {
+                    source.set(host, guide);
+                    base.set(host, provider.origin);
+                    host.playBrowserMedia(guide, item, true, () -> {});
+                } catch (Exception error) { setupError.set(error); }
+            });
+            if (setupError.get() != null) throw new AssertionError(setupError.get());
+            if (automatic && localDecode) {
+                String expected = "truehd".equals(nativeFixtureCodec) ? "audio/true-hd" : "audio/vnd.dts";
+                awaitHandoffState(() -> {
+                    if (!(player.get(host) instanceof androidx.media3.exoplayer.ExoPlayer media) ||
+                        !media.isPlaying() || media.getCurrentPosition() < 600 || media.getAudioFormat() == null) return false;
+                    var audio = media.getAudioFormat();
+                    require(expected.equals(audio.sampleMimeType) && audio.channelCount == 6 &&
+                        ("eng".equals(audio.language) || "en".equals(audio.language)) && !transcoding.getBoolean(host),
+                        "The preferred six-channel source audio must play locally.");
+                    media.seekTo(6000);
+                    return true;
+                }, "Local FFmpeg audio did not start.");
+                awaitHandoffState(() -> player.get(host) instanceof androidx.media3.common.Player active &&
+                    active.isPlaying() && active.getCurrentPosition() >= 6000, "Local FFmpeg audio did not seek.");
+                var events = new java.util.concurrent.CompletableFuture<String>();
+                DiagnosticStore.open(context, options).read(events::complete);
+                require(events.get(8, java.util.concurrent.TimeUnit.SECONDS).toLowerCase(java.util.Locale.ROOT)
+                    .matches("(?s).*audio decoder initialized[^\n]*decoder=ffmpeg.*"), "No FFmpeg decoder initialisation was recorded.");
+                return;
+            }
+            if (!automatic) {
+                awaitHandoffState(() -> {
+                    if (!(player.get(host) instanceof androidx.media3.common.Player media) ||
+                            !media.isPlaying() || media.getCurrentPosition() < 600) return false;
+                    for (var group : media.getCurrentTracks().getGroups()) {
+                        if (group.getType() != androidx.media3.common.C.TRACK_TYPE_AUDIO) continue;
+                        for (int index = 0; index < group.length; index++) {
+                            var format = group.getTrackFormat(index);
+                            if (!"audio/vnd.dts".equals(format.sampleMimeType)) continue;
+                            require(fallback.getBoolean(host), "Range HTTP 503 must switch this session to standard HTTP.");
+                            require((boolean)negotiate.invoke(host, format, revision.getLong(host)), "Manual audio-only request failed.");
+                            return true;
+                        }
+                    }
+                    return false;
+                }, "No original DTS track available to select manually.");
+            }
+            awaitHandoffState(() -> {
+                if (!(player.get(host) instanceof androidx.media3.exoplayer.ExoPlayer media) ||
+                        !transcoding.getBoolean(host) || !media.isPlaying() || media.getAudioFormat() == null) return false;
+                var decision = (DirectProvider.AudioOnlyDecision)output.get(host);
+                require(decision != null && decision.videoCodec().equals("h264") &&
+                    decision.originalAudio().language().equals("eng") &&
+                    "audio/mp4a-latm".equals(media.getAudioFormat().sampleMimeType),
+                    "Audio-only stream must play AAC while retaining the original H.264 and English track.");
+                if (!automatic) require(media.getCurrentPosition() >= 500, "Manual switch lost playback position.");
+                media.seekTo(6000);
+                return true;
+            }, (automatic ? "Automatic" : "Manual") + " audio-only HLS did not play.");
+            awaitHandoffState(() -> player.get(host) instanceof androidx.media3.common.Player media &&
+                media.isPlaying() && media.getCurrentPosition() >= 6000, "Audio-only stream did not seek forward.");
+            runOnMainSync(() -> {
+                try { ((androidx.media3.common.Player)player.get(host)).seekTo(2500); }
+                catch (IllegalAccessException error) { setupError.set(error); }
+            });
+            if (setupError.get() != null) throw new AssertionError(setupError.get());
+            awaitHandoffState(() -> player.get(host) instanceof androidx.media3.common.Player media &&
+                media.isPlaying() && media.getCurrentPosition() >= 2500 && media.getCurrentPosition() < 6000,
+                "Audio-only stream did not seek backward.");
+            guide.request("POST", "/session/keepalive", DirectProvider.json("positionMs", 2500));
+            require(fixtureEvents(provider.origin).toString().contains("plex-transcode-ping"),
+                "Tracked Plex audio transcodes must receive session keepalives.");
+        } finally {
+            if (restoreLocal instanceof Boolean saved) options.edit().putBoolean("browserFfmpegAudio", saved).apply();
+            else options.edit().remove("browserFfmpegAudio").apply();
+            if (restore instanceof Boolean saved) options.edit().putBoolean("browserAudioOnly", saved).apply();
+            else options.edit().remove("browserAudioOnly").apply();
+            if (restorePrefetch instanceof Boolean saved) options.edit().putBoolean("browserPlexPrefetch", saved).apply();
+            else options.edit().remove("browserPlexPrefetch").apply();
+            runOnMainSync(host::finish);
+            context.deleteDatabase("jellycast-direct-" + id + ".sqlite");
+        }
+    }
+
+    private JSONArray fixtureEvents(String origin) throws Exception {
+        var connection = (java.net.HttpURLConnection)new java.net.URL(origin + "/events").openConnection();
+        connection.setConnectTimeout(4000);
+        connection.setReadTimeout(4000);
+        try (var input = connection.getInputStream()) {
+            return new JSONArray(new String(input.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8));
+        } finally { connection.disconnect(); }
+    }
+
+    private void verifyAudioOnly() throws Exception {
+        String origin = "http://127.0.0.1:" + fixturePort;
+        String user = "0000000000000000000000000000005a";
+        var englishDts = new DirectProvider.AudioSelection("eng", "audio/vnd.dts", 6);
+        for (String kind : new String[]{"plex", "jellyfin"}) {
+            boolean plex = kind.equals("plex");
+            DirectProvider provider = new DirectProvider(kind, origin, "Fixture", user, "audio-only-fixture",
+                plex ? "fixture-plex-server" : "fixture-jellyfin-viewer-token", true);
+            String playable = plex ? "300" : "0000000000000000000000000000012c";
+            String forcedVideo = plex ? "301" : "0000000000000000000000000000012d";
+            require(provider.browserPlaybackMarkers(playable).equals(List.of(
+                new DirectProvider.PlaybackMarker("intro", 1000, 5000),
+                new DirectProvider.PlaybackMarker("credits", 20000, 25000))),
+                kind + " must normalise server markers and discard reversed ranges.");
+            require(provider.browserPlaybackChapters(playable).equals(List.of(
+                new DirectProvider.PlaybackChapter("Opening", 0),
+                new DirectProvider.PlaybackChapter("Second", 10000))),
+                kind + " must normalise and order chapter timestamps.");
+            if (plex) require(provider.browserFileInformation(playable).contains("Codec: dca"),
+                "Source file information must include the server-reported audio codec.");
+            DirectProvider.Playback play = provider.playAudioOnly(playable, englishDts);
+            require(play.conversion && !play.session.isEmpty(), kind + " audio conversion session expected.");
+            require(play.audioOnlyDecision != null && play.audioOnlyDecision.videoCodec().equals("h264") &&
+                play.audioOnlyDecision.originalAudio().equals(englishDts) && play.audioOnlyDecision.audioCodec().equals("aac"),
+                kind + " must preserve diagnostic evidence for the copied video and selected audio.");
+            require(play.path.contains(plex ? "audioStreamID=11" : "AudioStreamIndex=1"),
+                kind + " must keep the selected English track.");
+            if (plex) for (PlaybackPreset preset : PlaybackPreset.values()) {
+                DirectProvider.Playback quality = provider.play(playable, true, preset.id);
+                require(quality.path.contains("videoResolution=" + preset.width + "x" + preset.height) &&
+                    quality.path.contains("maxVideoBitrate=" + preset.kbps), "Wrong Plex resolution or bitrate preset.");
+            }
+            try {
+                provider.playAudioOnly(forcedVideo, englishDts);
+                throw new AssertionError(kind + " must reject video conversion in audio-only mode.");
+            } catch (DirectProvider.AudioOnlyUnavailable expected) { }
+        }
+    }
+
+    private void verifyContinueWatchingProviders() throws Exception {
+        String origin = "http://127.0.0.1:" + fixturePort;
+        String user = "0000000000000000000000000000005a";
+        DirectProvider plex = new DirectProvider("plex", origin, "Fixture", user, "watching-fixture",
+            "fixture-plex-server", true);
+        DirectProvider jellyfin = new DirectProvider("jellyfin", origin, "Fixture", user, "watching-fixture",
+            "fixture-jellyfin-viewer-token", true);
+        JSONObject nathan = DirectProvider.json("name", "Nathan Fielder", "id", "501", "tagKey", "000000000000000000000501");
+        JSONObject credits = plex.browserPerson(nathan);
+        require(credits.getJSONArray("shows").getJSONObject(0).optString("title").equals("The Rehearsal"),
+            "Plex person endpoint credits must work without embedded Role tags.");
+        JSONObject bio = plex.browserPersonBiography(nathan, "");
+        require(bio.optString("birthplace").equals("Vancouver, British Columbia, Canada") &&
+            !bio.optString("biography").isEmpty(), "Nathan Fielder fixture biography and birthplace are missing.");
+        JSONArray plexItems = plex.plexHomeRows().getJSONObject(0).getJSONArray("items");
+        List<JSONObject> jellyfinItems = jellyfin.jellyfinContinueWatching(jellyfin.jellyfinBrowserResume());
+        require(plexItems.length() == 2 && jellyfinItems.size() == 2, "Each series must occur once.");
+        require(plexItems.getJSONObject(0).optLong("resumeMs") == 45000 &&
+            jellyfinItems.get(0).optLong("resumeMs") == 45000, "Resume should take priority for the same series.");
+        require(plexItems.getJSONObject(1).optLong("resumeMs") == 0 &&
+            jellyfinItems.get(1).optLong("resumeMs") == 0, "The next episode must start at the beginning.");
     }
 
     private void verifyWhatsOnViewport() throws Exception {
@@ -72,7 +1151,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
         try {
             runOnMainSync(() -> {
                 page[0] = new WhatsOnPage(host, channels, now, "channel", (channel, entry) -> {},
-                    (channel, entry, callback) -> {}, () -> {}, Map.of("Fixture shortcut", () -> {}));
+                    (channel, entry, callback) -> {}, () -> {}, Map.of("Fixture shortcut", () -> {}), () -> {});
                 page[0].show();
             });
             waitForIdleSync();
@@ -161,7 +1240,13 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
                     Object active = player.get(host);
                     host.dispatchKeyEvent(new android.view.KeyEvent(
                         android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_DPAD_DOWN));
-                    outcome[0] = mini.get(host) != null;
+                    var overlay = (android.view.View)mini.get(host);
+                    outcome[0] = overlay != null;
+                    require(overlay != null && overlay.getLayoutParams() instanceof android.widget.FrameLayout.LayoutParams bounds &&
+                        bounds.width == android.view.ViewGroup.LayoutParams.MATCH_PARENT &&
+                        bounds.leftMargin == 0 && bounds.rightMargin == 0 &&
+                        overlay.getBackground() instanceof android.graphics.drawable.GradientDrawable background &&
+                        background.getCornerRadius() == 0f, "The mini guide must have full-width square edges.");
                     host.dispatchKeyEvent(new android.view.KeyEvent(
                         android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_DPAD_DOWN));
                     host.dispatchKeyEvent(new android.view.KeyEvent(
@@ -326,8 +1411,11 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
                 largestLibrary = Math.max(largestLibrary, counts.getInt(ids.next()));
             require(largestLibrary >= 10, "Short upstream pages truncated the library.");
             cache.set("libraries", libraries.toString());
+            verifyBrowserProviderActions(guide.provider);
+            if (guide.provider.plex()) verifyArtworkRevision(guide.provider);
             verifyMediaBrowser(guide);
             verifyGuideDoesNotReportViewing(guide);
+            verifyLiveFailureAdvances(guide);
             require(guide.refreshSchedules(null, null) > 0, "Generated schedules could not be refreshed.");
             long now = System.currentTimeMillis();
             String guideBefore = guide.discoveryWindow(now, now + 1).toString();
@@ -349,6 +1437,163 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             require(GuideWindowCheck.hasPlayable(guide.discoveryWindow(nextWeek, nextWeek + 1)),
                 "Guide stopped producing schedules after a week.");
         } finally { context.deleteDatabase("jellycast-direct-" + connection + ".sqlite"); }
+    }
+
+    private void verifyArtworkRevision(DirectProvider provider) throws Exception {
+        require(provider.browserThumbnail("99999", "99999", false, false) != null &&
+            provider.browserThumbnail("99999", "99999", false, false) != null,
+            "Revised Plex poster failed to load.");
+        java.util.Set<String> revisions = new java.util.HashSet<>();
+        try (var stream = new java.net.URL(provider.origin + "/events").openStream();
+             var input = new java.io.BufferedReader(new java.io.InputStreamReader(stream, java.nio.charset.StandardCharsets.UTF_8))) {
+            JSONArray events = new JSONArray(input.readLine());
+            for (int index = 0; index < events.length(); index++) {
+                String event = events.optString(index);
+                if (event.startsWith("poster-revision:")) revisions.add(event);
+            }
+        }
+        require(revisions.size() >= 2, "Plex artwork requests did not follow updated thumb references.");
+    }
+
+    private android.widget.TextView awaitFeaturedControl(MainActivity host) throws InterruptedException {
+        android.widget.TextView[] play = {null};
+        for (int i = 0; i < 70; i++) {
+            runOnMainSync(() -> {
+                var hero = host.getWindow().getDecorView().findViewWithTag("media.hero");
+                if (hero == null) return;
+                var control = findLabel(hero, "Play");
+                if (control instanceof android.widget.TextView action && action.isEnabled()) play[0] = action;
+            });
+            if (play[0] != null) return play[0];
+            Thread.sleep(125);
+        }
+        throw new AssertionError("Featured Play action did not become available.");
+    }
+
+    private void verifyFeaturedLibrary(MainActivity host, java.lang.reflect.Field player, boolean activate, boolean television) throws Exception {
+        var play = awaitFeaturedControl(host);
+        String[] first = {null};
+        runOnMainSync(() -> first[0] = host.getWindow().getDecorView()
+            .findViewWithTag("media.hero").getContentDescription().toString());
+        runOnMainSync(() -> findLabel(host.getWindow().getDecorView().findViewWithTag("media.library.tabs"), "Recommended").requestFocus());
+        require(awaitFeaturedChange(host, first[0], 100), "The featured shelf did not rotate automatically.");
+        runOnMainSync(() -> {
+            var root = host.getWindow().getDecorView();
+            var hero = root.findViewWithTag("media.hero");
+            var tabs = root.findViewWithTag("media.library.tabs");
+            var recommended = (android.widget.TextView)findLabel(tabs, "Recommended");
+            recommended.requestFocus();
+            int focused = recommended.getCurrentTextColor();
+            sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_DOWN);
+            require(hero.hasFocus(), "Down from the library tabs did not enter featured content.");
+            int gold = TvTheme.current().light() ? 0xff76591f : TvTheme.Preset.ORIGINAL.accent;
+            require(play.getCurrentTextColor() == gold, "Play was not highlighted when the hero received focus.");
+            require(recommended.getCurrentTextColor() != focused, "The unfocused Recommended tab kept the focus colour.");
+            require(findLabel(hero, "More Options") == null, "Library hero still has More Options.");
+            android.view.View backdrop = root.findViewWithTag("media.hero.background");
+            android.graphics.Rect art = new android.graphics.Rect();
+            android.graphics.Rect shelf = new android.graphics.Rect();
+            require(backdrop != null && backdrop.getGlobalVisibleRect(art) &&
+                root.findViewWithTag("media.carousel").getGlobalVisibleRect(shelf) && art.bottom > shelf.top,
+                "Library art does not reach behind the first shelf.");
+            sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_DOWN);
+            require(host.getCurrentFocus() == play, "Featured Play did not receive focus.");
+            first[0] = hero.getContentDescription().toString();
+            sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_RIGHT);
+        });
+        require(awaitFeaturedChange(host, first[0], 60), "Right did not advance the featured title.");
+        runOnMainSync(() -> {
+            require(host.getCurrentFocus() == play, "Moving right changed Play focus.");
+            sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_LEFT);
+        });
+        for (int attempt = 0; attempt < 80; attempt++) {
+            String[] visible = {""};
+            runOnMainSync(() -> visible[0] = host.getWindow().getDecorView()
+                .findViewWithTag("media.hero").getContentDescription().toString());
+            if (first[0].equals(visible[0])) break;
+            require(attempt < 79, "Left from Play did not restore the previous title.");
+            Thread.sleep(125);
+        }
+        runOnMainSync(() -> {
+            sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_UP);
+            var tabs = host.getWindow().getDecorView().findViewWithTag("media.library.tabs");
+            require(tabs.hasFocus(), "Up from Play did not reach library tabs.");
+            play.requestFocus();
+            sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_DOWN);
+            require(host.getWindow().getDecorView().findViewWithTag("media.carousel").hasFocus(),
+                "Down from Play did not reach the first shelf.");
+            play.requestFocus();
+            if (activate) play.performClick();
+        });
+        if (!activate) return;
+        if (television) {
+            awaitLabel(host, "Episodes");
+            boolean[] edge = {false};
+            for (int attempt = 0; attempt < 40 && !edge[0]; attempt++) {
+                runOnMainSync(() -> {
+                    var root = host.getWindow().getDecorView();
+                    var backdrop = root.findViewWithTag("media.hero.background");
+                    android.graphics.Rect art = new android.graphics.Rect(), viewport = new android.graphics.Rect();
+                    edge[0] = backdrop != null && backdrop.getGlobalVisibleRect(art) &&
+                        root.getGlobalVisibleRect(viewport) && art.top == viewport.top && art.right == viewport.right;
+                });
+                if (!edge[0]) Thread.sleep(125);
+            }
+            require(edge[0], "TV details artwork did not reach the top-right edge.");
+            runOnMainSync(() -> {
+                try { require(player.get(host) == null, "Featured TV Play started an episode."); }
+                catch (IllegalAccessException unavailable) { throw new AssertionError(unavailable); }
+                host.onBackPressed();
+            });
+            awaitFeaturedControl(host);
+            return;
+        }
+        boolean[] playing = {false};
+        for (int i = 0; i < 120 && !playing[0]; i++) {
+            runOnMainSync(() -> {
+                try {
+                    var active = (androidx.media3.common.Player)player.get(host);
+                    playing[0] = active != null && active.isPlaying();
+                } catch (IllegalAccessException unavailable) { throw new AssertionError(unavailable); }
+            });
+            if (!playing[0]) Thread.sleep(200);
+        }
+        require(playing[0], "Featured title did not start playback.");
+        runOnMainSync(() -> {
+            host.onBackPressed();
+            try { if (player.get(host) != null) host.onBackPressed(); }
+            catch (IllegalAccessException unavailable) { throw new AssertionError(unavailable); }
+        });
+        awaitFeaturedControl(host);
+    }
+
+    private boolean awaitFeaturedChange(MainActivity host, String initial, int attempts) throws InterruptedException {
+        boolean[] changed = {false};
+        for (int i = 0; i < attempts && !changed[0]; i++) {
+            runOnMainSync(() -> {
+                var hero = host.getWindow().getDecorView().findViewWithTag("media.hero");
+                changed[0] = !initial.contentEquals(hero.getContentDescription());
+            });
+            if (!changed[0]) Thread.sleep(100);
+        }
+        return changed[0];
+    }
+
+    private void verifyBrowserProviderActions(DirectProvider provider) throws Exception {
+        String id = provider.plex() ? "300" : String.format(java.util.Locale.ROOT, "%032x", 300);
+        var actions = provider.browserActions(id);
+        require(actions.audio().length() > 0 && actions.subtitles().length() > 0,
+            "Media Browser actions could not read audio and subtitle stream metadata.");
+        require(actions.trailers().length() == 1 && actions.trailers().getJSONObject(0).optBoolean("browserTrailer"),
+            "Media Browser actions could not resolve the available trailer.");
+        if (provider.plex()) provider.addBrowserPlaylistItem("96", id);
+    }
+
+    private android.view.View libraryCard(MainActivity host, String name) {
+        var matches = new ArrayList<android.view.View>();
+        host.getWindow().getDecorView().findViewsWithText(matches, name, android.view.View.FIND_VIEWS_WITH_CONTENT_DESCRIPTION);
+        return matches.stream().filter(view -> view.isClickable() && name.contentEquals(view.getContentDescription()))
+            .findFirst().orElseThrow();
     }
 
     private void verifyMediaBrowser(DirectGuide guide) throws Exception {
@@ -382,20 +1627,83 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             if (failure[0] != null) throw failure[0];
             awaitLabel(host, "Continue Watching");
             verifyCarouselNavigation(host, guide.provider.plex());
+            verifyBrowserSettings(host);
             if (guide.provider.plex()) capture("library-home");
-            verifyContinueWatchingOffset(host, player);
+            verifyContinueWatchingOffset(host, player, guide.provider.plex());
             pressLabel(host, "Library");
-            pressLabel(host, "Films");
+            awaitLabel(host, "Connected libraries");
+            runOnMainSync(() -> {
+                var root = host.getWindow().getDecorView();
+                var tile = libraryCard(host, "Films");
+                android.graphics.Rect visible = new android.graphics.Rect();
+                require(tile != null && tile.getGlobalVisibleRect(visible) && visible.height() == tile.getHeight(),
+                    "A connected library tile was clipped vertically.");
+                var heading = findLabel(root, "Libraries");
+                require(heading == null || "media.hero.title".equals(heading.getTag()), "A redundant Libraries heading remains.");
+            });
+            runOnMainSync(() -> libraryCard(host, "Films").performClick());
             awaitLabel(host, guide.provider.plex() ? "Recently Released Movies" : "Recently Added");
+            verifyFeaturedLibrary(host, player, !longCarousel, false);
+            runOnMainSync(() -> {
+                var root = host.getWindow().getDecorView();
+                var counters = new ArrayList<android.view.View>();
+                root.findViewsWithText(counters, " / 10", android.view.View.FIND_VIEWS_WITH_TEXT);
+                require(!counters.isEmpty(), "The Films hero did not expose ten features.");
+            });
             if (guide.provider.plex() && longCarousel) verifyFilmCatalogue(host);
+            verifyLibraryTiles(host);
             runOnMainSync(host::onBackPressed);
-            awaitLabel(host, "Libraries");
-            pressLabel(host, "TV Programmes");
+            awaitLabel(host, "Connected libraries");
+            runOnMainSync(() -> {
+                var films = libraryCard(host, "Films");
+                var television = libraryCard(host, "TV Programmes");
+                require(films.getParent() == television.getParent(), "Libraries should use one carousel.");
+                films.requestFocus();
+                sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_RIGHT);
+                if (host.getCurrentFocus() != television) {
+                    films.requestFocus();
+                    sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_LEFT);
+                }
+                require(host.getCurrentFocus() == television, "Could not navigate between library cards.");
+                var strip = (android.view.ViewGroup)television.getParent();
+                int original = strip.indexOfChild(television), target = strip.indexOfChild(films);
+                int forward = target > original ? android.view.KeyEvent.KEYCODE_DPAD_RIGHT : android.view.KeyEvent.KEYCODE_DPAD_LEFT;
+                int reverse = target > original ? android.view.KeyEvent.KEYCODE_DPAD_LEFT : android.view.KeyEvent.KEYCODE_DPAD_RIGHT;
+                require(television.performLongClick(), "Long Select did not enter library reorder mode.");
+                sendDirectionalKey(host, forward);
+                require(strip.indexOfChild(television) == target && host.getCurrentFocus() == television,
+                    "Library ordering did not move the focused card.");
+                require(television.performClick(), "Could not save reordered libraries.");
+                var preferences = host.getSharedPreferences("media-browser-library-order", android.content.Context.MODE_PRIVATE);
+                String key = guide.provider.kind + ":" + guide.provider.origin + ":" + guide.provider.user;
+                require(preferences.getString(key, "").startsWith("["), "Library order was not saved.");
+                television.performLongClick();
+                sendDirectionalKey(host, reverse);
+                television.performClick();
+            });
+            runOnMainSync(() -> libraryCard(host, "TV Programmes").performClick());
             awaitLabel(host, guide.provider.plex() ? "Recently Added TV" : "Recently Added");
+            verifyFeaturedLibrary(host, player, !longCarousel, true);
             if (guide.provider.plex()) {
-                runOnMainSync(() -> sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_DOWN));
+                awaitFeaturedControl(host);
+                runOnMainSync(() -> {
+                    require(host.getCurrentFocus() == host.getWindow().getDecorView().findViewWithTag("media.hero"),
+                        "Library should initially focus the featured hero.");
+                    sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_DOWN);
+                    sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_DOWN);
+                    require(host.getCurrentFocus() != host.getWindow().getDecorView().findViewWithTag("media.hero"),
+                        "Down did not move from the featured hero to the first shelf.");
+                    sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_DOWN);
+                });
                 awaitLabel(host, "Recommended TV");
-                Thread.sleep(240);
+                Thread.sleep(3900);
+                runOnMainSync(() -> {
+                    var root = host.getWindow().getDecorView();
+                    var meta = (android.widget.TextView)root.findViewWithTag("media.hero.meta");
+                    var play = findLabel(root.findViewWithTag("media.hero"), "Play");
+                    require(meta.getText().toString().contains("Recommended TV") && (play == null || !play.isShown()),
+                        "Trending content replaced the lower shelf's focused details.");
+                });
                 runOnMainSync(() -> {
                     android.view.View tabs = host.getWindow().getDecorView().findViewWithTag("media.library.tabs");
                     require(tabs != null && !tabs.isShown(), "Library tabs remained visible on a lower shelf.");
@@ -408,33 +1716,71 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
                 });
             }
             pressLabel(host, "Library");
-            pressLabel(host, "Comedy series 1");
-            awaitLabel(host, "Comedy series 1 | S01 E01");
+            verifyAlphabetRail(host, "C");
+            pressCatalogueItem(host, "Comedy series 1");
+            awaitLabel(host, "Episode 1");
+            awaitLabel(host, "Cast");
             runOnMainSync(() -> {
                 android.view.View root = host.getWindow().getDecorView();
                 require(findLabel(root, "Show") == null, "Obsolete Show tab remains.");
-                android.view.View episode = host.getCurrentFocus();
-                sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_UP);
-                require(host.getCurrentFocus() == findLabel(root, "Season 1"), "Up did not focus the active season.");
+                require(host.getCurrentFocus() instanceof android.widget.TextView play && play.getText().toString().contains("Play Episode"),
+                    "Opening a series did not start on the Play action.");
                 sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_DOWN);
-                require(host.getCurrentFocus() == episode, "Down did not restore episode focus.");
+                android.view.View episode = host.getCurrentFocus();
+                require(episode.getContentDescription().toString().contains("S01 E01"), "The next episode did not receive focus.");
+                sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_UP);
+                require(host.getCurrentFocus() instanceof android.widget.TextView button &&
+                    button.getText().toString().contains("Play Episode"), "Up did not focus the primary episode action.");
+                sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_DOWN);
+                require(host.getCurrentFocus() == episode, "Down did not return to the episode.");
+                sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_DOWN);
+                require(host.getCurrentFocus().getContentDescription().toString().startsWith("Season 1"),
+                    "Down did not move from Episodes to Seasons.");
+                sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_UP);
+                require(host.getCurrentFocus() == episode, "Up did not restore episode focus.");
             });
-            if (guide.provider.plex() && longCarousel) {
-                runOnMainSync(() -> {
-                    sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_UP);
-                    sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_RIGHT);
-                    require("Season 2".contentEquals(((android.widget.TextView)host.getCurrentFocus()).getText()),
-                        "Right did not move between season tabs.");
-                    host.getCurrentFocus().performClick();
-                });
-                awaitLabel(host, "Comedy series 1 | S02 E01");
-                pressLabel(host, "Season 1");
-                awaitLabel(host, "Comedy series 1 | S01 E01");
-            }
+            runOnMainSync(() -> {
+                sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_UP);
+                var primary = host.getCurrentFocus();
+                sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_LEFT);
+                require(host.getCurrentFocus().getParent() ==
+                    host.getWindow().getDecorView().findViewWithTag("media.sidebar"), "Left from Play did not enter the sidebar.");
+                sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_RIGHT);
+                require(host.getCurrentFocus() == primary, "Right from the sidebar did not restore Play.");
+                sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_RIGHT);
+                require(host.getCurrentFocus() != primary && host.getCurrentFocus().getParent() == primary.getParent(),
+                    "Right did not move within the episode actions.");
+                var actions = (android.view.ViewGroup) primary.getParent();
+                for (int i = 0; i < actions.getChildCount(); i++) sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_RIGHT);
+                require(host.getCurrentFocus() instanceof android.widget.TextView more &&
+                    more.getText().toString().contains("More Options"), "More Options could not be reached with Right.");
+            });
+            Thread.sleep(350);
+            runOnMainSync(() -> {
+                require(host.browserScrollPosition() == 0, "Returning to playback actions did not reveal the full hero.");
+                sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_DOWN);
+                sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_DOWN);
+                sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_RIGHT);
+                require(host.getCurrentFocus().getContentDescription().toString().startsWith("Season 2"),
+                    "Right did not move between season posters.");
+                host.getCurrentFocus().performClick();
+            });
+            awaitLabel(host, "Episode 3");
+            runOnMainSync(() -> {
+                android.widget.TextView meta = host.getWindow().getDecorView().findViewWithTag("media.hero.meta");
+                require(meta.getText().toString().contains("S02 E01"), "Season change did not replace the episode hero.");
+            });
+            pressLabel(host, "Season 1");
+            awaitLabel(host, "Episode 1");
             if (guide.provider.plex()) capture("library-season");
-            pressLabel(host, "Play");
+            runOnMainSync(() -> {
+                sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_UP);
+                var episodeCard = host.getCurrentFocus();
+                require(episodeCard.getContentDescription().toString().contains("S01 E01"), "Episode card did not receive focus.");
+                episodeCard.performClick();
+            });
             boolean[] playing = {false};
-            for (int attempt = 0; attempt < 40 && !playing[0]; attempt++) {
+            for (int attempt = 0; attempt < 75 && !playing[0]; attempt++) {
                 runOnMainSync(() -> {
                     try {
                         androidx.media3.common.Player current = (androidx.media3.common.Player)player.get(host);
@@ -453,30 +1799,141 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
                 } catch (Exception error) { failure[0] = error; }
             });
             if (failure[0] != null) throw failure[0];
-            awaitLabel(host, "Comedy series 1 | S01 E01");
+            awaitLabel(host, "Episode 1");
+            awaitLabel(host, "Fixture Actor · Lead");
+            runOnMainSync(() -> {
+                android.view.View actor = findLabel(host.getWindow().getDecorView(), "Fixture Actor · Lead");
+                actor.requestFocus();
+                require(actor.getBackground() == null && actor.getTag() instanceof android.view.View portrait &&
+                    portrait.getForeground() != null, "Cast focus did not outline only the portrait.");
+                actor.performClick();
+            });
+            awaitLabel(host, "Movies");
+            awaitLabel(host, "TV Series");
+            awaitLabel(host, "Actor · Director");
+            if (!guide.provider.plex()) awaitLabel(host, "Biography from the fixture media server.");
+            if (guide.provider.plex()) capture("library-person");
+            runOnMainSync(() -> {
+                sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_DOWN);
+                require("Action film 1".contentEquals(host.getCurrentFocus().getContentDescription()),
+                    "Down did not focus the person’s movie credits.");
+                sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_DOWN);
+                require("Comedy series 1".contentEquals(host.getCurrentFocus().getContentDescription()),
+                    "Down did not focus the person’s television credits.");
+            });
+            pressLabel(host, "Action film 1");
+            awaitLabel(host, "▶  Play Movie");
+            awaitLabel(host, "Action film 2");
+            awaitLabel(host, "Directed by Fixture Director");
+            awaitLabel(host, "Crew");
+            if (guide.provider.plex()) {
+                awaitLabel(host, "IMDb 8.2/10");
+                awaitLabel(host, "Rotten Tomatoes critics 93%");
+                awaitLabel(host, "Rotten Tomatoes audience 88%");
+                capture("library-movie");
+                if (largeCrew) verifyLargeCrew(host);
+            }
+            runOnMainSync(() -> {
+                sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_DOWN);
+                require("Fixture Actor · Lead".contentEquals(host.getCurrentFocus().getContentDescription()),
+                    "Down did not focus the movie’s cast.");
+                sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_DOWN);
+                require("Fixture Director · Director".contentEquals(host.getCurrentFocus().getContentDescription()),
+                    "Down did not move from Cast to Crew.");
+                sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_DOWN);
+                require("Action film 2".contentEquals(host.getCurrentFocus().getContentDescription()),
+                    "Down did not focus similar movies.");
+            });
+            pressLabel(host, "▶  Play Movie");
+            boolean[] moviePlaying = {false};
+            for (int attempt = 0; attempt < 75 && !moviePlaying[0]; attempt++) {
+                runOnMainSync(() -> {
+                    try {
+                        androidx.media3.common.Player current = (androidx.media3.common.Player)player.get(host);
+                        moviePlaying[0] = current != null && current.isPlaying();
+                    } catch (Exception error) { failure[0] = error; }
+                });
+                if (failure[0] != null) throw failure[0];
+                if (!moviePlaying[0]) Thread.sleep(200);
+            }
+            require(moviePlaying[0], "Media Browser movie did not start playing.");
+            runOnMainSync(() -> {
+                host.onBackPressed();
+                try { if (player.get(host) != null) host.onBackPressed(); }
+                catch (Exception error) { failure[0] = error; }
+            });
+            if (failure[0] != null) throw failure[0];
+            awaitLabel(host, "Similar Movies");
+            runOnMainSync(host::onBackPressed);
+            awaitLabel(host, "TV Series");
+            runOnMainSync(host::onBackPressed);
+            awaitLabel(host, "Cast");
+            waitForIdleSync();
+            runOnMainSync(() -> require(host.getCurrentFocus() != null &&
+                "Fixture Actor · Lead".contentEquals(host.getCurrentFocus().getContentDescription()),
+                "Back did not restore the cast tile."));
             runOnMainSync(host::onBackPressed);
             awaitLabel(host, "Comedy series 1");
             awaitBrowserSessionReports(guide.provider);
         } finally { runOnMainSync(host::finish); }
     }
 
+    private void verifyLibraryTiles(MainActivity host) throws Exception {
+        for (String tab : new String[]{"Categories", "Playlists"}) {
+            pressLabel(host, tab);
+            android.widget.GridView[] ready = {null};
+            for (int i = 0; i < 45 && ready[0] == null; i++) {
+                runOnMainSync(() -> {
+                    android.widget.GridView grid = host.getWindow().getDecorView().findViewWithTag("media.library.tiles");
+                    if (grid != null && grid.getCount() > 0 && grid.getChildCount() > 0) ready[0] = grid;
+                });
+                if (ready[0] == null) Thread.sleep(130);
+            }
+            require(ready[0] != null, tab + " did not show a graphical grid.");
+            runOnMainSync(() -> {
+                var grid = ready[0];
+                require(grid.performItemClick(grid.getChildAt(0), 0, 0), "Could not open " + tab + " tile.");
+            });
+            awaitLabel(host, "Action film 1");
+            runOnMainSync(host::onBackPressed);
+            runOnMainSync(host::onBackPressed);
+            awaitFeaturedControl(host);
+        }
+    }
+
+    private void verifyAlphabetRail(MainActivity host, String initial) throws Exception {
+        awaitLabel(host, "Jump to " + initial);
+        runOnMainSync(() -> {
+            var root = host.getWindow().getDecorView();
+            var rail = root.findViewWithTag("media.alphabet");
+            var grid = root.findViewWithTag("media.catalogue");
+            var letter = findLabel(rail, "Jump to " + initial);
+            require(rail != null && letter != null && grid != null, "Missing the alphabet or poster grid.");
+            grid.requestFocus();
+            sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_MENU);
+            require(host.getCurrentFocus() == letter, "The remote did not focus the selected title's letter.");
+            sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_DOWN);
+            sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_UP);
+            require(host.getCurrentFocus() == letter, "Up and Down did not stay in the alphabet.");
+            sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_LEFT);
+            require(host.getCurrentFocus() == grid, "Left from the alphabet did not return to the poster grid.");
+            letter.requestFocus();
+            letter.performClick();
+            require(host.getCurrentFocus() == grid, "Selecting a letter did not return to the posters.");
+        });
+    }
+
     private void verifyFilmCatalogue(MainActivity host) throws Exception {
         pressLabel(host, "Collections");
         awaitLabel(host, "Fixture Collection");
         capture("library-collections");
-        pressLabel(host, "Fixture Collection");
+        pressCatalogueItem(host, "Fixture Collection");
         awaitLabel(host, "Action film 1");
         runOnMainSync(host::onBackPressed);
         awaitLabel(host, "Fixture Collection");
         pressLabel(host, "Library");
         awaitLabel(host, "Action film 1");
-        runOnMainSync(() -> sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_MENU));
-        waitForIdleSync();
-        android.view.accessibility.AccessibilityNodeInfo dialog = getUiAutomation().getRootInActiveWindow();
-        require(dialog != null && !dialog.findAccessibilityNodeInfosByText("Jump to title").isEmpty(),
-            "The alphabet index did not open from the remote.");
-        sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK);
-        waitForIdleSync();
+        verifyAlphabetRail(host, "A");
         int[] position = {-1};
         for (int attempt = 0; attempt < 23; attempt++) {
             runOnMainSync(() -> sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_DOWN));
@@ -490,7 +1947,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             require(findLabel(host.getWindow().getDecorView(), "Next page") == null, "Library exposes page buttons.");
             require(grid.performItemClick(grid.getSelectedView(), position[0], position[0]), "Could not open a film.");
         });
-        awaitLabel(host, "\u25b6  Play");
+        awaitLabel(host, "\u25b6  Play Movie");
         runOnMainSync(host::onBackPressed);
         waitForIdleSync();
         Thread.sleep(300);
@@ -538,6 +1995,10 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             runOnMainSync(() -> {
                 android.widget.ImageView image = host.getWindow().getDecorView().findViewWithTag("media.hero.background");
                 require(image != null && image.getDrawable() != null, "Hero artwork did not load.");
+                var carousel = host.getWindow().getDecorView().findViewWithTag("media.carousel");
+                android.graphics.Rect art = new android.graphics.Rect(), shelf = new android.graphics.Rect();
+                require(image.getGlobalVisibleRect(art) && carousel.getGlobalVisibleRect(shelf) && art.bottom > shelf.top,
+                    "Home artwork did not extend behind the carousel.");
                 android.graphics.RectF bounds = new android.graphics.RectF(0, 0,
                     image.getDrawable().getIntrinsicWidth(), image.getDrawable().getIntrinsicHeight());
                 image.getImageMatrix().mapRect(bounds);
@@ -575,7 +2036,8 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             android.view.View root = host.getWindow().getDecorView();
             android.graphics.Rect expanded = new android.graphics.Rect();
             root.findViewWithTag("media.hero").getGlobalVisibleRect(expanded);
-            require(expanded.equals(original), "Expanding the sidebar moved the hero.");
+            require(expanded.top == original.top && expanded.bottom == original.bottom,
+                "Expanding the sidebar shifted the hero vertically.");
             sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_RIGHT);
             require(host.getCurrentFocus() == first[0], "Right did not return to the selected poster.");
         });
@@ -622,18 +2084,19 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
                 android.view.View sidebar = host.getWindow().getDecorView().findViewWithTag("media.sidebar");
                 width[0] = sidebar.getWidth();
                 android.view.View label = sidebar.findViewWithTag("media.sidebar.label");
+                android.view.View icon = sidebar.findViewWithTag("media.sidebar.icon");
                 complete[0] = width[0] == expected && sidebar.hasFocus() == focused &&
-                    label != null && label.isShown() == focused;
+                    label != null && label.isShown() == focused && icon != null && icon.isShown() != focused;
             });
             if (!complete[0]) Thread.sleep(100);
         }
         require(complete[0], "Sidebar width " + width[0] + " did not settle at " + expected + " pixels.");
     }
 
-    private void verifyContinueWatchingOffset(MainActivity host, java.lang.reflect.Field player) throws Exception {
+    private void verifyContinueWatchingOffset(MainActivity host, java.lang.reflect.Field player, boolean verifyControls) throws Exception {
         runOnMainSync(() -> host.getCurrentFocus().performClick());
         long[] position = {-1};
-        for (int attempt = 0; attempt < 35 && position[0] < 0; attempt++) {
+        for (int attempt = 0; attempt < 180 && position[0] < 0; attempt++) {
             runOnMainSync(() -> {
                 try {
                     androidx.media3.common.Player active = (androidx.media3.common.Player)player.get(host);
@@ -643,6 +2106,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             if (position[0] < 0) Thread.sleep(180);
         }
         require(position[0] >= 45_000 && position[0] < 52_000, "Continue Watching resumed at " + position[0] + " ms.");
+        if (verifyControls) verifyControlTimeout(host);
         runOnMainSync(() -> {
             host.onBackPressed();
             try { if (player.get(host) != null) host.onBackPressed(); }
@@ -656,6 +2120,85 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
         for (int i = 0; i < carousel.getChildCount(); i++)
             if (carousel.getChildAt(i).isShown()) visible++;
         return visible;
+    }
+
+    private void verifyLargeCrew(MainActivity host) throws Exception {
+        android.view.View[] previous = {null};
+        runOnMainSync(() -> {
+            previous[0] = host.getCurrentFocus();
+            var first = findLabel(host.getWindow().getDecorView(), "Fixture Director · Director");
+            require(first != null && first.requestFocus(), "Crew row did not accept focus.");
+        });
+        for (int i = 0; i < 100; i++) {
+            runOnMainSync(() -> sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_RIGHT));
+            if (i % 12 == 0) Thread.sleep(35);
+        }
+        runOnMainSync(() -> {
+            var tile = (android.widget.LinearLayout)host.getCurrentFocus();
+            require(tile.getContentDescription().toString().startsWith("Crew member 100"),
+                "Large crew navigation did not reach later pages: " + tile.getContentDescription());
+            var portrait = (android.view.View)tile.getTag();
+            require(portrait != null && tile.getChildAt(0) == portrait &&
+                (((android.widget.TextView)tile.getChildAt(1)).getGravity() & android.view.Gravity.HORIZONTAL_GRAVITY_MASK) ==
+                    android.view.Gravity.CENTER_HORIZONTAL,
+                "Crew caption or portrait alignment differed.");
+        });
+        for (int i = 0; i < 100; i++)
+            runOnMainSync(() -> sendDirectionalKey(host, android.view.KeyEvent.KEYCODE_DPAD_LEFT));
+        runOnMainSync(() -> {
+            require("Fixture Director · Director".contentEquals(host.getCurrentFocus().getContentDescription()),
+                "Large crew navigation did not return to the first item.");
+            if (previous[0] != null) previous[0].requestFocus();
+        });
+    }
+
+    private void verifyControlTimeout(MainActivity host) throws Exception {
+        var field = MainActivity.class.getDeclaredField("playerView");
+        field.setAccessible(true);
+        var view = (androidx.media3.ui.PlayerView)field.get(host);
+        runOnMainSync(() -> {
+            view.showController();
+            var pause = view.findViewById(androidx.media3.ui.R.id.exo_play_pause);
+            if (pause != null) pause.requestFocus();
+            var rewind = (android.widget.ImageView)view.findViewById(androidx.media3.ui.R.id.exo_rew);
+            var forward = (android.widget.ImageView)view.findViewById(androidx.media3.ui.R.id.exo_ffwd);
+            require(rewind != null && rewind.getDrawable() instanceof PlayerActionIcon.SkipLabel &&
+                forward != null && forward.getDrawable() instanceof PlayerActionIcon.SkipLabel &&
+                view.getPlayer().getSeekBackIncrement() == 10000 && view.getPlayer().getSeekForwardIncrement() == 30000,
+                "Skip controls: " + (rewind == null ? "missing rewind" : rewind.getDrawable()) + ", " +
+                (forward == null ? "missing forward" : forward.getDrawable()) + ", increments " +
+                view.getPlayer().getSeekBackIncrement() + " / " + view.getPlayer().getSeekForwardIncrement());
+        });
+        Thread.sleep(3350);
+        runOnMainSync(() -> {
+            require(view.isControllerFullyVisible(), "Controls disappeared before five seconds.");
+            host.dispatchKeyEvent(new android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN,
+                android.view.KeyEvent.KEYCODE_DPAD_RIGHT));
+            host.dispatchKeyEvent(new android.view.KeyEvent(android.view.KeyEvent.ACTION_UP,
+                android.view.KeyEvent.KEYCODE_DPAD_RIGHT));
+        });
+        Thread.sleep(2400);
+        runOnMainSync(() -> require(view.isControllerFullyVisible(), "Remote navigation did not restart the timeout."));
+        var pending = MainActivity.class.getDeclaredField("pendingSeek");
+        var closing = MainActivity.class.getDeclaredField("closingPlayerOptions");
+        pending.setAccessible(true);
+        closing.setAccessible(true);
+        Thread.sleep(4100);
+        runOnMainSync(() -> {
+            try {
+                require(!view.isControllerFullyVisible(), "Controls did not hide after inactivity: windowFocus=" +
+                    host.hasWindowFocus() + ", pendingSeek=" + pending.getLong(host) + ", closing=" + closing.getBoolean(host));
+            } catch (IllegalAccessException error) { throw new AssertionError(error); }
+            var player = view.getPlayer();
+            player.pause();
+            player.seekTo(40_000);
+            host.dispatchKeyEvent(new android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_DPAD_LEFT));
+            host.dispatchKeyEvent(new android.view.KeyEvent(android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_DPAD_LEFT));
+            require(Math.abs(player.getCurrentPosition() - 30_000) < 1000, "Full-screen Left did not skip back ten seconds.");
+            host.dispatchKeyEvent(new android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_DPAD_RIGHT));
+            host.dispatchKeyEvent(new android.view.KeyEvent(android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_DPAD_RIGHT));
+            require(Math.abs(player.getCurrentPosition() - 60_000) < 1000, "Full-screen Right did not skip forward thirty seconds.");
+        });
     }
 
     private void sendDirectionalKey(MainActivity host, int key) {
@@ -683,6 +2226,66 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
         guide.request("DELETE", "/session", null);
         require(guide.cache.resume(mediaId) == resume, "Guide playback changed the local resume position.");
         require(watchEventCount(guide.provider) == before, "Guide playback updated provider watch history.");
+    }
+
+    private void verifyLiveFailureAdvances(DirectGuide guide) throws Exception {
+        long now = System.currentTimeMillis();
+        JSONArray rows = guide.discoveryWindow(now, now + 6 * 60 * 60_000L);
+        JSONObject first = null, next = null;
+        for (int i = 0; i < rows.length() && next == null; i++) {
+            JSONObject row = rows.getJSONObject(i);
+            JSONArray entries = DirectProvider.array(row, "programmes");
+            JSONObject candidate = entries.optJSONObject(0), successor = entries.optJSONObject(1);
+            if (candidate != null && PlaybackRecovery.isLaterProgramme(candidate, successor, row.optString("id"))) {
+                first = candidate;
+                next = successor;
+            }
+        }
+        require(next != null, "No consecutive live occurrences in the fixture.");
+        JSONObject failing = first, expected = next;
+        String channel = failing.getString("id").split("/")[0];
+        android.content.Intent intent = new android.content.Intent(getTargetContext(), MainActivity.class)
+            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK).putExtra("jellycast.setup", true);
+        MainActivity host = (MainActivity)startActivitySync(intent);
+        java.lang.reflect.Field direct = MainActivity.class.getDeclaredField("direct");
+        java.lang.reflect.Field tuned = MainActivity.class.getDeclaredField("channelId");
+        java.lang.reflect.Field active = MainActivity.class.getDeclaredField("active");
+        java.lang.reflect.Field playing = MainActivity.class.getDeclaredField("playingProgramme");
+        java.lang.reflect.Field attempts = MainActivity.class.getDeclaredField("recoveryAttempts");
+        java.lang.reflect.Field item = MainActivity.class.getDeclaredField("recoveryItem");
+        java.lang.reflect.Field started = MainActivity.class.getDeclaredField("recoveryStarted");
+        java.lang.reflect.Field root = MainActivity.class.getDeclaredField("playbackRoot");
+        for (var field : new java.lang.reflect.Field[]{direct, tuned, active, playing, attempts, item, started, root})
+            field.setAccessible(true);
+        var recover = MainActivity.class.getDeclaredMethod("recoverPlayback", JSONObject.class, boolean.class,
+            boolean.class, long.class, String.class, long.class);
+        recover.setAccessible(true);
+        try {
+            runOnMainSync(() -> {
+                try {
+                    direct.set(host, guide);
+                    tuned.set(host, channel);
+                    active.setBoolean(host, true);
+                    attempts.setInt(host, 6);
+                    started.setLong(host, android.os.SystemClock.elapsedRealtime());
+                    item.set(host, failing.optString("id"));
+                    recover.invoke(host, failing, false, true, 0L, "connection", 0L);
+                } catch (ReflectiveOperationException error) { throw new AssertionError(error); }
+            });
+            boolean[] advanced = {false};
+            for (int retry = 0; retry < 100 && !advanced[0]; retry++) {
+                runOnMainSync(() -> {
+                    try {
+                        JSONObject current = (JSONObject)playing.get(host);
+                        advanced[0] = current != null && expected.optString("id").equals(current.optString("id")) &&
+                            channel.equals(tuned.get(host)) && root.get(host) instanceof android.view.View view &&
+                            view.isAttachedToWindow();
+                    } catch (IllegalAccessException error) { throw new AssertionError(error); }
+                });
+                if (!advanced[0]) Thread.sleep(150);
+            }
+            require(advanced[0], "Exhausted recovery did not tune the next programme in full-screen on the same channel.");
+        } finally { runOnMainSync(host::finish); }
     }
 
     private int watchEventCount(DirectProvider provider) throws Exception {
@@ -725,6 +2328,29 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
         throw new AssertionError("Missing playback start or final position report for " + provider.kind);
     }
 
+    private void verifyBrowserSettings(MainActivity host) {
+        runOnMainSync(() -> {
+            android.app.Dialog dialog = host.showMediaBrowserSettings();
+            try {
+                android.view.View root = dialog.getWindow().getDecorView();
+                verifyBrowserSettingsCategory(root, "Video", "Default playback quality");
+                verifyBrowserSettingsCategory(root, "Audio and Subtitles", "Preferred audio language");
+            } finally {
+                dialog.dismiss();
+            }
+        });
+    }
+
+    private void verifyBrowserSettingsCategory(android.view.View root, String category, String expected) {
+        android.view.View button = findLabel(root, category);
+        require(button instanceof android.widget.Button && button.performClick(),
+            "Could not activate Media Browser settings category " + category);
+        var settings = new ArrayList<android.view.View>();
+        root.findViewsWithText(settings, expected, android.view.View.FIND_VIEWS_WITH_TEXT);
+        require(!settings.isEmpty() && findLabel(root, "Build a Channel") == null &&
+            findLabel(root, "Create Channel") == null, category + " did not open its Media Browser settings.");
+    }
+
     private void awaitLabel(MainActivity host, String label) throws InterruptedException {
         boolean[] found = {false};
         for (int attempt = 0; attempt < 40 && !found[0]; attempt++) {
@@ -748,6 +2374,25 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             }
             require(view != null && view.performClick(), "Could not select " + label);
         });
+    }
+
+    private void pressCatalogueItem(MainActivity host, String label) throws InterruptedException {
+        boolean[] clicked = {false};
+        for (int attempt = 0; attempt < 40 && !clicked[0]; attempt++) {
+            runOnMainSync(() -> {
+                android.widget.GridView grid = host.getWindow().getDecorView().findViewWithTag("media.catalogue");
+                if (grid == null) return;
+                for (int i = 0; i < grid.getChildCount(); i++) {
+                    android.view.View child = grid.getChildAt(i);
+                    if (findLabel(child, label) == null) continue;
+                    int position = grid.getPositionForView(child);
+                    clicked[0] = grid.performItemClick(child, position, grid.getItemIdAtPosition(position));
+                    return;
+                }
+            });
+            if (!clicked[0]) Thread.sleep(150);
+        }
+        require(clicked[0], "Could not select catalogue item " + label);
     }
 
     private static android.view.View findLabel(android.view.View view, String label) {

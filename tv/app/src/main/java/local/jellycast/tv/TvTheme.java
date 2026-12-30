@@ -49,7 +49,7 @@ final class TvTheme {
         boolean light() { return this == WHITE || this == LIGHT_BLUE; }
     }
 
-    private static Preset selected = Preset.ORIGINAL;
+    private static Preset selected = Preset.BLACK;
 
     static Preset current() { return selected; }
 
@@ -57,13 +57,14 @@ final class TvTheme {
         if (name != null) {
             for (Preset value : Preset.values()) if (value.name().equals(name)) return value;
         }
-        return Preset.ORIGINAL;
+        return Preset.BLACK;
     }
 
     static void apply(Preset preset) { selected = preset; }
 
     static int tint(int color, int alpha) { return (color & 0x00ffffff) | (alpha << 24); }
     static int background() { return selected.background; }
+    static int guideBackground() { return selected == Preset.BLACK ? 0xff101114 : background(); }
     static int surface() { return selected.surface; }
     static int tile() { return selected.tile; }
     static int selection() { return selected.selected; }
@@ -124,7 +125,55 @@ final class TvTheme {
     static AlertDialog.Builder dialog(Context context) {
         int theme = selected == Preset.DARK_GREEN ? R.style.ChannelCastDialogGreen :
             selected.light() ? R.style.ChannelCastDialogLight : R.style.ChannelCastDialogDark;
-        return new AlertDialog.Builder(context, theme);
+        return new AlertDialog.Builder(context, theme) {
+            @Override public AlertDialog create() {
+                AlertDialog dialog = super.create();
+                styleDialog(dialog);
+                styleAlertContent(dialog);
+                return dialog;
+            }
+        };
+    }
+
+    static void styleDialog(android.app.Dialog dialog) {
+        android.view.Window window = dialog.getWindow();
+        if (window == null) return;
+        Context context = window.getContext();
+        window.setBackgroundDrawable(panel(context, surface(), tile(), 12));
+        window.addFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+        window.setDimAmount(0.65f);
+    }
+
+    private static void styleAlertContent(AlertDialog dialog) {
+        android.view.View decor = dialog.getWindow().getDecorView();
+        decor.addOnAttachStateChangeListener(new android.view.View.OnAttachStateChangeListener() {
+            @Override public void onViewAttachedToWindow(android.view.View view) {
+                view.post(() -> styleDialogViews(view));
+            }
+            @Override public void onViewDetachedFromWindow(android.view.View view) { }
+        });
+    }
+
+    private static void styleDialogViews(android.view.View view) {
+        if (view instanceof android.widget.Button button) {
+            int gold = selected.light() ? 0xff76591f : Preset.ORIGINAL.accent;
+            android.graphics.drawable.StateListDrawable focus = new android.graphics.drawable.StateListDrawable();
+            focus.addState(new int[]{android.R.attr.state_focused}, panel(button.getContext(), tile(), gold, 6));
+            focus.addState(new int[0], panel(button.getContext(), surface(), 0, 6));
+            button.setBackground(focus);
+            button.setTextColor(new android.content.res.ColorStateList(
+                new int[][]{new int[]{android.R.attr.state_focused}, new int[0]}, new int[]{gold, primary()}));
+            button.setAllCaps(false);
+        } else if (view instanceof TextView text) {
+            text.setTextColor(primary());
+            if (text instanceof android.widget.EditText input) input.setHintTextColor(secondary());
+        } else if (view instanceof android.widget.ListView list) {
+            int gold = selected.light() ? 0xff76591f : Preset.ORIGINAL.accent;
+            list.setSelector(panel(list.getContext(), tile(), gold, 6));
+            return;
+        }
+        if (view instanceof android.view.ViewGroup group)
+            for (int i = 0; i < group.getChildCount(); i++) styleDialogViews(group.getChildAt(i));
     }
 
     private TvTheme() {}

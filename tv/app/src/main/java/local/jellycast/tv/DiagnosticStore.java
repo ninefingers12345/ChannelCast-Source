@@ -54,6 +54,34 @@ final class DiagnosticStore extends SQLiteOpenHelper {
         }));
     }
 
+    void count(Callback<Long> callback) {
+        worker.execute(() -> {
+            long[] count = {-1};
+            access(db -> count[0] = android.database.DatabaseUtils.queryNumEntries(db, "events"));
+            callback.accept(count[0]);
+        });
+    }
+
+    void clear(Callback<Boolean> callback) {
+        worker.execute(() -> {
+            boolean[] cleared = {false};
+            access(db -> {
+                db.beginTransaction();
+                try {
+                    db.delete("events", null, null);
+                    insert(db, System.currentTimeMillis(), "Diagnostics cleared; version=" +
+                        BuildConfig.VERSION_NAME + " build=" + BuildConfig.VERSION_CODE);
+                    db.setTransactionSuccessful();
+                } finally {
+                    db.endTransaction();
+                }
+                DirectProvider.clearPlexDiagnostics();
+                cleared[0] = true;
+            });
+            callback.accept(cleared[0]);
+        });
+    }
+
     void read(Callback<String> callback) {
         worker.execute(() -> {
             StringBuilder events = new StringBuilder();

@@ -2,7 +2,7 @@ plugins { id 'com.android.application' }
 
 def sharedAuth = tasks.register('syncPlexCode', Sync) {
     from('../app/src/main/java/local/jellycast/tv') {
-        include 'DirectProvider.java', 'DirectSchedule.java', 'ServerAddress.java', 'PlaybackRecovery.java'
+        include 'DirectProvider.java', 'DirectSchedule.java', 'ServerAddress.java', 'PlaybackRecovery.java', 'PlaybackPreset.java'
     }
     into(layout.buildDirectory.dir('generated/plexAuth/local/jellycast/tv'))
 }

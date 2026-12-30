@@ -120,23 +120,54 @@ final class DirectSetup {
             "Preparing your programme guide");
     }
 
-    void plex() {
+    void plex() { plex(plexFixture == null); }
+
+    private void plex(boolean scan) {
         linkingAccount = null;
         activity.screen("Connect to Plex", this::welcome);
-        activity.heading("Use a phone or computer to link this TV to your Plex account.", TvTheme.DESCRIPTION, TvTheme.secondary());
-        activity.button("Get a new code", this::plex).requestFocus();
-        activity.load(() -> plexStage("pin_generation", () -> DirectProvider.plexPin(device,plexFixture)), result -> {
+        activity.heading(scan ? "Scan with your phone, then approve ChannelCast on Plex." :
+            "Open plex.tv/link on a phone or computer and enter the code.", TvTheme.DESCRIPTION, TvTheme.secondary());
+        activity.button("Get a new code", () -> plex(scan)).requestFocus();
+        activity.button(scan ? "Use a manual code" : "Scan a QR code", () -> plex(!scan));
+        activity.load(() -> plexStage("pin_generation", () -> DirectProvider.plexPin(device, plexFixture, scan)), result -> {
             JSONObject pin = (JSONObject)result;
             long id = pin.optLong("id");
-            String code = DirectProvider.field(pin,"code");
-            if (id <= 0 || !code.matches("[A-Za-z0-9]{4}")) {
-                activity.message("Plex did not return an activation code.");
+            String code = DirectProvider.field(pin, "code");
+            if (id <= 0 || !code.matches(scan ? "[A-Za-z0-9_-]{4,256}" : "[A-Za-z0-9]{4}")) {
+                activity.message("Plex did not return a valid activation code.");
                 return;
             }
-            activity.heading("Go to plex.tv/link", TvTheme.TITLE, TvTheme.primary());
-            activity.heading(code, TvTheme.HEADING, TvTheme.accent());
-            long expires = android.os.SystemClock.elapsedRealtime() + Math.max(1, Math.min(1800, pin.optLong("expiresIn", 150))) * 1000;
+            if (scan) {
+                String url = "https://app.plex.tv/auth#?clientID=" + android.net.Uri.encode(device) +
+                    "&code=" + android.net.Uri.encode(code) + "&context%5Bdevice%5D%5Bproduct%5D=ChannelCast";
+                showPlexQr(url);
+            } else {
+                activity.heading(code, TvTheme.HEADING, TvTheme.accent());
+            }
+            long expires = android.os.SystemClock.elapsedRealtime() +
+                Math.max(1, Math.min(1800, pin.optLong("expiresIn", 150))) * 1000;
             pollPlex(id, activity.screenGeneration(), expires);
+        });
+    }
+
+    private void showPlexQr(String url) {
+        activity.load(() -> {
+            var qr = new com.google.zxing.qrcode.QRCodeWriter().encode(url, com.google.zxing.BarcodeFormat.QR_CODE, 360, 360);
+            int width = qr.getWidth(), height = qr.getHeight();
+            int[] pixels = new int[width * height];
+            for (int y = 0; y < height; y++)
+                for (int x = 0; x < width; x++)
+                    pixels[y * width + x] = qr.get(x, y) ? android.graphics.Color.BLACK : android.graphics.Color.WHITE;
+            return android.graphics.Bitmap.createBitmap(pixels, width, height, android.graphics.Bitmap.Config.ARGB_8888);
+        }, result -> {
+            android.widget.ImageView image = new android.widget.ImageView(activity);
+            image.setContentDescription("Plex sign-in QR code");
+            image.setImageBitmap((android.graphics.Bitmap)result);
+            int size = Math.round(185 * activity.getResources().getDisplayMetrics().density);
+            var box = new android.widget.LinearLayout.LayoutParams(size, size);
+            box.topMargin = Math.round(16 * activity.getResources().getDisplayMetrics().density);
+            image.setLayoutParams(box);
+            activity.addSetupControl(image);
         });
     }
 
@@ -300,6 +331,20 @@ final class DirectSetup {
                 failingOrigin).provider;
         }
         return null;
+    }
+
+    String browserPlexAccount(DirectGuide guide) {
+        return guide.provider.plex() ? plexAccount(guide.connection).read("https://plex.tv") : null;
+    }
+
+    boolean browserHasPlexWatchlist(DirectGuide guide) {
+        return guide.provider.plex() && plexAccount(guide.connection).read("https://plex.tv") != null;
+    }
+
+    void setBrowserPlexWatchlist(DirectGuide guide, String item, boolean add) throws Exception {
+        String account = plexAccount(guide.connection).read("https://plex.tv");
+        if (account == null) throw new IllegalStateException("Reconnect your Plex account to use Watchlist.");
+        guide.provider.setBrowserWatchlist(item, account, add);
     }
 
     private void checkSavedPlex(DirectGuide guide) {

@@ -1,9 +1,13 @@
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { once } from 'node:events';
+import { join } from 'node:path';
 
 const port = Number(process.env.JELLYCAST_DIRECT_FIXTURE_PORT ?? 38476);
 const media = await readFile(process.argv[2] ?? 'builds/epg-back-long.mp4');
+const audioHls = process.env.CHANCAST_AUDIO_HLS_FIXTURE;
+const durationOverride = Number(process.env.CHANCAST_FIXTURE_MEDIA_DURATION_MS || 0);
+if (!Number.isSafeInteger(durationOverride) || durationOverride < 0) throw new Error("Invalid fixture media duration.");
 const poster = process.env.JELLYCAST_FIXTURE_POSTER ? await readFile(process.env.JELLYCAST_FIXTURE_POSTER) : null;
 const episodeStill = process.env.JELLYCAST_FIXTURE_EPISODE_STILL
     ? await readFile(process.env.JELLYCAST_FIXTURE_EPISODE_STILL) : null;
@@ -18,15 +22,28 @@ const series = Array.from({ length:4 }, (_, i) => ({
 }));
 const episodes = series.flatMap((show,i) => Array.from({length:process.env.CHANNELCAST_FIXTURE_UNEVEN ? 3 + i : 3}, (_,j) => ({
     Id:id(200+i*10+j), Name:'Episode ' + (j+1), Type:'Episode', SeriesId:show.Id, SeriesName:show.Name,
-    ParentIndexNumber:1, IndexNumber:j+1, RunTimeTicks:600_000 * 10000,
+    ParentIndexNumber:i === 0 && j === 2 ? 2 : 1,
+    IndexNumber:i === 0 && j === 2 ? 1 : j+1, RunTimeTicks:(durationOverride || 600_000) * 10000,
     DateCreated:new Date(Date.now() - (i === 0 && j === 0 ? 1 : 120) * 86400000).toISOString(),
 })));
 const movies = Array.from({length:process.env.JELLYCAST_FIXTURE_GRID ? 48 : 10},(_,i) => ({
-    Id:id(300+i), Name:'Action film ' + (i+1), ProductionYear:1994+i%10, Type:'Movie', Genres:i === 0 ? ['Action','Indie'] : ['Action'], RunTimeTicks:1_800_000 * 10000,
+    Id:id(300+i), Name:'Action film ' + (i+1), ProductionYear:1994+i%10, Type:'Movie', Genres:i === 0 ? ['Action','Indie'] : ['Action'], RunTimeTicks:(durationOverride || 1_800_000) * 10000,
     DateCreated:new Date(Date.now() - (i === 0 ? 1 : 120) * 86400000).toISOString(),
     ProviderIds:{Tmdb:String(1000+i)},
 }));
 const token = 'fixture-jellyfin-viewer-token';
+let testPosterRevision = 0;
+let playlistFixtureCreated = false;
+let playlistFixtureSequence = 0;
+const playlistFixtureEntries = [];
+const fixturePerson = { Id:id(500), Name:'Fixture Actor', Role:'Lead', Type:'Actor', PrimaryImageTag:'fixture-person' };
+const fixtureDirector = { Id:id(501), Name:'Fixture Director', Type:'Director', PrimaryImageTag:'fixture-director' };
+const fixtureWriters = process.env.JELLYCAST_FIXTURE_LARGE_CREW ? Array.from({length:120}, (_, i) => ({
+    id:600+i, tag:"Crew member " + (i+1) + (i%2 ? " with a longer name" : ""), role:"Writer", thumb:"/library/metadata/" + (600+i) + "/thumb"
+})) : [];
+const plexDirector = { id:501, tag:'Fixture Director', thumb:'/library/metadata/501/thumb' };
+const plexReviews = [{image:'imdb://image.rating',value:8.2},{image:'rottentomatoes://image.rating.ripe',type:'critic',value:9.3},{image:'rottentomatoes://image.rating.upright',type:'audience',value:8.8}];
+const plexPerson = { id:500, tag:'Fixture Actor', role:'Lead', thumb:'/library/metadata/500/thumb' };
 const plexId = value => Number.parseInt(value,16).toString();
 const plexRows = rows => rows.map(row => ({
     ratingKey:plexId(row.Id), title:row.Name, type:row.Type === "Series" ? "show" : row.Type.toLowerCase(), duration:(row.RunTimeTicks ?? 0)/10000,
@@ -51,6 +68,7 @@ let firstPlexMedia;
 let mediaFailureSent = false;
 let mediaFault = '';
 const mediaSockets = new Set();
+const plexWatched = new Map();
 const retryHeaders = process.env.CHANNELCAST_FIXTURE_NO_RETRY_AFTER === '1' ? {} : { 'Retry-After': '2' };
 const server = createServer(async (req,res) => {
     const url = new URL(req.url,'http://localhost');
@@ -87,6 +105,15 @@ const server = createServer(async (req,res) => {
     }
     if (plex) {
         const container = value => json(200,{MediaContainer:value});
+        if (url.pathname === '/library/all') {
+            if (url.searchParams.get('director') === '500' && url.searchParams.get('type') === '1')
+                return container({Metadata:plexRows(movies.slice(0,1)).map(item => ({...item,Director:[plexPerson]}))});
+            const matching = url.searchParams.get('actor') === '500'
+                ? url.searchParams.get('type') === '1' ? movies.slice(0,1) : series.slice(0,1) : [];
+            return container({Metadata:plexRows(matching).map(item => ({...item,Role:[plexPerson]}))});
+        }
+        if (/^\/library\/metadata\/[0-9]+\/similar$/.test(url.pathname))
+            return container({Metadata:plexRows(movies.slice(1,3))});
         if (url.pathname === '/api/v2/pins' && req.method === 'POST') return json(201,{id:215,code:'A2F4'});
         if (url.pathname === '/api/v2/pins/215') return json(200,{authToken:'fixture-plex-account'});
         const access = req.headers['x-plex-token'];
@@ -121,7 +148,14 @@ const server = createServer(async (req,res) => {
             events.push('hero-clearlogo');
             return res.writeHead(200, {'Content-Type':'image/png'}).end(logo);
         }
+        if (url.pathname === '/library/metadata/99999') {
+            testPosterRevision++;
+            return container({Metadata:[{ratingKey:'99999',type:'movie',title:'Artwork revision fixture',
+                thumb:'/library/metadata/99999/thumb/' + testPosterRevision}]});
+        }
         if (poster && url.pathname === '/photo/:/transcode') {
+            const revised = /^\/library\/metadata\/99999\/thumb\/(\d+)\?channelcastArtworkDay=\d+$/.exec(url.searchParams.get('url') ?? '');
+            if (revised) events.push('poster-revision:' + revised[1]);
             const key = Number((url.searchParams.get('url') ?? '').split('/')[3]);
             events.push('poster-' + (key < 200 ? 'series' : key < 300 ? 'episode' : 'movie'));
             return res.writeHead(200, {'Content-Type':'image/png'}).end(key >= 200 && key < 300 && episodeStill ? episodeStill : poster);
@@ -170,6 +204,11 @@ const server = createServer(async (req,res) => {
             {ratingKey:plexId(list),title:'Friday Night Films',playlistType:'video'},
             {ratingKey:'94',title:'Music only',playlistType:'audio'},
         ]});
+        if (url.pathname === '/playlists/96/items' && req.method === 'PUT') {
+            const valid = req.headers['x-plex-token'] === 'fixture-plex-server' &&
+                url.searchParams.get('uri') === 'server://' + machine + '/com.plexapp.plugins.library/library/metadata/300';
+            return json(valid ? 200 : 400, {});
+        }
         if (url.pathname === '/playlists/96/items') return container({Metadata:plexRows(movies.slice(0,1))});
         if (url.pathname === '/playlists/'+plexId(list)+'/items') return container({Metadata:plexRows(movies.slice(0,4))});
         if (url.pathname === '/hubs/sections/' + plexId(tv)) {
@@ -183,7 +222,7 @@ const server = createServer(async (req,res) => {
             events.push('plex-film-library-recommendations');
             return container({Hub:[
                 {title:'Recently Released Movies', Metadata:plexRows(movies.slice(0, 5))},
-                {title:'Recently Added Movies', Metadata:plexRows(movies.slice(5))},
+                {title:'Recently Added Movies', Metadata:plexRows(movies.slice(0,10))},
             ]});
         }
         const filmPicks = process.env.CHANNELCAST_FIXTURE_CAROUSEL ? plexRows(movies) : [];
@@ -201,6 +240,9 @@ const server = createServer(async (req,res) => {
                 {title:'Hidden on Plex', promoted:false, Metadata:plexRows(movies.slice(1, 2))},
             ]});
         }
+        if (url.pathname === '/library/onDeck') {
+            return container({Metadata:plexRows([episodes[0], episodes.find(item => item.SeriesId === series[1].Id)])});
+        }
         const leaves = /^\/library\/metadata\/([0-9]+)\/allLeaves$/.exec(url.pathname);
         if (leaves) {
             const rows = episodes.filter(item => plexId(item.SeriesId) === leaves[1]);
@@ -210,15 +252,77 @@ const server = createServer(async (req,res) => {
             }
             return container({Metadata:entries, totalSize:entries.length});
         }
+        if (url.pathname === '/library/metadata/300/extras')
+            return container({Metadata:[{ratingKey:'301', type:'clip', extraType:1, title:'Fixture trailer', duration:20000}]});
+        if (url.pathname === '/library/people/000000000000000000000501/media')
+            return container({Metadata:[{ratingKey:'406',title:'The Rehearsal',type:'show'}]});
+        if (url.pathname === '/library/people/501' || url.pathname === '/library/people/000000000000000000000501')
+            return container({Directory:[{id:501,tagKey:'000000000000000000000501',tag:'Nathan Fielder',
+                summary:'Canadian comedian and creator of The Rehearsal and Nathan for You.',
+                bornAt:'1983-05-12',birthPlace:'Vancouver, British Columbia, Canada'}]});
         if (url.pathname.startsWith('/library/metadata/')) {
             const item = [...series,...episodes,...movies].find(row => plexId(row.Id) === url.pathname.split('/').at(-1));
             if (!item) return json(404,{});
             const row = plexRows([item])[0];
-            return container({Metadata:[{...row,summary:'Synthetic Plex fixture programme.',
+            const markers = url.searchParams.get('includeMarkers') === '1' ? [
+                {type:'intro',startTimeOffset:1000,endTimeOffset:5000},
+                {type:'credits',startTimeOffset:20000,endTimeOffset:25000},
+                {type:'intro',startTimeOffset:9000,endTimeOffset:8000},
+            ] : undefined;
+            return container({Metadata:[{...row, viewCount:plexWatched.get(row.ratingKey) ? 1 : 0, summary:'Synthetic Plex fixture programme.',Role:[plexPerson],Director:[plexDirector],Writer:fixtureWriters,Rating:plexReviews,Marker:markers,
+                Chapter:url.searchParams.get("includeChapters") === "1" ? [
+                    {tag:"Second",startTimeOffset:10000},{tag:"Opening",startTimeOffset:0},{tag:"Invalid",startTimeOffset:-1},
+                ] : undefined,
                 Image:logo ? [{type:'clearLogo',url:'/library/metadata/'+row.ratingKey+'/clearLogo/1'}] : [],
                 art:item.Type === 'Movie' && movieBackdrop ? '/library/metadata/'+row.ratingKey+'/art/1' :
                     item.Type === 'Series' && seriesBackdrop ? '/library/metadata/'+row.ratingKey+'/art/1' : undefined,
-                Media:[{Part:[{key:'/library/parts/'+plexId(item.Id)+'/1/sample.mp4'}]}]}]});
+                Media:[{videoCodec:'h264', Part:[{key:'/library/parts/'+plexId(item.Id)+'/1/sample.mp4', Stream:[
+                    {streamType:1, id:10, codec:'h264'},
+                    {streamType:2, id:11, codec:'dca', languageCode:'eng', channels:6, selected:1},
+                    {streamType:2, id:14, codec:'dca', languageCode:'eng', channels:6, title:'Commentary'},
+                    {streamType:2, id:12, codec:'aac', languageCode:'fra', channels:2},
+                    {streamType:3, id:13, languageCode:'eng', displayTitle:'English subtitles'},
+                ]}]}]}]});
+        }
+        if (url.pathname === '/video/:/transcode/universal/decision' && url.searchParams.get('directStream') === '1') {
+            const valid = url.searchParams.get('audioStreamID') === '11' &&
+                url.searchParams.get('directStream') === '1' && url.searchParams.get('directStreamAudio') === '0';
+            if (!valid) return json(400,{});
+            const videoDecision = url.searchParams.get('path') === '/library/metadata/301' ? 'transcode' : 'copy';
+            return container({Metadata:[{Media:[{Part:[{Stream:[
+                {streamType:1, id:10, decision:videoDecision}, {streamType:2, id:11, decision:'transcode'},
+            ]}]}]}]});
+        }
+        if (url.pathname === '/video/:/transcode/universal/decision') {
+            events.push('quality:' + url.searchParams.get('videoResolution') + ':' + url.searchParams.get('maxVideoBitrate'));
+            return container({Metadata:[]});
+        }
+        if (url.pathname === '/video/:/transcode/universal/ping') {
+            events.push('plex-transcode-ping');
+            return res.writeHead(204).end();
+        }
+        if (url.pathname === '/video/:/transcode/universal/stop') {
+            events.push('plex-transcode-stop');
+            return res.writeHead(204).end();
+        }
+        if (audioHls && url.pathname.startsWith('/video/:/transcode/universal/')) {
+            const name = url.pathname.split('/').at(-1);
+            if (name === 'start.m3u8' && url.searchParams.get('audioStreamID') === '11') {
+                events.push('plex-audio-only-manifest');
+                const playlist = await readFile(join(audioHls, 'audio.m3u8'));
+                return res.writeHead(200, {'Content-Type':'application/vnd.apple.mpegurl'}).end(playlist);
+            }
+            if (/^audio-\d\d\.ts$/.test(name)) {
+                const segment = await readFile(join(audioHls, name));
+                return res.writeHead(200, {'Content-Type':'video/mp2t'}).end(segment);
+            }
+        }
+        if (req.method === 'PUT' && (url.pathname === '/:/scrobble' || url.pathname === '/:/unscrobble')) {
+            const item = url.searchParams.get('key');
+            const watched = url.pathname === '/:/scrobble';
+            plexWatched.set(item, watched);
+            events.push('plex-watched:' + item + ':' + watched);
+            return res.writeHead(200, {'Content-Type':'application/json'}).end('{}');
         }
         if (url.pathname === '/:/timeline' && req.method === 'POST') {
             events.push('plex-timeline:' + url.searchParams.get('state') + ':' + url.searchParams.get('time'));
@@ -247,6 +351,9 @@ const server = createServer(async (req,res) => {
     if (url.pathname === '/UserItems/Resume') {
         return json(200,{Items:[{...episodes[1],UserData:{PlaybackPositionTicks:450000000}}]});
     }
+    if (url.pathname === '/Shows/NextUp' && url.searchParams.get('userId') === user) {
+        return json(200,{Items:[episodes[0], episodes.find(item => item.SeriesId === series[1].Id)]});
+    }
     if (logo && /^\/Items\/[^/]+\/Images\/Logo$/.test(url.pathname))
         return res.writeHead(200, {'Content-Type':'image/png'}).end(logo);
     if (url.pathname.startsWith('/Sessions/Playing') && req.method === 'POST') {
@@ -267,6 +374,9 @@ const server = createServer(async (req,res) => {
         {Id:tv,Name:'TV Programmes',CollectionType:'tvshows'},{Id:films,Name:'Films',CollectionType:'movies'},
     ]});
     if (url.pathname === '/Items') {
+        if (url.searchParams.get('personIds') === fixturePerson.Id && url.searchParams.get('userId') === user)
+            return json(200,{Items:[{...movies[0],People:[fixturePerson,{...fixturePerson,Type:'Director'}]},
+                {...series[0],People:[fixturePerson]}],TotalRecordCount:2});
         events.push('scan');
         if (scanFault === 'empty') return json(200,{Items:[],TotalRecordCount:0});
         if (scanFault === 'unauthorised') return json(401,{});
@@ -277,22 +387,91 @@ const server = createServer(async (req,res) => {
         }
         const types = url.searchParams.get('includeItemTypes');
         if (/Playlist|BoxSet/.test(types ?? '')) events.push('jellyfin-discover-' + types);
-        const all = types === 'Playlist' ? catalogue['Playlist,BoxSet'].filter(item => item.Type === 'Playlist') :
+        const all = types === 'Playlist' && playlistFixtureCreated
+            ? [{Id:id(940), Name:'Watchlist', Type:'Playlist', MediaType:'Video'}]
+            : types === 'Playlist' ? catalogue['Playlist,BoxSet'].filter(item => item.Type === 'Playlist') :
             types === 'BoxSet' ? catalogue['Playlist,BoxSet'].filter(item => item.Type === 'BoxSet') : catalogue[types] ?? [];
         const offset=Number(url.searchParams.get('startIndex'));
         const limit=Number(url.searchParams.get('limit'));
         return json(200,{Items:all.slice(offset,offset+Math.min(limit,shortPage)),TotalRecordCount:all.length});
     }
+    if (url.pathname === '/Users/' + user + '/Items/' + movies[0].Id && url.searchParams.get('Fields') === 'Chapters')
+        return json(200,{Chapters:[{Name:'Second',StartPositionTicks:100000000},{Name:'Opening',StartPositionTicks:0},
+            {Name:'Invalid',StartPositionTicks:-1}]});
+    if (url.pathname === '/Persons/' + fixturePerson.Id)
+        return json(200,{...fixturePerson,Overview:'Biography from the fixture media server.'});
+    if (/^\/MediaSegments\/[a-f0-9]{32}$/.test(url.pathname))
+        return json(200,{Items:[
+            {Type:'Intro',StartTicks:10000000,EndTicks:50000000},
+            {Type:'Outro',StartTicks:200000000,EndTicks:250000000},
+            {Type:'Intro',StartTicks:90000000,EndTicks:80000000},
+        ]});
+    if (/^\/Items\/[a-f0-9]{32}\/Similar$/.test(url.pathname))
+        return json(200,{Items:movies.slice(1,3)});
+    if (url.pathname === '/Items/' + movies[0].Id + '/LocalTrailers')
+        return json(200,[{Id:movies[1].Id, Name:'Fixture trailer', RunTimeTicks:200000000}]);
+    if (process.env.CHANNELCAST_JELLYFIN_WATCHLIST_FIXTURE) {
+        const watchlist = id(940);
+        if (url.pathname === '/Playlists' && req.method === 'POST') {
+            let body = '';
+            for await (const chunk of req) body += chunk;
+            const value = JSON.parse(body);
+            if (value.Name !== 'Watchlist' || value.UserId !== user || value.MediaType !== 'Video' ||
+                value.IsPublic !== false) return json(400, {});
+            if (playlistFixtureCreated) return json(409, {});
+            playlistFixtureCreated = true;
+            return json(200, {Id:watchlist});
+        }
+        if (url.pathname === '/Playlists/' + watchlist + '/Items' && playlistFixtureCreated) {
+            if (url.searchParams.get('userId') !== user && req.method !== 'DELETE') return json(403,{});
+            if (req.method === 'POST') {
+                const mediaId = url.searchParams.get('ids');
+                const row = [...movies,...episodes].find(item => item.Id === mediaId);
+                if (!row) return json(404,{});
+                if (playlistFixtureEntries.some(item => item.Id === mediaId)) return json(409,{});
+                playlistFixtureEntries.push({...row, PlaylistItemId:'entry-' + (++playlistFixtureSequence)});
+                return res.writeHead(204).end();
+            }
+            if (req.method === 'DELETE') {
+                const entry = url.searchParams.get('entryIds');
+                const index = playlistFixtureEntries.findIndex(item => item.PlaylistItemId === entry);
+                if (index < 0) return json(404,{});
+                playlistFixtureEntries.splice(index,1);
+                return res.writeHead(204).end();
+            }
+            const offset = Number(url.searchParams.get('startIndex') ?? 0);
+            const limit = Number(url.searchParams.get('limit') ?? 100);
+            return json(200,{Items:playlistFixtureEntries.slice(offset,offset + limit),TotalRecordCount:playlistFixtureEntries.length});
+        }
+    }
+    if (url.pathname === '/Playlists/' + list + '/Items' && req.method === 'POST')
+        return json(url.searchParams.get('ids') === movies[0].Id && url.searchParams.get('userId') === user ? 200 : 400,{});
     if (url.pathname === '/Playlists/' + list + '/Items') return json(200,{Items:movies.slice(0,4),TotalRecordCount:4});
     const match=/^\/Items\/([^/]+)(\/PlaybackInfo)?$/.exec(url.pathname);
     if (match) {
         let item=[...series,...episodes,...movies].find(row=>row.Id===match[1]);
         if (!item) return json(404,{});
-        if (!match[2]) return json(200,{...item,Overview:'Synthetic fixture programme for the standalone guide.',
+        if (!match[2]) return json(200,{...item,Overview:'Synthetic fixture programme for the standalone guide.',People:[fixturePerson,fixtureDirector],
+            MediaStreams:[{Type:'Audio', Index:1, Language:'eng'}, {Type:'Subtitle', Index:2, Language:'eng'}],
             BackdropImageTags: item.Type === 'Movie' && movieBackdrop ? ['fixture-movie'] :
                 item.Type === 'Series' && seriesBackdrop ? ['fixture-series'] : []});
         events.push('playback-info');
-        return json(200,{PlaySessionId:'fixture-session',MediaSources:[{Id:item.Id,SupportsDirectPlay:true,Protocol:'File'}]});
+        let payload = '';
+        for await (const chunk of req) payload += chunk;
+        const options = payload ? JSON.parse(payload) : {};
+        const streams = [
+            {Type:'Video', Index:0, Codec:'h264'},
+            {Type:'Audio', Index:1, Codec:'dts', Language:'eng', Channels:6},
+            {Type:'Audio', Index:2, Codec:'aac', Language:'fra', Channels:2},
+        ];
+        const row = {Id:item.Id, SupportsDirectPlay:true, Protocol:'File', MediaStreams:streams};
+        if (options.MediaSourceId === item.Id && options.AudioStreamIndex === 1 &&
+            options.AllowVideoStreamCopy === true && options.AllowAudioStreamCopy === false) {
+            const video = item.Id === id(301) ? 'h264' : 'copy';
+            row.TranscodingUrl = '/Videos/' + item.Id + '/master.m3u8?VideoCodec=' + video +
+                '&AudioCodec=aac&AllowAudioStreamCopy=false&AudioStreamIndex=1';
+        }
+        return json(200,{PlaySessionId:'fixture-session',MediaSources:[row]});
     }
     if (plex || /^\/Videos\/[a-f0-9]{32}\/stream$/.test(url.pathname)) {
         events.push('media');

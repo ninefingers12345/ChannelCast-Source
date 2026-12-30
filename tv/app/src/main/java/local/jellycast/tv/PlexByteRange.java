@@ -14,7 +14,7 @@ record PlexByteRange(long first, long last, long total) {
                 long first = Long.parseLong(fields.group(1));
                 long last = Long.parseLong(fields.group(2));
                 long total = Long.parseLong(fields.group(3));
-                if (first == start && last >= first && last == Math.min(requestedLast, total - 1) &&
+                if (total > last && first == start && last >= first && last == Math.min(requestedLast, total - 1) &&
                         (knownTotal < 0 || knownTotal == total))
                     return new PlexByteRange(first, last, total);
             } catch (NumberFormatException ignored) { }

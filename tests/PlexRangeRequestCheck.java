@@ -28,6 +28,7 @@ final class PlexRangeRequestCheck {
                     return;
                 }
                 if (failures.getAndDecrement() > 0) {
+                    request.getResponseHeaders().set("Retry-After", "7");
                     request.sendResponseHeaders(status.get(), -1);
                     return;
                 }
@@ -38,6 +39,31 @@ final class PlexRangeRequestCheck {
                 request.getResponseBody().write(expected);
             }
         });
+        AtomicInteger resumes = new AtomicInteger();
+        AtomicReference<String> fixture = new AtomicReference<>();
+        server.createContext("/truncated", request -> {
+            try (request) {
+                String[] options = fixture.get().split(":");
+                long first = Long.parseLong(options[0]);
+                String mode = options[1];
+                boolean initial = resumes.getAndIncrement() == 0;
+                long start = initial || mode.equals("unvalidated") ? first : first + 2;
+                if (!("bytes=" + start + "-" + (first + 3)).equals(request.getRequestHeaders().getFirst("Range")) ||
+                    (!initial && !mode.equals("unvalidated") &&
+                        !"\"fixture\"".equals(request.getRequestHeaders().getFirst("If-Range")))) {
+                    request.sendResponseHeaders(400, -1);
+                    return;
+                }
+                if (!mode.equals("unvalidated"))
+                    request.getResponseHeaders().set("ETag", !initial && mode.equals("changed") ? "\"changed\"" : "\"fixture\"");
+                request.getResponseHeaders().set("Content-Range", "bytes " + start + "-" + (first + 3) + "/" + (first + 100));
+                request.sendResponseHeaders(206, first + 4 - start);
+                int index = (int) (start - first);
+                request.getResponseBody().write(expected, index, initial ? 2 : mode.equals("repeat") ? 1 : expected.length - index);
+            } catch (IOException ignored) {
+                // Closing a deliberately short fixed-length fixture response is expected.
+            }
+        });
         server.start();
         OkHttpClient transport = new OkHttpClient.Builder().followRedirects(false).build();
         try {
@@ -46,12 +72,20 @@ final class PlexRangeRequestCheck {
             AtomicReference<Call> inFlight = new AtomicReference<>();
             for (int error : new int[]{502, 503, 504}) {
                 status.set(error);
-                failures.set(2);
+                failures.set(1);
                 requests.set(0);
+                try {
+                    PlexRangeRequest.download(url, offset, offset + 3, -1, null, new byte[4],
+                        transport, cancelled, inFlight, ignored -> {});
+                    throw new AssertionError("Expected HTTP " + error);
+                } catch (PlexRangeRequest.HttpFailure rejected) {
+                    if (rejected.status != error || !"7".equals(rejected.retryAfter) || requests.get() != 1 || inFlight.get() != null)
+                        throw new AssertionError("HTTP failure lost its status, retry delay or cancellation state");
+                }
                 var result = PlexRangeRequest.download(url, offset, offset + 3, -1, null, new byte[4],
                     transport, cancelled, inFlight, ignored -> {});
-                if (requests.get() != 3 || result.total() != 5_000_000_000L || !Arrays.equals(expected, result.bytes()))
-                    throw new AssertionError("Incorrect recovery from HTTP " + error);
+                if (requests.get() != 2 || result.total() != 5_000_000_000L || !Arrays.equals(expected, result.bytes()))
+                    throw new AssertionError("Incorrect subsequent range after HTTP " + error);
             }
             wrongOffset.set(true);
             reject(() -> PlexRangeRequest.download(url, offset, offset + 3, -1, null, new byte[4],
@@ -59,6 +93,23 @@ final class PlexRangeRequestCheck {
             wrongOffset.set(false);
             reject(() -> PlexRangeRequest.download(url, offset, offset + 3, 4_999_999_999L, null,
                 new byte[4], transport, cancelled, inFlight, ignored -> {}));
+            String truncated = url.replace("/media", "/truncated");
+            for (long start : new long[]{2L << 30, 4L << 30, 8L << 30, 20L << 30}) {
+                for (String mode : new String[]{"resume", "unvalidated", "changed", "repeat"}) {
+                    resumes.set(0);
+                    fixture.set(start + ":" + mode);
+                    Checked download = () -> {
+                        var chunk = PlexRangeRequest.download(truncated, start, start + 3, -1, null,
+                            new byte[4], transport, cancelled, inFlight, ignored -> {});
+                        if (!Arrays.equals(expected, chunk.bytes()) || chunk.length() != expected.length)
+                            throw new AssertionError("Corrupt recovered bytes at " + start);
+                    };
+                    if (mode.equals("changed") || mode.equals("repeat")) reject(download);
+                    else download.run();
+                    if (resumes.get() != 2 || inFlight.get() != null)
+                        throw new AssertionError("Incorrect retry or resource lifecycle");
+                }
+            }
             cancelled.set(true);
             reject(() -> PlexRangeRequest.download(url, offset, offset + 3, -1, null, new byte[4],
                 transport, cancelled, inFlight, ignored -> {}));
