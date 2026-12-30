@@ -16,6 +16,7 @@ import java.util.UUID;
 public final class GuideRefreshInstrumentation extends Instrumentation {
     private String fixturePort;
     private String upgradePreferenceStage;
+    private long upgradeBaselineVersion, upgradeTargetVersion;
     private boolean jellyfinQueueFixture, jellyfinWatchlistFixture;
     private boolean largeCrew;
     private boolean startupOnly;
@@ -30,6 +31,8 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
         super.onCreate(arguments);
         fixturePort = arguments.getString("fixturePort", "");
         upgradePreferenceStage = arguments.getString("upgradePreferenceStage", "");
+        upgradeBaselineVersion = Long.parseLong(arguments.getString("upgradeBaselineVersion", "92"));
+        upgradeTargetVersion = Long.parseLong(arguments.getString("upgradeTargetVersion", "93"));
         jellyfinQueueFixture = "true".equals(arguments.getString("jellyfinQueueFixture"));
         largeCrew = "true".equals(arguments.getString("largeCrew"));
         startupOnly = "true".equals(arguments.getString("startupOnly"));
@@ -65,6 +68,13 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
                 return;
             }
             if (betaLibraryValidation) {
+                JSONArray items = new JSONArray();
+                for (int i = 0; i < 18; i++) items.put(DirectProvider.json("itemId", Integer.toString(i)));
+                JSONArray preview = MediaBrowser.watchlistPreview(items);
+                require(items.length() == 18 && preview.length() == 16 &&
+                    preview.optJSONObject(14).optString("itemId").equals("14") &&
+                    preview.optJSONObject(15).optBoolean("watchlistViewAll"),
+                    "Watchlist preview must retain its first 15 entries and a separate View All tile.");
                 report.putString("stream", verifyBrowserWatchedAndEntry());
                 finish(Activity.RESULT_OK, report);
                 return;
@@ -310,23 +320,23 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
         String order = "[\"91\",\"92\"]";
         String pins = "[{\"id\":\"91\",\"name\":\"TV Programmes\",\"tv\":true}]";
         if ("seed".equals(upgradePreferenceStage)) {
-            require(version == 92, "Seed only the published beta.72 in the disposable upgrade guest.");
+            require(version == upgradeBaselineVersion, "Seed only the requested published baseline in the disposable upgrade guest.");
             require(ui.edit().putString("appearanceTheme", "BLACK").putString("homeScreen", "MEDIA_BROWSER")
                 .putFloat("browserSpeed", 1.25f).putBoolean("browserResume", false).commit(),
                 "Playback and appearance preferences were not written.");
             require(library.edit().putString(scope, order).putString(scope + ":sidebar-pins", pins)
                 .putString(scope + ":jellyfin-watchlist-playlist", "0000000000000000000000000000005d").commit(),
                 "Library and playlist preferences were not written.");
-            return "Seeded representative beta.72 preferences.";
+            return "Seeded representative baseline preferences, version code " + version + ".";
         }
-        require("verify".equals(upgradePreferenceStage) && version == 93, "Verify only installed beta.73.");
+        require("verify".equals(upgradePreferenceStage) && version == upgradeTargetVersion, "Wrong candidate version installed.");
         require("BLACK".equals(ui.getString("appearanceTheme", "")) &&
             "MEDIA_BROWSER".equals(ui.getString("homeScreen", "")) &&
             ui.getFloat("browserSpeed", 0f) == 1.25f && !ui.getBoolean("browserResume", true) &&
             order.equals(library.getString(scope, "")) && pins.equals(library.getString(scope + ":sidebar-pins", "")) &&
             "0000000000000000000000000000005d".equals(library.getString(scope + ":jellyfin-watchlist-playlist", "")),
             "The update must retain representative settings and playlist configuration.");
-        return "Beta.73 retained seeded beta.72 appearance, startup, playback, library order, sidebar pin and Watchlist preferences.";
+        return "Retained seeded appearance, startup, playback, library order, sidebar pin and Watchlist preferences on version code " + version + ".";
     }
     private void verifyIntroWindow() throws Exception {
         var matcher = MainActivity.class.getDeclaredMethod("introAt", java.util.List.class, long.class);
@@ -748,6 +758,8 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
         var retry = new EndpointRecovery();
         require(retry.failed(100, 10_000, 0) == 10_000 && retry.remaining(300) == 9_800 &&
             retry.failed(10_100, 0, 25) == 4025, "Endpoint cooldown must honour Retry-After and back off.");
+        for (int attempt = 2; attempt <= 6; attempt++) retry.failed(100_000L * attempt, 0, 0);
+        require(retry.exhausted(), "A persistent outage must exhaust its automatic retry budget.");
         require(fixturePort.matches("3847[0-9]"), "Use a loopback fixture port.");
         var context = getTargetContext();
         String connection = UUID.randomUUID().toString();
@@ -858,7 +870,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
                     runOnMainSync(() -> {
                         try {
                             var states = (java.util.Map<?, ?>)health.get(host);
-                            var cooldown = (EndpointRecovery)states.get(failingOrigin);
+                            var cooldown = (EndpointRecovery)states.get(guide.connection + ":" + failingOrigin);
                             require(cooldown != null, "Expected a media cooldown before manual tune.");
                             cooldown.failed(android.os.SystemClock.elapsedRealtime(), 60_000, 0);
                             tune.invoke(host, alternate);

@@ -837,6 +837,8 @@ public final class MainActivity extends Activity {
         directSetup.welcome();
     }
 
+    boolean startsInMediaBrowser() { return startupHomePending && homeScreen() == HomeScreen.MEDIA_BROWSER; }
+
     boolean canRefreshDirect(DirectGuide guide) { return direct == guide && !active && foreground; }
     boolean canReconnectDirect(DirectGuide guide) { return direct == guide && foreground && (!active || startingLastChannel); }
     boolean usesDirect(DirectGuide guide) { return direct == guide; }
@@ -3498,7 +3500,12 @@ public final class MainActivity extends Activity {
                 " revision=" + revision + " channel=" + channelId);
             health = null;
         }
-        EndpointRecovery retryHealth = health;
+        if (health != null && health.exhausted()) {
+            diagnosticEvent("Endpoint retry budget exhausted revision=" + revision);
+            channelUnavailable();
+            return;
+        }
+        boolean probeAlternate = "endpoint_retry".equals(reason) && health != null && health.failures() >= 2;
         if (health != null && health.remaining(android.os.SystemClock.elapsedRealtime()) > 0) {
             reconnecting = true;
             switching = false;
@@ -3535,7 +3542,8 @@ public final class MainActivity extends Activity {
                     resolved = DirectProvider.json("path", prepared.media.path, "playbackId", prepared.media.item,
                         "conversion", false);
                     diagnosticEvent("Using prevalidated Plex route revision=" + revision);
-                } else if ("plex_endpoint".equals(reason) && source != null && source.provider.plex() && !conversion) {
+                } else if (("plex_endpoint".equals(reason) || probeAlternate) &&
+                        source != null && source.provider.plex() && !conversion) {
                     try {
                         DirectProvider provider = directSetup.alternativePlaybackEndpoint(source, failedOrigin);
                         if (provider != null && revision == tuneRevision && direct == source) {
@@ -3560,29 +3568,6 @@ public final class MainActivity extends Activity {
                 }
                 JSONObject result = resolved == null ?
                     (JSONObject)request("POST", route + (conversion ? "/720p" : ""), quality, auth) : resolved;
-                if (retryHealth != null && source != null && source.provider.plex() && !conversion && alternate == null) {
-                    DirectProvider primary = source.provider;
-                    String mediaPath = result.optString("path");
-                    int identity = -1;
-                    try { identity = primary.probePlexIdentity(); }
-                    catch (Exception failure) { diagnosticEvent("Plex identity probe failed" + failureDetails(failure)); }
-                    diagnosticEvent("Endpoint recovery Plex identity status=" + identity);
-                    if (revision != tuneRevision) return;
-                    try {
-                        primary.verifyOriginalMedia(mediaPath);
-                        diagnosticEvent("Endpoint recovery media probe succeeded on original route");
-                    } catch (Exception originalFailure) {
-                        diagnosticEvent("Endpoint recovery media probe failed" + failureDetails(originalFailure));
-                        if (retryAfterMillis(originalFailure) > 0 || revision != tuneRevision) throw originalFailure;
-                        DirectProvider alternative = directSetup.alternativePlaybackEndpoint(source, primary.origin);
-                        if (alternative == null || revision != tuneRevision) throw originalFailure;
-                        DirectProvider.Playback media = alternative.play(mediaId, false, 0);
-                        alternative.verifyOriginalMedia(media.path);
-                        result = DirectProvider.json("path", media.path, "playbackId", media.item, "conversion", false);
-                        alternate = alternative;
-                        diagnosticEvent("Endpoint recovery media probe succeeded on alternate route");
-                    }
-                }
                 JSONObject ready = result;
                 DirectProvider selectedEndpoint = alternate;
                 runOnUiThread(() -> {
@@ -3958,7 +3943,7 @@ public final class MainActivity extends Activity {
     private final java.util.Map<String, EndpointRecovery> endpointRecovery = new java.util.HashMap<>();
 
     private String playbackServerKey() {
-        return direct == null ? base : direct.provider.origin;
+        return direct == null ? "gateway:" + base : direct.connection + ":" + direct.provider.origin;
     }
 
     private void waitForEndpoint(long revision, long retryAfter, String category) {
@@ -3967,6 +3952,7 @@ public final class MainActivity extends Activity {
         long delay = health.failed(android.os.SystemClock.elapsedRealtime(), retryAfter,
             java.util.concurrent.ThreadLocalRandom.current().nextLong(500));
         diagnosticEvent("Endpoint unavailable reason=" + category + " delay_ms=" + delay +
+            " failures=" + health.failures() + " revision=" + revision +
             " automatic_programme_skips=" + consecutiveSkips);
         if (player == null) createPlayer();
         prepareSwitch();
@@ -3986,7 +3972,10 @@ public final class MainActivity extends Activity {
         reconnecting = true;
         switching = false;
         playbackNotice("Reconnecting to media server\nConnection temporarily unavailable · Retrying automatically");
-        scheduleEndpointRetry(health, revision);
+        if (health.exhausted()) {
+            diagnosticEvent("Endpoint retry budget exhausted revision=" + revision);
+            channelUnavailable();
+        } else scheduleEndpointRetry(health, revision);
     }
 
     private void cancelPlaybackResolution() {
@@ -4021,7 +4010,7 @@ public final class MainActivity extends Activity {
         if (recoveryTask != null) progress.removeCallbacks(recoveryTask);
         recoveryTask = () -> {
             recoveryTask = null;
-            if (active && foreground && revision == tuneRevision) followLive(scheduleNow(), true);
+            if (active && foreground && revision == tuneRevision) followLive(scheduleNow(), true, false, true);
         };
         progress.postDelayed(recoveryTask, health.remaining(android.os.SystemClock.elapsedRealtime()));
     }
@@ -5300,6 +5289,9 @@ public final class MainActivity extends Activity {
             @Override public void onRenderedFirstFrame() {
                 if (firstFrame || revision != tuneRevision) return;
                 firstFrame = true;
+                diagnosticEvent("First rendered video revision=" + revision + " trigger=" + reason +
+                    " elapsed_ms=" + (android.os.SystemClock.elapsedRealtime() - startedAt) +
+                    " position_ms=" + player.getCurrentPosition() + " buffered_ms=" + player.getBufferedPosition());
                 String occurrence = programme.optString("id");
                 boolean changed = !java.util.Objects.equals(lastPlayingChannel, playerChannel) ||
                     !java.util.Objects.equals(lastPlayedProgramme, occurrence);
@@ -5734,6 +5726,10 @@ public final class MainActivity extends Activity {
     }
 
     private void setPlayerTitle(JSONObject programme, String actual) {
+        if (mediaBrowserReturn != null) {
+            playerTitle.setText(programme.optString("title"));
+            return;
+        }
         String source = programme.optString("resolution");
         JSONObject cached = guideDetails.get(programme.optString("itemId", programme.optString("id")));
         if (source.isEmpty() && cached != null) source = cached.optString("resolution");
@@ -7302,6 +7298,10 @@ public final class MainActivity extends Activity {
     }
 
     private void followLive(long at, boolean useClock, boolean manual) {
+        followLive(at, useClock, manual, false);
+    }
+
+    private void followLive(long at, boolean useClock, boolean manual, boolean endpointRetry) {
         if (player == null || !foreground) return;
         if (useClock) resetRecovery();
         long startedAt = android.os.SystemClock.elapsedRealtime();
@@ -7313,8 +7313,12 @@ public final class MainActivity extends Activity {
         String channel = channelId;
         String auth = token;
         long position = useClock || !recoveringLineup ? LIVE_POSITION : 0;
-        if (manual) discardMediaSource("manual_channel");
-        String reason = manual ? "manual_channel" : useClock ? "retune" : "handoff";
+        String reason = manual ? "manual_channel" : endpointRetry ? "endpoint_retry" : useClock ? "retune" : "handoff";
+        if (manual || endpointRetry) {
+            boolean boundedRangeRecovery = endpointRetry && recoverWithRanges;
+            discardMediaSource(reason);
+            recoverWithRanges = boundedRangeRecovery;
+        }
         boolean scheduledLive = useClock || !recoveringLineup;
         JSONObject cached = !useClock && nextProgramme != null && nextProgramme.optLong("startsAt") <= at &&
             nextProgramme.optLong("endsAt") > at && nextProgramme.optString("id").startsWith(channel + "/") ?

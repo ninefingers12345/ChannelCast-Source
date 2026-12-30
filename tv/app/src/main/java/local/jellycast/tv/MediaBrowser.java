@@ -126,12 +126,11 @@ final class MediaBrowser {
         section = name;
         search = "";
         screen("", this::focusPrimarySidebar);
-        loadCatalogue(() -> {
-            resetPage();
-            if ("Search".equals(section)) search();
-        });
+        if ("Search".equals(name)) {
+            activity.button("Search media", this::search);
+            search();
+        } else loadCatalogue(this::resetPage);
     }
-
     private void screen(String title, Runnable previous) {
         pageGeneration++;
         cancelHomeLoads();
@@ -572,7 +571,7 @@ final class MediaBrowser {
     private void showShelves(JSONArray rows, Runnable previous, String emptyMessage) {
         shelves.clear();
         activeShelf = -1;
-        shelfContext = "Home".equals(section) ? "home" : "Watchlist".equals(section) ? "watchlist" : "library:" + selectedLibrary.optString("id") + (rows.optJSONObject(0) == null ? "" : "/" + rows.optJSONObject(0).optString("title"));
+        shelfContext = "Home".equals(section) ? "home" : "Watchlist".equals(section) ? (fullWatchlist ? "watchlist/all" : "watchlist") : "library:" + selectedLibrary.optString("id") + (rows.optJSONObject(0) == null ? "" : "/" + rows.optJSONObject(0).optString("title"));
         for (int i = 0; i < rows.length(); i++) {
             JSONObject row = rows.optJSONObject(i);
             if (row == null || row.optBoolean("featuredOnly")) continue;
@@ -675,6 +674,7 @@ final class MediaBrowser {
             PosterTile tile = new PosterTile(item, width, height, landscape, shelf.continuing);
             tile.setOnClickListener(view -> {
                 JSONObject selected = tile.item;
+                if (selected.optBoolean("watchlistViewAll")) { showWatchlist(true); return; }
                 if (selected.optBoolean("watchlistUnavailable")) { watchlist(selected); return; }
                 long resume = selected.optLong("resumeMs"), duration = selected.optLong("durationMs");
                 if (shelf.continuing && ("episode".equals(selected.optString("mediaType")) ||
@@ -683,6 +683,7 @@ final class MediaBrowser {
                 else openTitle(selected, "Home".equals(section) ? this::home : previous);
             });
             tile.setOnLongClickListener(view -> {
+                if (tile.item.optBoolean("watchlistViewAll")) return false;
                 if (tile.item.optBoolean("watchlistUnavailable")) watchlist(tile.item);
                 else contextOptions(tile.item, previous);
                 return true;
@@ -698,6 +699,7 @@ final class MediaBrowser {
                 if (column + 5 >= shelf.cards.size() && shelf.rendered < shelf.items.length())
                     appendShelf(shelf, index, previous, 24);
                 reveal(tile);
+                if (tile.item.optBoolean("watchlistViewAll")) return;
                 if (libraryFeatured == null || index > 0) {
                     if (libraryFeatured != null && featureCommands.getVisibility() == View.VISIBLE) {
                         stopFeatured();
@@ -1486,6 +1488,9 @@ final class MediaBrowser {
 
     private void renderDirectoryShelf(List<FeaturedShelf> choices, int index, JSONObject entry, View tile,
             LandingRow row, int width, boolean focus) {
+        if (directoryFocus != tile || !tile.isAttachedToWindow()) return;
+        // Keep focus in this library while removing focused posters from the previous shelf.
+        if (row.panel.hasFocus()) tile.requestFocus();
         row.clear();
         FeaturedShelf choice = choices.get(index);
         ((TextView)row.panel.getChildAt(0)).setText(choice.label() + " in " + entry.optString("name"));
@@ -1511,7 +1516,9 @@ final class MediaBrowser {
         if (focus) {
             row.strip.setAlpha(.65f);
             row.strip.animate().alpha(1f).setDuration(150).start();
-            row.panel.post(row::requestSelected);
+            row.panel.post(() -> {
+                if (directoryFocus == tile && tile.hasFocus()) row.requestSelected();
+            });
         }
     }
 
@@ -3357,7 +3364,14 @@ final class MediaBrowser {
     }
 
     private void search() {
-        search(search, query -> { search = query; resetPage(); });
+        search(search, query -> {
+            search = query;
+            if (titles != null) { resetPage(); return; }
+            long generation = pageGeneration;
+            loadCatalogue(() -> {
+                if (generation == pageGeneration && "Search".equals(section)) resetPage();
+            });
+        });
     }
 
     private void search(String initial, java.util.function.Consumer<String> submit) {
@@ -3683,10 +3697,6 @@ final class MediaBrowser {
                 activity.playBrowserMedia(source, withBrowserTracks(item), true, played);
             });
         }
-        if (!artId(item).isEmpty()) menuOption(panel, "View details", () -> {
-            dialog.dismiss();
-            openTitle(item, reopen);
-        });
         if ("movie".equals(item.optString("mediaType")) || "show".equals(item.optString("mediaType")) ||
                 "series".equals(item.optString("mediaType")) || !source.provider.plex() && "episode".equals(item.optString("mediaType")))
             if (activity.browserHasPlexWatchlist(source) || !source.provider.plex() && !"series".equals(item.optString("mediaType")) &&
@@ -3775,11 +3785,17 @@ final class MediaBrowser {
     }
 
     private JSONArray plexWatchlist;
+    private boolean fullWatchlist;
 
-    private void showWatchlist() {
+    private void showWatchlist() { showWatchlist(false); }
+
+    private void refreshWatchlist() { showWatchlist(fullWatchlist); }
+
+    private void showWatchlist(boolean all) {
         section = "Watchlist";
-        screen("", this::focusPrimarySidebar);
-        buildHero("Watchlist");
+        fullWatchlist = all;
+        screen("", all ? this::showWatchlist : this::focusPrimarySidebar);
+        buildHero(all ? "Full Watchlist" : "Watchlist");
         if (!source.provider.plex()) {
             showJellyfinWatchlist();
             return;
@@ -3802,12 +3818,22 @@ final class MediaBrowser {
             loading.setVisibility(View.GONE);
             if (result != null) plexWatchlist = (JSONArray) result;
             else activity.button("Plex Watchlist could not refresh · Retry", this::showWatchlist);
-            if (plexWatchlist != null) showShelves(
-                new JSONArray().put(DirectProvider.json("title", "Watchlist", "items", plexWatchlist)),
-                this::showWatchlist, "Your Plex Watchlist is empty.");
+            if (plexWatchlist != null) renderWatchlist(plexWatchlist, "Your Plex Watchlist is empty.");
         });
     }
 
+    static JSONArray watchlistPreview(JSONArray items) {
+        if (items.length() <= 15) return items;
+        JSONArray preview = new JSONArray();
+        for (int i = 0; i < 15; i++) preview.put(items.opt(i));
+        return preview.put(DirectProvider.json("id", "watchlist-view-all", "title", "View All",
+            "label", "View All", "watchlistViewAll", true));
+    }
+
+    private void renderWatchlist(JSONArray items, String emptyMessage) {
+        showShelves(new JSONArray().put(DirectProvider.json("title", "Watchlist",
+            "items", fullWatchlist ? items : watchlistPreview(items))), this::refreshWatchlist, emptyMessage);
+    }
     private record LegacyWatchlistEntry(String label, String ratingKey, String status) {}
 
     private void previewLegacyWatchlist(JSONArray legacy, String account) {
@@ -3891,8 +3917,7 @@ final class MediaBrowser {
             if (generation != pageGeneration) return;
             loading.setVisibility(View.GONE);
             if (result instanceof JSONArray items) {
-                showShelves(new JSONArray().put(DirectProvider.json("title", "Jellyfin playlist", "items", items)),
-                    this::showWatchlist, "Your selected playlist is empty.");
+                renderWatchlist(items, "Your selected playlist is empty.");
             } else activity.button("Playlist could not refresh · Retry", this::showWatchlist);
         });
     }
@@ -3945,7 +3970,7 @@ final class MediaBrowser {
                     return true;
                 }, result -> {
                     if (generation == pageGeneration && "Watchlist".equals(section) && landingKey == null)
-                        showWatchlist();
+                        refreshWatchlist();
                     android.widget.Toast.makeText(activity, option == 0 ? "Added to playlist" : "Removed from playlist",
                         android.widget.Toast.LENGTH_SHORT).show();
                 })).setNegativeButton("Back", null).show();
@@ -3968,7 +3993,7 @@ final class MediaBrowser {
                     return add;
                 }, result -> {
                     if (generation == pageGeneration && "Watchlist".equals(section) && landingKey == null)
-                        showWatchlist();
+                        refreshWatchlist();
                     android.widget.Toast.makeText(activity, add ? "Added to Plex Watchlist" :
                         "Removed from Plex Watchlist", android.widget.Toast.LENGTH_SHORT).show();
                 });

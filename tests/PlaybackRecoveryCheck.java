@@ -6,6 +6,16 @@ public final class PlaybackRecoveryCheck {
     }
 
     public static void main(String[] args) {
+        var outage = new EndpointRecovery();
+        check(outage.failed(100, 12_000, 0) == 12_000, "honour Retry-After");
+        check(outage.remaining(12_100) == 0, "cooldown expires");
+        for (int attempt = 2; attempt <= 6; attempt++) {
+            outage.failed(100_000L * attempt, 0, 0);
+            check(!outage.exhausted(), "retry remains available at failure " + attempt);
+        }
+        outage.failed(700_000, 0, 0);
+        check(outage.exhausted(), "persistent endpoint failure cannot retry indefinitely");
+        check(!new EndpointRecovery().exhausted(), "a separate connection starts healthy");
         check(PlaybackRecovery.waitForBuffer(true, false, 3000, 3000), "brief underrun");
         check(PlaybackRecovery.waitForBuffer(true, false, 8000, 1000), "buffer still filling");
         check(!PlaybackRecovery.waitForBuffer(true, false, 6000, 5000), "mid-programme stall");

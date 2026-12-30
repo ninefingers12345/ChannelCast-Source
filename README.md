@@ -52,4 +52,4 @@ For every beta update, publish the signed beta APK as ChannelCast-TV-Beta.apk in
 
 Before publishing a beta, run `./release/Check-BetaUpgrade.ps1 -Apk path/to/ChannelCast-TV-Beta.apk -UpdateManifest channelcast-update.json` on Windows. It compares the candidate with the current beta download and rejects a change to the package ID or signing certificate, or a versionCode that does not increase. Keep the beta install in place when upgrading so Android retains its per-connection channel databases. Catalogue refresh may rebuild schedules, but custom channel definitions live in the database settings table. Clearing app storage, uninstalling, or explicitly removing a media-server connection can erase its local channel data.
 
-Beta **0.93.9-beta.73 (93)** updates in place from beta.72. Use Downloader code **1596816** or the permanent beta download above. See the [beta.73 changelog and testing limitations](release/beta.73-notes.md).
+Beta **0.93.9-beta.74 (94)** updates in place from beta.73. Use Downloader code **1596816** or the permanent beta download above. See the [beta.74 changelog and testing limitations](release/beta.74-notes.md).

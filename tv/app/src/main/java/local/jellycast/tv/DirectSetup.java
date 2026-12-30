@@ -100,6 +100,11 @@ final class DirectSetup {
                     if (guide.provider.plex()) checkSavedPlex(guide);
                     else resume(guide);
                 });
+            } else if (activity.startsInMediaBrowser()) {
+                activate(guide);
+                activity.after(1500, () -> {
+                    if (activity.canRefreshDirect(guide)) syncLibraries(guide, null, false);
+                });
             } else recoverSavedGuide(guide);
         });
     }

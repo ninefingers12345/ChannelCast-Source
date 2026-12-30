@@ -14,6 +14,7 @@ final class MediaRequestTrace extends EventListener {
     private boolean connectedDuringCall;
     private int connection;
     private long responseAt, connectedAt;
+    private long dnsStarted, dnsMs = -1, connectStarted, connectMs = -1, tlsStarted, tlsMs = -1;
     private volatile long bytes, lastBytesAt;
     private long expected = -1;
     private String contentRange = "";
@@ -27,10 +28,26 @@ final class MediaRequestTrace extends EventListener {
         this.diagnostics = diagnostics;
     }
 
-    @Override public void connectStart(Call call, InetSocketAddress address, Proxy proxy) {
-        connectedDuringCall = true;
+    @Override public void dnsStart(Call call, String domain) { dnsStarted = SystemClock.elapsedRealtime(); }
+
+    @Override public void dnsEnd(Call call, String domain, java.util.List<java.net.InetAddress> addresses) {
+        dnsMs = SystemClock.elapsedRealtime() - dnsStarted;
     }
 
+    @Override public void connectStart(Call call, InetSocketAddress address, Proxy proxy) {
+        connectedDuringCall = true;
+        connectStarted = SystemClock.elapsedRealtime();
+    }
+
+    @Override public void connectEnd(Call call, InetSocketAddress address, Proxy proxy, okhttp3.Protocol protocol) {
+        connectMs = SystemClock.elapsedRealtime() - connectStarted;
+    }
+
+    @Override public void secureConnectStart(Call call) { tlsStarted = SystemClock.elapsedRealtime(); }
+
+    @Override public void secureConnectEnd(Call call, okhttp3.Handshake handshake) {
+        tlsMs = SystemClock.elapsedRealtime() - tlsStarted;
+    }
     @Override public void connectionAcquired(Call call, Connection value) {
         connection = System.identityHashCode(value);
         connectedAt = SystemClock.elapsedRealtime();
@@ -55,8 +72,12 @@ final class MediaRequestTrace extends EventListener {
                 try {
                     long read = super.read(sink, count);
                     if (read > 0) {
-                        bytes += read;
                         lastBytesAt = SystemClock.elapsedRealtime();
+                        if (bytes == 0) diagnostics.accept("Media first byte revision=" + revision +
+                            " request_ms=" + (lastBytesAt - startedAt) + " headers_ms=" + (responseAt - startedAt) +
+                            " dns_ms=" + dnsMs + " connect_ms=" + connectMs + " tls_ms=" + tlsMs +
+                            connectionDetails());
+                        bytes += read;
                     }
                     return read;
                 } catch (java.io.IOException failure) {
