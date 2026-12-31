@@ -44,6 +44,8 @@ final class RememberedSession {
         }
     }
 
+    boolean hasStoredLogin() { return preferences.contains(SESSION); }
+
     String read(String origin) {
         String saved = preferences.getString(SESSION, "");
         if (saved.isEmpty()) return null;

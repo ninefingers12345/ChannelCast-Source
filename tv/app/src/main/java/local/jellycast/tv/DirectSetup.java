@@ -24,6 +24,8 @@ final class DirectSetup {
     private boolean refreshing;
     private String linkingAccount;
     private boolean checkingPlex;
+    private final android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());
+    private Runnable guideMonitor;
 
     DirectSetup(MainActivity activity) {
         this.activity = activity;
@@ -35,7 +37,10 @@ final class DirectSetup {
     }
 
     boolean hasActive() { return !preferences.getString("active", "").isEmpty(); }
-    void selectManaged() { preferences.edit().remove("active").apply(); }
+    void selectManaged() {
+        cancelGuideMonitor();
+        preferences.edit().remove("active").apply();
+    }
 
     private RememberedSession credentials(String id) {
         return new RememberedSession(activity.getSharedPreferences("jellycast-provider-" + id, Context.MODE_PRIVATE));
@@ -58,7 +63,10 @@ final class DirectSetup {
                 JSONObject connection = config(id);
                 String name = connection.optString("name", "Media server");
                 String provider = connection.optString("kind").equals("plex") ? "Plex" : "Jellyfin";
-                activity.button(name + "  ·  " + provider, () -> open(id));
+                boolean homeProfile = preferences.contains("plexHomeGroup:" + id) || preferences.contains("plexHomeMember:" + id);
+                if (homeProfile && "Plex".equals(provider)) {
+                    activity.button("Reauthorise " + name + " · " + provider, this::plex);
+                } else activity.button(name + "  ·  " + provider, () -> open(id));
                 activity.button("Remove " + name, () -> TvTheme.dialog(activity).setTitle("Remove " + name + "?")
                     .setMessage("Remove the saved sign-in and local channel guide for this connection.")
                     .setNegativeButton("Cancel", null).setPositiveButton("Remove", (dialog, chosen) -> {
@@ -78,18 +86,7 @@ final class DirectSetup {
 
     private void open(String id) {
         activity.startupConnection("Restoring your channels…", 1200, reporter -> {
-            JSONObject config = config(id);
-            String origin = config.getString("origin");
-            String token = credentials(id).read(origin);
-            if (token == null) throw new IllegalStateException("This media server needs a new sign-in.");
-            DirectProvider provider = new DirectProvider(config.getString("kind"), origin, config.getString("name"),
-                config.getString("user"), device, token, BuildConfig.DEBUG);
-            provider.restorePlexRoute(config.optString("plexRoute"));
-            try { return new DirectGuide(activity, id, provider); }
-            catch (android.database.sqlite.SQLiteException damaged) {
-                activity.logGuideFailure("open", provider.kind, damaged);
-                throw new IllegalStateException("The saved guide database could not be opened. ChannelCast kept it so your settings can be recovered.");
-            }
+            return restoreSavedConnection(id);
         }, result -> {
             DirectGuide guide = (DirectGuide)result;
             if (guide.ready()) {
@@ -109,6 +106,163 @@ final class DirectSetup {
         });
     }
 
+    private DirectGuide restoreSavedConnection(String id) throws Exception {
+        JSONObject config = config(id);
+        String origin = config.getString("origin");
+        String token = credentials(id).read(origin);
+        if (token == null) throw new IllegalStateException("This media server needs a new sign-in.");
+        DirectProvider provider = new DirectProvider(config.getString("kind"), origin, config.getString("name"),
+            config.getString("user"), device, token, BuildConfig.DEBUG);
+        provider.restorePlexRoute(config.optString("plexRoute"));
+        provider.jellyfinProfileName = config.optString("profileName");
+        try { return new DirectGuide(activity, id, provider); }
+        catch (android.database.sqlite.SQLiteException damaged) {
+            activity.logGuideFailure("open", provider.kind, damaged);
+            throw new IllegalStateException("The saved guide database could not be opened. ChannelCast kept it so your settings can be recovered.");
+        }
+    }
+
+    android.app.AlertDialog showBrowserAccounts(DirectGuide current) {
+        List<String> labels = new ArrayList<>();
+        List<Runnable> actions = new ArrayList<>();
+        for (String key : new java.util.TreeSet<>(preferences.getAll().keySet())) {
+            if (!key.startsWith("connection:")) continue;
+            String id = key.substring("connection:".length());
+            if (id.equals(current.connection)) continue;
+            try {
+                JSONObject saved = config(id);
+                String name = saved.optString("name", "Media server");
+                String origin = saved.getString("origin");
+                if (current.provider.plex() || !"jellyfin".equals(saved.optString("kind")) || !credentials(id).hasStoredLogin()) continue;
+                String profile = saved.optString("profileName").strip();
+                String identifier = saved.optString("user");
+                String hint = profile.isEmpty() && name.equals(current.provider.name) && identifier.length() >= 4
+                    ? " · …" + identifier.substring(identifier.length() - 4) : "";
+                labels.add((profile.isEmpty() ? name : profile + " · " + name) + " · " +
+                    android.net.Uri.parse(origin).getHost() + hint);
+                actions.add(() -> activity.load(() -> restoreSavedConnection(id), result -> {
+                    if (!activity.usesDirect(current)) return;
+                    DirectGuide guide = (DirectGuide)result;
+                    preferences.edit().putString("active", guide.connection).apply();
+                    activity.connectBrowserAccount(guide);
+                    monitor(guide);
+                }));
+            } catch (Exception invalid) { /* Ignore invalid stored connection entries. */ }
+        }
+        if (current.provider.plex()) {
+            labels.add("Switch Plex Home profile");
+            actions.add(() -> showPlexHome(current));
+        }
+        labels.add("Add another account");
+        actions.add(() -> { if (current.provider.plex()) plex(); else jellyfinSignIn(current.provider.origin); });
+        labels.add("Sign out");
+        actions.add(() -> TvTheme.dialog(activity).setTitle("Sign out of " + current.provider.name + "?")
+            .setNegativeButton("Cancel", null).setPositiveButton("Sign out", (dialog, which) -> activity.signOut()).show());
+        return activity.showBrowserAccountMenu(browserProfileName(current), labels, actions);
+    }
+
+    String browserProfileName(DirectGuide guide) {
+        if (!guide.provider.plex() && !guide.provider.jellyfinProfileName.isBlank()) return guide.provider.jellyfinProfileName;
+        return preferences.getString("plexHomeLabel:" + guide.connection, guide.provider.name);
+    }
+
+    String browserProfilePhoto(DirectGuide guide) {
+        return preferences.getString("plexHomePhoto:" + guide.connection, "");
+    }
+    String browserProfileScope(DirectGuide guide) {
+        String group = preferences.getString("plexHomeGroup:" + guide.connection, guide.connection);
+        return group.equals(guide.connection) ? "" : ":profile:" + guide.connection;
+    }
+
+    private void showPlexHome(DirectGuide current) {
+        activity.load(() -> {
+            String account = plexAccount(current.connection).read("https://plex.tv");
+            if (account == null) throw new IllegalStateException("Reconnect Plex to use Plex Home.");
+            return DirectProvider.plexHomeMembers(device, account, plexFixture);
+        }, result -> {
+            if (!activity.usesDirect(current)) return;
+            List<String> labels = new ArrayList<>();
+            List<Runnable> actions = new ArrayList<>();
+            for (Object value : (List<?>)result) {
+                DirectProvider.PlexHomeMember member = (DirectProvider.PlexHomeMember)value;
+                labels.add(member.title() + (member.managed() ? " · Managed" : "") + (member.protectedPin() ? " · PIN" : ""));
+                actions.add(() -> choosePlexHome(current, member));
+            }
+            if (labels.isEmpty()) activity.message("Plex found no available Home profiles.");
+            else activity.showBrowserAccountMenu("Plex Home", labels, actions)
+                .setOnCancelListener(ignored -> { if (activity.usesDirect(current)) showBrowserAccounts(current); });
+        });
+    }
+
+    private void choosePlexHome(DirectGuide current, DirectProvider.PlexHomeMember member) {
+        if (!member.protectedPin()) {
+            switchPlexProfile(current, member, "");
+            return;
+        }
+        EditText pin = new EditText(activity);
+        pin.setSingleLine(true);
+        pin.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_VARIATION_PASSWORD);
+        pin.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(4)});
+        pin.setHint("Four-digit PIN");
+        var dialog = TvTheme.dialog(activity).setTitle(member.title()).setView(pin)
+            .setNegativeButton("Cancel", null).setPositiveButton("Switch", null).create();
+        dialog.show();
+        dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener(ignored -> {
+            String code = pin.getText().toString();
+            if (!code.matches("[0-9]{4}")) { pin.setError("Enter four digits"); return; }
+            pin.setText("");
+            dialog.dismiss();
+            switchPlexProfile(current, member, code);
+        });
+        dialog.setOnDismissListener(ignored -> pin.setText(""));
+        pin.requestFocus();
+    }
+
+    private void switchPlexProfile(DirectGuide current, DirectProvider.PlexHomeMember member, String pin) {
+        activity.load(() -> {
+            String account = plexAccount(current.connection).read("https://plex.tv");
+            if (account == null) throw new IllegalStateException("Reconnect Plex to switch Home profiles.");
+            String group = preferences.getString("plexHomeGroup:" + current.connection, current.connection);
+            String original = preferences.getString("plexHomeMember:" + group, "");
+            if (original.isEmpty()) original = DirectProvider.plexHomeIdentity(device, account, plexFixture);
+            String nextToken;
+            try { nextToken = DirectProvider.switchPlexHome(device, account, member, pin, plexFixture); }
+            catch (DirectProvider.Rejected rejected) {
+                if (member.protectedPin() && (rejected.status == 401 || rejected.status == 403))
+                    throw new IllegalStateException("Plex rejected the PIN or sign-in. Try again.");
+                throw rejected;
+            }
+            JSONArray servers = DirectProvider.plexServers(device, nextToken, plexFixture);
+            DirectProvider.Connected match = null;
+            for (int i = 0; i < servers.length(); i++) {
+                JSONObject server = servers.optJSONObject(i);
+                if (!current.provider.user.equals(DirectProvider.field(server, "clientIdentifier"))) continue;
+                match = DirectProvider.plexConnect(server, device, plexFixture,
+                    preferences.getBoolean(plexLanKey(server), false) || current.provider.origin.startsWith("http://"));
+                break;
+            }
+            if (match == null) throw new IllegalStateException("This Plex profile cannot access the current server.");
+            String id = original.equals(member.id()) ? group :
+                UUID.nameUUIDFromBytes(("plex-home:" + group + ":" + member.id()).getBytes(StandardCharsets.UTF_8)).toString();
+            DirectGuide guide = new DirectGuide(activity, id, match.provider);
+            if (guide.browserLibraries().length() == 0) guide.cache.set("libraries", match.libraries.toString());
+            if (!preferences.edit().putString("plexHomeMember:" + group, original)
+                .putString("plexHomeGroup:" + id, group).putString("plexHomeLabel:" + id, member.title())
+                .putString("plexHomePhoto:" + id, member.photo()).commit())
+                throw new IllegalStateException("The TV could not save the Plex Home profile.");
+            savePlexEndpoint(id, match.provider, nextToken);
+            return guide;
+        }, result -> {
+            if (!activity.usesDirect(current)) return;
+            DirectGuide guide = (DirectGuide)result;
+            preferences.edit().putString("active", guide.connection).apply();
+            activity.connectBrowserAccount(guide);
+            monitor(guide);
+            if (!guide.ready()) activity.after(1500, () -> {
+                if (activity.canRefreshDirect(guide)) syncLibraries(guide, null, false);
+            });
+        });
+    }
     private void recoverSavedGuide(DirectGuide guide) {
         activity.startupConnection("Recovering your programme guide…", 200, reporter -> {
             try {
@@ -295,12 +449,17 @@ final class DirectSetup {
                 for (String key : preferences.getAll().keySet()) {
                     if (!key.startsWith("connection:")) continue;
                     String id = key.substring("connection:".length());
+                    String homeRoot = preferences.getString("plexHomeGroup:" + id, id);
+                    if (!homeRoot.equals(id)) continue;
                     JSONObject previous = config(id);
                     if (!"plex".equals(previous.optString("kind")) || !connected.provider.user.equals(previous.optString("user"))) continue;
                     String oldOrigin = previous.optString("origin");
                     String oldAccess = credentials(id).read(oldOrigin);
                     String oldAccount = plexAccount(id).read("https://plex.tv");
                     if (!connected.provider.token.equals(oldAccess) && !account.equals(oldAccount)) continue;
+                    String homeMember = preferences.getString("plexHomeMember:" + id, "");
+                    if (!homeMember.isEmpty() && !homeMember.equals(DirectProvider.plexHomeIdentity(device, account, plexFixture)))
+                        continue;
                     DirectGuide existing = new DirectGuide(activity, id, connected.provider);
                     if (!existing.ready()) continue;
                     savePlexEndpoint(id, connected.provider, account);
@@ -321,7 +480,8 @@ final class DirectSetup {
             throw new IllegalStateException("The TV could not save the Plex connection securely.");
         if (!preferences.edit().putString("connection:" + id, provider.config().toString()).commit())
             throw new IllegalStateException("The TV could not save the Plex address.");
-        plexAccount(id).save("https://plex.tv", account);
+        if (!plexAccount(id).save("https://plex.tv", account))
+            throw new IllegalStateException("The TV could not save the Plex account securely.");
     }
 
     DirectProvider alternativePlaybackEndpoint(DirectGuide guide, String failingOrigin) throws Exception {
@@ -586,13 +746,19 @@ final class DirectSetup {
     }
 
     private void monitor(DirectGuide guide) {
-        activity.after(60 * 60 * 1000, () -> {
+        cancelGuideMonitor();
+        guideMonitor = () -> {
             if (!activity.usesDirect(guide) || activity.isFinishing()) return;
             refreshIfNeeded(guide);
             monitor(guide);
-        });
+        };
+        main.postDelayed(guideMonitor, 60 * 60 * 1000);
     }
 
+    private void cancelGuideMonitor() {
+        if (guideMonitor != null) main.removeCallbacks(guideMonitor);
+        guideMonitor = null;
+    }
     private JSONArray libraries(DirectGuide guide) throws Exception {
         return new JSONArray(guide.cache.value("libraries","[]"));
     }
@@ -990,5 +1156,8 @@ final class DirectSetup {
         activity.deleteDatabase("jellycast-direct-" + id + ".sqlite");
     }
 
-    void close() { sync.shutdown(); }
+    void close() {
+        cancelGuideMonitor();
+        sync.shutdown();
+    }
 }

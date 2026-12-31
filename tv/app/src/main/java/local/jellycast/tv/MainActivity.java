@@ -807,21 +807,46 @@ public final class MainActivity extends Activity {
         gatewayClockOffset = 0;
     }
 
-    void connectDirect(DirectGuide next) {
+    String browserProfileName(DirectGuide guide) { return directSetup.browserProfileName(guide); }
+
+    String browserProfilePhoto(DirectGuide guide) { return directSetup.browserProfilePhoto(guide); }
+    String browserProfileScope(DirectGuide guide) { return directSetup.browserProfileScope(guide); }
+    void connectDirect(DirectGuide next) { connectDirect(next, false); }
+
+    void connectBrowserAccount(DirectGuide next) {
+        getPreferences(MODE_PRIVATE).edit().remove("chooseConnectionOnLaunch").apply();
+        connectDirect(next, true);
+    }
+
+    android.app.AlertDialog openBrowserAccounts(DirectGuide current) {
+        return usesDirect(current) ? directSetup.showBrowserAccounts(current) : null;
+    }
+
+    android.app.AlertDialog showBrowserAccountMenu(String title, java.util.List<String> labels, java.util.List<Runnable> actions) {
+        return settingsMenu(title, labels.toArray(new String[0]), actions, null);
+    }
+
+    private void connectDirect(DirectGuide next, boolean openBrowser) {
         boolean resumeAfterRediscovery = startingLastChannel && direct != null && direct.connection.equals(next.connection);
         endPlayback("connection_replaced");
         retryStartupChannel = resumeAfterRediscovery;
         resetGuide();
         token = null;
+        if (mediaBrowserSource != next) discardBrowser();
         direct = next;
         base = next.provider.origin;
-        if (retryStartupChannel || startupHomePending || returnChannel != null) showStartupHome();
+        if (openBrowser) {
+            returnChannel = null;
+            startupHomePending = false;
+            showMediaBrowser();
+        } else if (retryStartupChannel || startupHomePending || returnChannel != null) showStartupHome();
         else showChannels();
     }
 
     void connectManaged() {
         getPreferences(MODE_PRIVATE).edit().remove("chooseConnectionOnLaunch").apply();
         directSetup.selectManaged();
+        discardBrowser();
         direct = null;
         resetGuide();
         base = getPreferences(MODE_PRIVATE).getString("gateway", BuildConfig.DEBUG ? BuildConfig.API_ORIGIN : "");
@@ -831,6 +856,7 @@ public final class MainActivity extends Activity {
 
     void switchConnection() {
         endPlayback("connection_switch");
+        discardBrowser();
         direct = null;
         token = null;
         resetGuide();
@@ -847,12 +873,13 @@ public final class MainActivity extends Activity {
         if (direct == updated && foreground) refreshVisibleGuide();
     }
 
-    private void settingsMenu(String title, String[] labels, java.util.List<Runnable> actions, Runnable previous) {
+    private android.app.AlertDialog settingsMenu(String title, String[] labels, java.util.List<Runnable> actions, Runnable previous) {
         android.app.AlertDialog dialog = TvTheme.dialog(this).setTitle(title)
             .setItems(labels, (popup, index) -> actions.get(index).run()).create();
         if (previous != null) dialog.setOnCancelListener(ignored -> previous.run());
         dialog.show();
         dialog.getListView().setSelector(focusBackground(TvTheme.surface()));
+        return dialog;
     }
 
     private void applyAppearance(TvTheme.Preset preset) {
@@ -1778,6 +1805,11 @@ public final class MainActivity extends Activity {
     private MediaBrowser mediaBrowser;
     private DirectGuide mediaBrowserSource;
 
+    private void discardBrowser() {
+        if (mediaBrowser != null) mediaBrowser.dispose();
+        mediaBrowser = null;
+        mediaBrowserSource = null;
+    }
     private void showMediaBrowser() {
         if (whatsOnPage != null) whatsOnPage.dismiss();
         endPlayback("open_media_browser");
@@ -6602,7 +6634,8 @@ public final class MainActivity extends Activity {
         if (mediaBrowserReturn != null || row == null || player == null) return;
         String id = row.optString("id");
         closeMiniGuide();
-        if (id.equals(playerChannel) && !reconnecting && !switching && player.getPlayerError() == null) return;
+        if (id.equals(playerChannel) && player.getMediaItemCount() > 0 &&
+            !reconnecting && !switching && player.getPlayerError() == null) return;
         queuedEpisode = null;
         if (guideVisible) returnToVideo();
         channelId = id;
@@ -7572,8 +7605,7 @@ public final class MainActivity extends Activity {
         endPlayback("sign_out");
         if (direct != null) {
             directSetup.signOut(direct);
-            mediaBrowser = null;
-            mediaBrowserSource = null;
+            discardBrowser();
             getPreferences(MODE_PRIVATE).edit().putBoolean("chooseConnectionOnLaunch", true).apply();
             direct = null;
             base = "";
@@ -7654,6 +7686,7 @@ public final class MainActivity extends Activity {
         closeStartup();
         progress.removeCallbacks(expireSleepTimer);
         endPlayback("activity_destroy");
+        discardBrowser();
         if (localPreview) closeSession("/auth/session", token);
         network.shutdown();
         playbackNetwork.shutdown();

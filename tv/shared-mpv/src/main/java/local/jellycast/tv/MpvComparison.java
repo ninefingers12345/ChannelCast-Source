@@ -43,12 +43,13 @@ final class MpvComparison extends SurfaceView implements SurfaceHolder.Callback 
     private boolean loaded;
     private volatile long lastPosition;
     private java.util.function.LongConsumer positionListener;
-    private Consumer<String> disposalListener;
+    private Consumer<String> diagnostics;
+    private boolean firstRestart;
     private long lastTimelineSample;
 
-    void observePlayback(java.util.function.LongConsumer position, Consumer<String> disposal) {
+    void observePlayback(java.util.function.LongConsumer position, Consumer<String> events) {
         positionListener = position;
-        disposalListener = disposal;
+        diagnostics = events;
     }
 
     void seekTo(long positionMs) {
@@ -106,7 +107,14 @@ final class MpvComparison extends SurfaceView implements SurfaceHolder.Callback 
                 player = MpvPlayer.Companion.create(getContext().getApplicationContext(), new MpvPlayer.Listener() {
                     @Override public void onEvent(MpvEvent event) {
                         main.post(() -> {
-                            if (stopped.get() || !(event instanceof MpvEvent.EndFile end)) return;
+                            if (stopped.get()) return;
+                            if (event instanceof MpvEvent.StartFile) reportStage("start-file");
+                            else if (event instanceof MpvEvent.FileLoaded) reportStage("file-loaded");
+                            else if (event instanceof MpvEvent.PlaybackRestart && !firstRestart) {
+                                firstRestart = true;
+                                reportStage("playback-restart");
+                            }
+                            if (!(event instanceof MpvEvent.EndFile end)) return;
                             if (end.getReason() == EndFileReason.Error || end.getReason() == EndFileReason.Redirect)
                                 fail("mpv ended with " + end.getReason() + " / " + end.getError());
                             else if (end.getReason() == EndFileReason.Eof) {
@@ -141,6 +149,8 @@ final class MpvComparison extends SurfaceView implements SurfaceHolder.Callback 
                 });
                 if (stopped.get() || !surface.isValid()) return;
                 player.attachSurfaces(surface, null, 1, 0, "gpu-next");
+                reportStage("surface-attached");
+                reportStage("load-file-submitted");
                 player.command("loadfile", url);
                 loaded = true;
                 main.post(sample);
@@ -180,7 +190,10 @@ final class MpvComparison extends SurfaceView implements SurfaceHolder.Callback 
                 String state = Boolean.TRUE.equals(player.getFlag("pause")) ? "paused"
                     : Boolean.TRUE.equals(player.getFlag("paused-for-cache")) ? "buffering" : "playing";
                 lastPosition = millis("time-pos");
-                advanced |= lastPosition > startPosition + 100;
+                if (!advanced && lastPosition > startPosition + 100) {
+                    advanced = true;
+                    reportStage("position-advanced");
+                }
                 long position = lastPosition;
                 if (positionListener != null) main.post(() -> {
                     if (!stopped.get()) positionListener.accept(position);
@@ -241,10 +254,10 @@ final class MpvComparison extends SurfaceView implements SurfaceHolder.Callback 
             try {
                 long position = loaded ? millis("time-pos") : startPosition;
                 long duration = loaded ? millis("duration") : 0;
-                if (disposalListener != null) {
+                if (diagnostics != null) {
                     String event = "Playback engine disposed engine=mpv session=" + session + " reason=" + reason +
                         " position_ms=" + position + " duration_ms=" + duration;
-                    main.post(() -> disposalListener.accept(event));
+                    main.post(() -> diagnostics.accept(event));
                 }
                 if (timeline != null) timeline.report("stopped", completed && duration > 0 ? duration : position, duration);
                 if (loaded && savePosition != null) savePosition.accept(completed ? 0 : position);
@@ -259,6 +272,11 @@ final class MpvComparison extends SurfaceView implements SurfaceHolder.Callback 
         worker.shutdown();
     }
 
+    private void reportStage(String stage) {
+        Consumer<String> listener = diagnostics;
+        if (listener != null) listener.accept("mpv " + stage + " session=" + session +
+            " elapsed_ms=" + (SystemClock.elapsedRealtime() - started));
+    }
     private File writeTrustRoots() throws Exception {
         TrustManagerFactory factory = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
         factory.init((KeyStore) null);

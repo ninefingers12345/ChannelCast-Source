@@ -15,11 +15,13 @@ final class DiagnosticStore extends SQLiteOpenHelper {
     interface Callback<T> { void accept(T value); }
 
     private static final String LEGACY = "playbackDiagnostics";
+    private static final long PRUNE_INTERVAL_MS = 60_000;
     private static DiagnosticStore instance;
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final SharedPreferences preferences;
     private final Context context;
     private String build;
+    private long nextPruneAt;
 
     static synchronized DiagnosticStore open(Context context, SharedPreferences legacy) {
         if (instance == null) instance = new DiagnosticStore(context.getApplicationContext(), legacy);
@@ -57,7 +59,8 @@ final class DiagnosticStore extends SQLiteOpenHelper {
     void count(Callback<Long> callback) {
         worker.execute(() -> {
             long[] count = {-1};
-            access(db -> count[0] = android.database.DatabaseUtils.queryNumEntries(db, "events"));
+            access(db -> count[0] = android.database.DatabaseUtils.queryNumEntries(db, "events", "at_ms >= ?",
+                new String[]{Long.toString(DiagnosticRetention.cutoff(System.currentTimeMillis()))}));
             callback.accept(count[0]);
         });
     }
@@ -104,9 +107,13 @@ final class DiagnosticStore extends SQLiteOpenHelper {
     private void access(Callback<SQLiteDatabase> operation) {
         try {
             SQLiteDatabase db = getWritableDatabase();
-            long cutoff = DiagnosticRetention.cutoff(System.currentTimeMillis());
             if (build == null) identifyInstall(db);
-            db.delete("events", "at_ms < ?", new String[]{Long.toString(cutoff)});
+            long elapsed = android.os.SystemClock.elapsedRealtime();
+            if (elapsed >= nextPruneAt) {
+                long cutoff = DiagnosticRetention.cutoff(System.currentTimeMillis());
+                db.delete("events", "at_ms < ?", new String[]{Long.toString(cutoff)});
+                nextPruneAt = elapsed + PRUNE_INTERVAL_MS;
+            }
             operation.accept(db);
         } catch (SQLiteException | java.io.IOException | java.security.NoSuchAlgorithmException |
                  android.content.pm.PackageManager.NameNotFoundException failure) {

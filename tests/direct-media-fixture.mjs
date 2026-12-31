@@ -78,7 +78,7 @@ const server = createServer(async (req,res) => {
         const mode = url.searchParams.get('mode') ?? '';
         if (mode === 'close') {
             for (const socket of mediaSockets) socket.destroy();
-        } else if (['', 'unavailable', '502', '503', '504', 'persistent-502', 'persistent-503', 'persistent-504', 'interrupt', 'socket-timeout'].includes(mode)) {
+        } else if (['', 'unavailable', '502', '503', '504', 'persistent-502', 'persistent-503', 'persistent-504', 'interrupt', 'socket-timeout', 'session-timeout'].includes(mode)) {
             mediaFault = mode;
         } else {
             return json(400, {});
@@ -105,6 +105,12 @@ const server = createServer(async (req,res) => {
     }
     if (plex) {
         const container = value => json(200,{MediaContainer:value});
+        if (process.env.CHANNELCAST_PLEX_HOME_FIXTURE && url.pathname === '/library/all' && url.searchParams.has('guid')) {
+            if (req.headers['x-plex-token'] !== plexServerToken) return json(401,{});
+            const guid = url.searchParams.get('guid');
+            const key = 'plex://movie/' + '1'.padStart(24,'0');
+            return container({Metadata:guid === key ? [{...plexRows(movies.slice(0,1))[0],guid:key}] : []});
+        }
         if (url.pathname === '/library/all') {
             if (url.searchParams.get('director') === '500' && url.searchParams.get('type') === '1')
                 return container({Metadata:plexRows(movies.slice(0,1)).map(item => ({...item,Director:[plexPerson]}))});
@@ -117,6 +123,34 @@ const server = createServer(async (req,res) => {
         if (url.pathname === '/api/v2/pins' && req.method === 'POST') return json(201,{id:215,code:'A2F4'});
         if (url.pathname === '/api/v2/pins/215') return json(200,{authToken:'fixture-plex-account'});
         const access = req.headers['x-plex-token'];
+        if (process.env.CHANNELCAST_PLEX_HOME_FIXTURE && url.pathname === '/api/home/users') {
+            if (!['fixture-plex-account', 'fixture-plex-managed'].includes(access)) return json(401,{});
+            return res.writeHead(200, {'Content-Type':'application/xml'}).end(
+                '<MediaContainer><User id="34" title="Fixture owner" protected="0" restricted="0"/>' +
+                '<User id="35" title="Fixture child" protected="1" restricted="1" thumb="https://avatars.plex.tv/fixture.png"/>' +
+                '<User id="36" title="Fixture guest" protected="0" restricted="1" thumb="http://invalid.test/avatar"/></MediaContainer>');
+        }
+        if (process.env.CHANNELCAST_PLEX_HOME_FIXTURE && /^\/api\/home\/users\/(34|35)\/switch$/.test(url.pathname)) {
+            if (req.method !== 'POST' || !['fixture-plex-account','fixture-plex-managed'].includes(access))
+                return json(401,{});
+            const child = url.pathname.includes('/35/');
+            if (child && url.searchParams.get('pin') !== '1234') return json(403,{});
+            return res.writeHead(200, {'Content-Type':'application/xml'}).end(
+                '<user authenticationToken="' + (child ? 'fixture-plex-managed' : 'fixture-plex-account') + '"/>');
+        }
+        if (process.env.CHANNELCAST_PLEX_HOME_FIXTURE && url.pathname === '/api/v2/user' &&
+            access === 'fixture-plex-managed') return json(200,{id:35});
+        if (process.env.CHANNELCAST_PLEX_HOME_FIXTURE && url.pathname === '/api/v2/resources' &&
+            access === 'fixture-plex-managed') return json(200,[{name:'Fixture Plex',provides:'server',clientIdentifier:machine,
+                accessToken:plexServerToken,connections:[{local:true,uri:'http://127.0.0.1:'+port}]}]);
+        if (process.env.CHANNELCAST_PLEX_HOME_FIXTURE && url.pathname === '/library/sections/watchlist/all') {
+            if (access !== 'fixture-plex-account') return json(401,{});
+            const offset = Number(url.searchParams.get('X-Plex-Container-Start') ?? 0);
+            const limit = Number(url.searchParams.get('X-Plex-Container-Size') ?? 12);
+            const entries = Array.from({length:25}, (_, n) => ({type:'movie', title:'Fixture Watchlist ' + n,
+                ratingKey:(n + 1).toString(16).padStart(24,'0')}));
+            return container({Metadata:entries.slice(offset,offset + limit),totalSize:entries.length});
+        }
         if (url.pathname === '/api/v2/user') {
             const accepted = access === 'fixture-plex-account' && !process.env.JELLYCAST_FIXTURE_PLEX_REVOKED;
             events.push(accepted ? 'plex-account-validated' : 'plex-account-rejected');
@@ -507,10 +541,11 @@ const server = createServer(async (req,res) => {
             }
         }
         const range=/^bytes=(\d+)-(\d*)$/.exec(req.headers.range ?? '');
-        if (mediaFault === 'socket-timeout') {
-            mediaFault = '';
+        if (mediaFault === 'socket-timeout' || mediaFault === 'session-timeout') {
+            const sessionTimeout = mediaFault === 'session-timeout';
+            if (!sessionTimeout) mediaFault = '';
             events.push('media-socket-timeout');
-            const timeout = setTimeout(() => socket.destroy(), 3000);
+            const timeout = setTimeout(() => socket.destroy(), sessionTimeout ? 35_000 : 3000);
             res.once('close', () => clearTimeout(timeout));
             return;
         }

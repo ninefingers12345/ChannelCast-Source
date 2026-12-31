@@ -108,6 +108,20 @@ final class MediaBrowser {
         else refreshHome();
     }
 
+    void dispose() {
+        pageGeneration++;
+        cancelSearch();
+        cancelHomeLoads();
+        stopFeatured();
+        if (directoryRequest != null) directoryRequest.cancel(true);
+        if (heroRequest != null) heroRequest.cancel(true);
+        if (libraryTabAnimation != null) libraryTabAnimation.cancel();
+        portraitRequests.values().forEach(Runnable::run);
+        portraitRequests.clear();
+        heroCache.evictAll();
+        thumbnailCache.evictAll();
+        profilePhoto = null;
+    }
     private void loadCatalogue(Runnable done) {
         if (titles != null) { done.run(); return; }
         activity.load(() -> {
@@ -530,11 +544,13 @@ final class MediaBrowser {
     private ImageView heroArt, heroLogo;
     private FrameLayout heroVisual;
     private FrameLayout heroFrame;
+    private Bitmap profilePhoto;
+    private boolean profilePhotoLoaded;
     private java.util.concurrent.Future<?> heroRequest;
     private long heroSelection;
     private static final class Shelf {
         final String title;
-        final JSONArray items;
+        JSONArray items;
         final boolean continuing;
         final List<View> cards = new ArrayList<>();
         final java.util.Set<String> ids = new java.util.HashSet<>();
@@ -578,6 +594,7 @@ final class MediaBrowser {
         section = "Home";
         screen("", this::focusPrimarySidebar);
         buildHero("");
+        addAccountAvatar();
         if (homeRows != null) showShelves(homeRows, this::refreshHome, "No video rows are available. Open Library to browse titles.");
         else {
             FrameLayout loading = placeholders();
@@ -597,10 +614,52 @@ final class MediaBrowser {
         }
     }
 
+    private void addAccountAvatar() {
+        FrameLayout avatar = new FrameLayout(activity);
+        avatar.setTag("media.account");
+        avatar.setFocusable(true);
+        String profileName = activity.browserProfileName(source);
+        avatar.setContentDescription("Accounts · " + profileName);
+        avatar.setBackground(TvTheme.panel(activity, TvTheme.surface(), 0, 26));
+        avatar.setClipToOutline(true);
+        String name = profileName.strip();
+        String first = name.isEmpty() ? "C" : new String(Character.toChars(name.codePointAt(0)));
+        TextView initial = label(first.toUpperCase(Locale.ROOT), 20, TvTheme.primary());
+        initial.setGravity(Gravity.CENTER);
+        avatar.addView(initial, new FrameLayout.LayoutParams(-1, -1));
+        ImageView image = new ImageView(activity);
+        image.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        avatar.addView(image, new FrameLayout.LayoutParams(-1, -1));
+        Runnable updatePhoto = () -> {
+            image.setImageBitmap(profilePhoto);
+            image.setVisibility(profilePhoto == null ? View.GONE : View.VISIBLE);
+        };
+        updatePhoto.run();
+        avatar.setOnFocusChangeListener((view, focused) -> {
+            avatar.setForeground(focused ? TvTheme.panel(activity, TvTheme.transparent(), mediaGold(), 26) : null);
+        });
+        avatar.setOnClickListener(view -> activity.openBrowserAccounts(source));
+        FrameLayout.LayoutParams bounds = new FrameLayout.LayoutParams(dp(48), dp(48), Gravity.TOP | Gravity.END);
+        bounds.topMargin = dp(10);
+        bounds.setMarginEnd(dp(24));
+        heroFrame.addView(avatar, bounds);
+        String plexPhoto = activity.browserProfilePhoto(source);
+        if (!profilePhotoLoaded && (!source.provider.plex() || !plexPhoto.isEmpty())) avatar.postDelayed(() -> {
+            if (!avatar.isAttachedToWindow()) return;
+            activity.loadBrowserHome(() -> {
+                try { return source.provider.browserProfilePhoto(plexPhoto); }
+                catch (Exception unavailable) { return null; }
+            }, result -> {
+                profilePhotoLoaded = true;
+                profilePhoto = (Bitmap)result;
+                if (avatar.isAttachedToWindow()) updatePhoto.run();
+            });
+        }, 500);
+    }
     private JSONArray fetchHomeRows() throws Exception {
         activity.awaitBrowserProgress(source);
         JSONArray rows = source.provider.plex() ? source.provider.plexHomeRows() : jellyfinHomeRows();
-        String snapshot = rows.toString();
+        String snapshot = compactHomeSnapshot(rows).toString();
         if (snapshot.length() < 384_000 && !Thread.currentThread().isInterrupted()) {
             try { source.cache.set("browserHomeSnapshot", snapshot); }
             catch (android.database.sqlite.SQLiteException unavailable) { /* Keep the live response. */ }
@@ -608,6 +667,30 @@ final class MediaBrowser {
         return rows;
     }
 
+    static JSONArray compactHomeSnapshot(JSONArray rows) throws org.json.JSONException {
+        JSONArray snapshot = new JSONArray();
+        for (int index = 0; index < rows.length(); index++) {
+            JSONObject shelf = rows.optJSONObject(index);
+            if (shelf == null) continue;
+            JSONArray items = DirectProvider.array(shelf, "items");
+            // Preserve full Continue Watching and provider-owned paging offsets.
+            if (items.length() <= 36 || !shelf.optString("route").isEmpty() ||
+                shelf.optBoolean("continuing") || "Continue Watching".equalsIgnoreCase(shelf.optString("title"))) {
+                snapshot.put(shelf);
+                continue;
+            }
+            JSONObject preview = new JSONObject();
+            for (var keys = shelf.keys(); keys.hasNext();) {
+                String key = keys.next();
+                if (!"items".equals(key)) preview.put(key, shelf.opt(key));
+            }
+            JSONArray first = new JSONArray();
+            for (int item = 0; item < 36; item++) first.put(items.opt(item));
+            preview.put("items", first);
+            snapshot.put(preview);
+        }
+        return snapshot;
+    }
     private JSONArray jellyfinHomeRows() throws Exception {
         JSONArray rows = new JSONArray();
         List<JSONObject> progress;
@@ -645,27 +728,7 @@ final class MediaBrowser {
             }
             JSONArray fresh = applyWatchedEdits((JSONArray)result);
             homeRows = fresh;
-            JSONArray watching = new JSONArray();
-            for (int i = 0; i < fresh.length(); i++) {
-                JSONObject row = fresh.optJSONObject(i);
-                if (row != null && "Continue Watching".equalsIgnoreCase(row.optString("title"))) {
-                    watching = DirectProvider.array(row, "items");
-                    break;
-                }
-            }
-            for (int i = 0; i < shelves.size(); i++) {
-                Shelf shelf = shelves.get(i);
-                if (!shelf.continuing) continue;
-                boolean sameOrder = shelf.items.length() == watching.length();
-                for (int j = 0; sameOrder && j < watching.length(); j++)
-                    sameOrder = shelf.items.optJSONObject(j).optString("itemId").equals(watching.optJSONObject(j).optString("itemId"));
-                if (sameOrder) {
-                    for (int j = 0; j < shelf.cards.size(); j++)
-                        ((PosterTile)shelf.cards.get(j)).updateProgress(watching.optJSONObject(j));
-                    return;
-                }
-                break;
-            }
+            if (updateUnchangedHomeShelves(fresh)) return;
             if (shelfContext != null && activeShelf >= 0) activeRows.put(shelfContext, activeShelf);
             if (shelfHeading != null && shelfHeading.getParent() instanceof ViewGroup parent) parent.removeView(shelfHeading);
             if (carousel != null && carousel.getParent() instanceof ViewGroup parent) parent.removeView(carousel);
@@ -673,6 +736,36 @@ final class MediaBrowser {
         });
     }
 
+    private boolean updateUnchangedHomeShelves(JSONArray fresh) {
+        List<JSONArray> replacements = new ArrayList<>();
+        for (int i = 0; i < fresh.length(); i++) {
+            JSONObject row = fresh.optJSONObject(i);
+            if (row == null || row.optBoolean("featuredOnly")) continue;
+            JSONArray items = DirectProvider.array(row, "items");
+            if (items.length() == 0) continue;
+            if (replacements.size() >= shelves.size()) return false;
+            Shelf shelf = shelves.get(replacements.size());
+            if (!shelf.title.equals(row.optString("title")) || !shelf.route.equals(row.optString("route")) ||
+                shelf.items.length() != items.length()) return false;
+            for (int n = 0; n < Math.min(shelf.rendered, items.length()); n++) {
+                if (!DirectProvider.field(shelf.items.optJSONObject(n), "itemId")
+                    .equals(DirectProvider.field(items.optJSONObject(n), "itemId"))) return false;
+            }
+            replacements.add(items);
+        }
+        if (replacements.size() != shelves.size() || shelves.isEmpty()) return false;
+        for (int i = 0; i < shelves.size(); i++) {
+            Shelf shelf = shelves.get(i);
+            shelf.items = replacements.get(i);
+            for (int j = 0; j < shelf.cards.size(); j++) {
+                PosterTile card = (PosterTile)shelf.cards.get(j);
+                JSONObject next = shelf.items.optJSONObject(j);
+                if (next != null && card.item.optString("itemId").equals(next.optString("itemId")))
+                    card.updateProgress(next);
+            }
+        }
+        return true;
+    }
     private void showShelves(JSONArray rows, Runnable previous, String emptyMessage) {
         shelves.clear();
         activeShelf = -1;
@@ -1508,7 +1601,7 @@ final class MediaBrowser {
     }
 
     private String libraryOrderKey() {
-        return source.provider.kind + ":" + source.provider.origin + ":" + source.provider.user;
+        return source.provider.kind + ":" + source.provider.origin + ":" + source.provider.user + activity.browserProfileScope(source);
     }
 
     private JSONArray orderedLibraries(JSONArray current) {
@@ -2245,15 +2338,22 @@ final class MediaBrowser {
     private static final class Catalogue {
         final List<JSONObject> items = new ArrayList<>();
         final CataloguePage page;
+        final java.util.Set<String> uniqueItems;
         int next;
         boolean loading;
 
-        Catalogue(CataloguePage page) {
+        Catalogue(CataloguePage page) { this(page, false); }
+
+        Catalogue(CataloguePage page, boolean unique) {
             this.page = page;
+            uniqueItems = unique ? new java.util.HashSet<>() : null;
         }
 
         void append(CatalogueBatch batch) {
-            items.addAll(batch.items());
+            if (uniqueItems == null) items.addAll(batch.items());
+            else for (JSONObject item : batch.items()) {
+                if (uniqueItems.add(item.optString("itemId"))) items.add(item);
+            }
             next = batch.next();
         }
     }
@@ -2435,7 +2535,7 @@ final class MediaBrowser {
                 for (int i = 0; i < grid.getChildCount(); i++) if (grid.getChildAt(i) instanceof PosterTile tile)
                     tile.showFocus(tile == child && grid.hasFocus());
                 if (!key.contains(":library:") && !key.startsWith("search:")) highlight(items.get(position), "");
-                if (position >= items.size() - columns * 2) {
+                if (position >= items.size() - columns * (watchlistGrid ? 1 : 2)) {
                     if (host == null) loadCataloguePage(catalogue, grid, adapter, "");
                     else loadSearchPage(catalogue, grid, adapter);
                 }
@@ -2577,10 +2677,17 @@ final class MediaBrowser {
         }
         catalogue.loading = true;
         int start = catalogue.next;
+        java.util.Set<String> seen = catalogue.uniqueItems == null ? null : java.util.Set.copyOf(catalogue.uniqueItems);
         activity.load(() -> {
             try {
                 CatalogueBatch batch = catalogue.page.load(start);
-                if (group.isEmpty()) return batch;
+                if (group.isEmpty()) {
+                    for (int skipped = 0; seen != null && skipped < 8 && batch.next() >= 0 &&
+                            grid.isAttachedToWindow() && batch.items().stream().allMatch(item -> seen.contains(item.optString("itemId"))); skipped++) {
+                        batch = catalogue.page.load(batch.next());
+                    }
+                    return batch;
+                }
                 List<JSONObject> result = new ArrayList<>(batch.items());
                 int next = batch.next();
                 while (next >= 0 && firstInGroup(result, group) < 0 && grid.isAttachedToWindow()) {
@@ -3934,15 +4041,17 @@ final class MediaBrowser {
             .setPositiveButton("Back", null).show();
     }
 
-    private JSONArray plexWatchlist;
+    private Catalogue plexWatchlist;
     private void refreshWatchlist() { showWatchlist(); }
 
-    private void showWatchlist() {
+    private void showWatchlist() { showWatchlist("", null); }
+
+    private void showWatchlist(String restoredPlaylist, Catalogue restored) {
         section = "Watchlist";
         screen("", this::focusPrimarySidebar);
         buildHero("Watchlist", .32f);
         if (!source.provider.plex()) {
-            showJellyfinWatchlist();
+            showJellyfinWatchlist(restoredPlaylist, restored);
             return;
         }
         String account = activity.browserPlexAccount(source);
@@ -3952,31 +4061,47 @@ final class MediaBrowser {
         }
         JSONArray legacy = sidebarPreference("watchlist");
         if (legacy.length() > 0) activity.button("Review legacy Watchlist", () -> previewLegacyWatchlist(legacy, account));
+        if ("plex".equals(restoredPlaylist) && restored != null) {
+            renderProviderWatchlist("plex", restored, "Your Plex Watchlist is empty.");
+            return;
+        }
+        Catalogue catalogue = new Catalogue(offset -> {
+            DirectProvider.LibraryPage page = source.provider.plexWatchlistPage(account, offset, 12, null);
+            return new CatalogueBatch(page.items, page.next);
+        }, true);
+        loadWatchlistCatalogue(catalogue, ready -> {
+            plexWatchlist = ready;
+            renderProviderWatchlist("plex", ready, "Your Plex Watchlist is empty.");
+        }, () -> {
+            activity.button("Plex Watchlist could not refresh · Retry", this::showWatchlist);
+            if (plexWatchlist != null) renderProviderWatchlist("plex", plexWatchlist, "Your Plex Watchlist is empty.");
+        });
+    }
+
+    private void loadWatchlistCatalogue(Catalogue catalogue, java.util.function.Consumer<Catalogue> ready, Runnable failed) {
         long generation = pageGeneration;
         FrameLayout loading = placeholders();
         activity.load(() -> {
-            try { return source.provider.browserWatchlist(account); }
-            catch (InterruptedException cancelled) { throw cancelled; }
+            try {
+                CatalogueBatch batch = catalogue.page.load(0);
+                for (int skipped = 0; skipped < 8 && batch.items().isEmpty() && batch.next() >= 0 &&
+                        !Thread.currentThread().isInterrupted(); skipped++) batch = catalogue.page.load(batch.next());
+                return batch;
+            } catch (InterruptedException cancelled) { throw cancelled; }
             catch (Exception unavailable) { return null; }
         }, result -> {
             if (generation != pageGeneration) return;
             loading.setVisibility(View.GONE);
-            if (result != null) plexWatchlist = (JSONArray) result;
-            else activity.button("Plex Watchlist could not refresh · Retry", this::showWatchlist);
-            if (plexWatchlist != null) renderWatchlist(plexWatchlist, "Your Plex Watchlist is empty.");
+            if (!(result instanceof CatalogueBatch batch)) { failed.run(); return; }
+            catalogue.append(batch);
+            ready.accept(catalogue);
         });
     }
 
-    private void renderWatchlist(JSONArray items, String emptyMessage) {
-        if (items.length() == 0) { activity.message(emptyMessage); return; }
-        List<JSONObject> cards = new ArrayList<>();
-        for (int i = 0; i < items.length(); i++) {
-            JSONObject item = items.optJSONObject(i);
-            if (item != null) cards.add(item);
-        }
-        Catalogue catalogue = new Catalogue(offset -> new CatalogueBatch(java.util.Collections.emptyList(), -1));
-        catalogue.append(new CatalogueBatch(cards, -1));
-        catalogueGrid("watchlist:" + libraryOrderKey(), catalogue, null, this::refreshWatchlist);
+    private void renderProviderWatchlist(String playlist, Catalogue catalogue, String emptyMessage) {
+        if (catalogue.items.isEmpty()) { activity.message(emptyMessage); return; }
+        catalogueGrid("watchlist:" + libraryOrderKey() + ":playlist:" + playlist, catalogue, null,
+            () -> showWatchlist(playlist, catalogue));
     }
     private record LegacyWatchlistEntry(String label, String ratingKey, String status) {}
 
@@ -4047,25 +4172,22 @@ final class MediaBrowser {
 
     private String jellyfinWatchlistId() { return libraryOrderPrefs().getString(jellyfinWatchlistKey(), ""); }
 
-    private void showJellyfinWatchlist() {
+    private void showJellyfinWatchlist(String restoredPlaylist, Catalogue restored) {
         String playlist = jellyfinWatchlistId();
         activity.button("Choose Jellyfin Watchlist playlist", () -> chooseJellyfinWatchlist(this::showWatchlist));
         if (playlist.isEmpty()) return;
-        long generation = pageGeneration;
-        FrameLayout loading = placeholders();
-        activity.load(() -> {
-            try { return source.provider.jellyfinWatchlist(playlist); }
-            catch (InterruptedException cancelled) { throw cancelled; }
-            catch (Exception unavailable) { return null; }
-        }, result -> {
-            if (generation != pageGeneration) return;
-            loading.setVisibility(View.GONE);
-            if (result instanceof JSONArray items) {
-                renderWatchlist(items, "Your selected playlist is empty.");
-            } else activity.button("Playlist could not refresh · Retry", this::showWatchlist);
-        });
+        String empty = "Your selected playlist is empty.";
+        if (restored != null && playlist.equals(restoredPlaylist)) {
+            renderProviderWatchlist(playlist, restored, empty);
+            return;
+        }
+        Catalogue catalogue = new Catalogue(offset -> {
+            DirectProvider.LibraryPage page = source.provider.jellyfinWatchlistPage(playlist, offset, 24);
+            return new CatalogueBatch(page.items, page.next);
+        }, true);
+        loadWatchlistCatalogue(catalogue, ready -> renderProviderWatchlist(playlist, ready, empty),
+            () -> activity.button("Playlist could not refresh · Retry", this::showWatchlist));
     }
-
     private void chooseJellyfinWatchlist(Runnable changed) {
         long generation = pageGeneration;
         activity.load(source.provider::videoPlaylists, result -> {
