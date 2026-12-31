@@ -206,6 +206,7 @@ final class MediaBrowser {
             @Override public void beforeTextChanged(CharSequence value, int start, int count, int after) {}
             @Override public void onTextChanged(CharSequence value, int start, int before, int count) {
                 cancelSearch();
+                results.removeAllViews();
                 field.removeCallbacks(submit);
                 field.postDelayed(submit, 350);
             }
@@ -2434,7 +2435,10 @@ final class MediaBrowser {
                 for (int i = 0; i < grid.getChildCount(); i++) if (grid.getChildAt(i) instanceof PosterTile tile)
                     tile.showFocus(tile == child && grid.hasFocus());
                 if (!key.contains(":library:") && !key.startsWith("search:")) highlight(items.get(position), "");
-                if (position >= items.size() - columns * 2) loadCataloguePage(catalogue, grid, adapter, "");
+                if (position >= items.size() - columns * 2) {
+                    if (host == null) loadCataloguePage(catalogue, grid, adapter, "");
+                    else loadSearchPage(catalogue, grid, adapter);
+                }
             }
         });
         grid.setOnFocusChangeListener((view, focused) -> {
@@ -2522,6 +2526,40 @@ final class MediaBrowser {
         return -1;
     }
 
+    private void loadSearchPage(Catalogue catalogue, android.widget.GridView grid, android.widget.BaseAdapter adapter) {
+        if (catalogue.loading || catalogue.next < 0 || !grid.isAttachedToWindow()) return;
+        catalogue.loading = true;
+        int offset = catalogue.next;
+        DirectProvider.PlaybackRequest connection = new DirectProvider.PlaybackRequest();
+        class PageAttachment implements View.OnAttachStateChangeListener {
+            java.util.concurrent.Future<?> request;
+
+            @Override public void onViewAttachedToWindow(View view) {}
+
+            @Override public void onViewDetachedFromWindow(View view) {
+                request.cancel(true);
+                activity.disconnectBrowserRequest(connection);
+                catalogue.loading = false;
+                view.removeOnAttachStateChangeListener(this);
+            }
+        }
+        PageAttachment attachment = new PageAttachment();
+        attachment.request = activity.loadBrowserHome(() -> {
+            if (!connection.begin()) return null;
+            try { return catalogue.page.load(offset); }
+            catch (Exception unavailable) { return null; }
+            finally { connection.end(); }
+        }, response -> {
+            grid.removeOnAttachStateChangeListener(attachment);
+            catalogue.loading = false;
+            if (!grid.isAttachedToWindow()) return;
+            if (response instanceof CatalogueBatch batch) {
+                catalogue.append(batch);
+                adapter.notifyDataSetChanged();
+            } else activity.message("Could not load more search results.");
+        });
+        grid.addOnAttachStateChangeListener(attachment);
+    }
     private void loadCataloguePage(Catalogue catalogue, android.widget.GridView grid,
                                    android.widget.BaseAdapter adapter, String group) {
         if (catalogue.loading) {

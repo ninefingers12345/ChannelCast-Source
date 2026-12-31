@@ -4795,6 +4795,7 @@ public final class MainActivity extends Activity {
 
     private Integer previousPlaybackMode;
     private long cadenceRevision = -1;
+    private long cadenceUnavailableRevision = -1;
     private float cadenceFps;
 
     private static DisplayCadence.Mode displayMode(android.view.Display.Mode mode) {
@@ -4802,8 +4803,14 @@ public final class MainActivity extends Activity {
     }
 
     private void matchBrowserRefreshRate(long revision, float fps) {
-        if (!Float.isFinite(fps) || fps < 20 || fps > 120 ||
-            (revision == cadenceRevision && Math.abs(cadenceFps - fps) < 0.005f)) return;
+        if (!Float.isFinite(fps) || fps < 20 || fps > 120) {
+            if (cadenceUnavailableRevision != revision) {
+                cadenceUnavailableRevision = revision;
+                diagnosticEvent("Plex direct cadence unavailable revision=" + revision + " reported_fps=" + fps);
+            }
+            return;
+        }
+        if (revision == cadenceRevision && Math.abs(cadenceFps - fps) < 0.005f) return;
         cadenceRevision = revision;
         cadenceFps = fps;
         android.view.Display display = getWindowManager().getDefaultDisplay();
@@ -5346,7 +5353,7 @@ public final class MainActivity extends Activity {
                 if (changed && guideVisible) showGrid(gridStart);
                 startingLastChannel = false;
                 androidx.media3.common.Format video = player.getVideoFormat();
-                if (matchRefresh && video != null) matchBrowserRefreshRate(revision, video.frameRate);
+                if (matchRefresh) matchBrowserRefreshRate(revision, video == null ? -1f : video.frameRate);
                 if (video != null) android.util.Log.i("JellyCastPlayback", "video mode=" +
                     (playingAudioOnly ? "audio_only" : conversion ? "compatible" : "original") +
                     " dimensions=" + video.width + "x" + video.height +
@@ -5369,6 +5376,11 @@ public final class MainActivity extends Activity {
 
             @Override public void onPlaybackStateChanged(int playbackState) {
                 if (revision != tuneRevision || switching) return;
+                if (playbackState == Player.STATE_BUFFERING || playbackState == Player.STATE_READY)
+                    diagnosticEvent("Playback state revision=" + revision + " state=" +
+                        (playbackState == Player.STATE_READY ? "ready" : "buffering") +
+                        " elapsed_ms=" + (android.os.SystemClock.elapsedRealtime() - startedAt) +
+                        " position_ms=" + player.getCurrentPosition() + " buffered_ms=" + player.getBufferedPosition());
                 if (playbackState == Player.STATE_READY) {
                     reportBrowserTimeline(false);
                     if (endedReported && !completion.claimed()) {
@@ -5505,6 +5517,10 @@ public final class MainActivity extends Activity {
 
             @Override public void onTracksChanged(Tracks tracks) {
                 if (switching || revision != tuneRevision) return;
+                if (firstFrame && matchRefresh) {
+                    androidx.media3.common.Format video = player.getVideoFormat();
+                    if (video != null) matchBrowserRefreshRate(revision, video.frameRate);
+                }
                 for (Tracks.Group group : tracks.getGroups()) {
                     if (group.getType() != C.TRACK_TYPE_AUDIO) continue;
                     if (recentAudioTracks == Tracks.EMPTY && mediaBrowserReturn != null) logAudioTracks(tracks, revision);
@@ -5678,7 +5694,11 @@ public final class MainActivity extends Activity {
                 }
             });
         player.setMediaSource(sourceFactory.createMediaSource(media), offset);
+        diagnosticEvent("Playback source attached revision=" + revision + " initial_position_ms=" + offset +
+            " elapsed_ms=" + (android.os.SystemClock.elapsedRealtime() - startedAt));
         player.prepare();
+        diagnosticEvent("Playback prepare submitted revision=" + revision +
+            " elapsed_ms=" + (android.os.SystemClock.elapsedRealtime() - startedAt));
         player.play();
         if (channelChanged && !guideVisible) openMiniGuide();
         if (progressId != null) progress.postDelayed(saveProgress, 15000);

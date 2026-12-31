@@ -34,6 +34,8 @@ final class PrefetchedPlexSource extends BaseDataSource {
     private int cursor;
     private int count;
     private boolean opened;
+    private long openedAt;
+    private boolean extractorRead;
     private FutureTask<Chunk> prefetch;
 
     PrefetchedPlexSource(OkHttpClient transport, int windowMiB, Consumer<String> trace) {
@@ -46,6 +48,8 @@ final class PrefetchedPlexSource extends BaseDataSource {
 
     @Override public long open(DataSpec request) throws IOException {
         spec = request;
+        openedAt = android.os.SystemClock.elapsedRealtime();
+        extractorRead = false;
         closed.set(false);
         transferInitializing(request);
         position = request.position;
@@ -77,6 +81,11 @@ final class PrefetchedPlexSource extends BaseDataSource {
         cursor += copied;
         position += copied;
         bytesTransferred(copied);
+        if (!extractorRead) {
+            extractorRead = true;
+            trace.accept("Plex range first extractor read offset=" + (position - copied) +
+                " bytes=" + copied + " open_elapsed_ms=" + (android.os.SystemClock.elapsedRealtime() - openedAt));
+        }
         return copied;
     }
 

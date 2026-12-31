@@ -222,6 +222,11 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
         preferences.edit().putBoolean("browserMatchRefresh", plex).apply();
         var cadence = MainActivity.class.getDeclaredField("cadenceRevision");
         cadence.setAccessible(true);
+        var unavailableCadence = MainActivity.class.getDeclaredField("cadenceUnavailableRevision");
+        unavailableCadence.setAccessible(true);
+        var revision = MainActivity.class.getDeclaredField("tuneRevision");
+        revision.setAccessible(true);
+        String[] cadenceResult = {""};
         var sourceField = MainActivity.class.getDeclaredField("direct");
         var originField = MainActivity.class.getDeclaredField("base");
         originField.setAccessible(true);
@@ -270,11 +275,20 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
                     var player = (androidx.media3.common.Player)playerField.get(host);
                     require(player != null && player.isPlaying() && !convertedField.getBoolean(host),
                         kind + " did not remain in direct playback.");
-                    if (plex) require(cadence.getLong(host) >= 0, "Plex playback did not evaluate the refresh-rate option.");
+                    if (plex && player instanceof androidx.media3.exoplayer.ExoPlayer media3) {
+                        var video = media3.getVideoFormat();
+                        float fps = video == null ? -1f : video.frameRate;
+                        long activeRevision = revision.getLong(host);
+                        boolean validFps = Float.isFinite(fps) && fps >= 20 && fps <= 120;
+                        boolean evaluated = validFps ? cadence.getLong(host) == activeRevision :
+                            unavailableCadence.getLong(host) == activeRevision;
+                        if (evaluated) cadenceResult[0] = validFps ? "matched" : "frame rate unavailable";
+                    }
                     sample[1] = player.getCurrentPosition();
                     sample[2] = android.os.SystemClock.elapsedRealtime() - started;
                 } catch (IllegalAccessException error) { throw new AssertionError(error); }
             });
+            require(!plex || !cadenceResult[0].isEmpty(), "Plex cadence decision missing for the rendered source.");
             require(sample[1] - sample[0] >= 27_000, kind + " direct playback advanced too slowly.");
             var viewField = MainActivity.class.getDeclaredField("playerView");
             viewField.setAccessible(true);
@@ -300,7 +314,8 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
                 require(returned[0], "Back did not restore the originating page.");
             });
             return kind + " direct playback: elapsed_ms=" + sample[2] + ", advance_ms=" + (sample[1] - sample[0]) +
-                ", rebuffers=" + counters[0] + ", reported_dropped_frames=" + counters[1];
+                ", rebuffers=" + counters[0] + ", reported_dropped_frames=" + counters[1] +
+                (plex ? ", cadence=" + cadenceResult[0] : "");
         } finally {
             if (hadMatch) preferences.edit().putBoolean("browserMatchRefresh", originalMatch).apply();
             else preferences.edit().remove("browserMatchRefresh").apply();
