@@ -78,7 +78,7 @@ const server = createServer(async (req,res) => {
         const mode = url.searchParams.get('mode') ?? '';
         if (mode === 'close') {
             for (const socket of mediaSockets) socket.destroy();
-        } else if (['', 'unavailable', '502', '503', '504', 'persistent-502', 'persistent-503', 'persistent-504', 'interrupt'].includes(mode)) {
+        } else if (['', 'unavailable', '502', '503', '504', 'persistent-502', 'persistent-503', 'persistent-504', 'interrupt', 'socket-timeout'].includes(mode)) {
             mediaFault = mode;
         } else {
             return json(400, {});
@@ -507,6 +507,13 @@ const server = createServer(async (req,res) => {
             }
         }
         const range=/^bytes=(\d+)-(\d*)$/.exec(req.headers.range ?? '');
+        if (mediaFault === 'socket-timeout') {
+            mediaFault = '';
+            events.push('media-socket-timeout');
+            const timeout = setTimeout(() => socket.destroy(), 3000);
+            res.once('close', () => clearTimeout(timeout));
+            return;
+        }
         if (mediaFault === 'interrupt') {
             mediaFault = '';
             const start = Number(range?.[1] ?? 0);

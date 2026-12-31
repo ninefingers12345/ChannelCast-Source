@@ -49,6 +49,16 @@ final class DirectGuide {
             }
         }
 
+        Map<String, String> startupSettings() {
+            Map<String, String> settings = new HashMap<>();
+            try (Cursor rows = getReadableDatabase().rawQuery(
+                    "SELECT name, value FROM settings WHERE name IN ('anchor','customChannels','synced','rotationVaries','rules')",
+                    null)) {
+                while (rows.moveToNext()) settings.put(rows.getString(0), rows.getString(1));
+            }
+            return settings;
+        }
+
         Map<String, JSONObject> channelSettings() {
             Map<String, JSONObject> settings = new LinkedHashMap<>();
             try (Cursor rows = getReadableDatabase().rawQuery("SELECT name, value FROM settings WHERE name LIKE 'channel:%'", null)) {
@@ -623,11 +633,12 @@ final class DirectGuide {
     DirectGuide(Context context, String connection, DirectProvider provider) throws Exception {
         this.provider = provider; this.connection = connection;
         cache = new Cache(context, connection);
-        try { anchor = Long.parseLong(cache.value("anchor", "0")); }
+        Map<String, String> savedSettings = cache.startupSettings();
+        try { anchor = Long.parseLong(savedSettings.getOrDefault("anchor", "0")); }
         catch (NumberFormatException invalid) { anchor = 0; }
         channels = cache.read();
         Map<String, DirectSchedule.Channel> visible = new LinkedHashMap<>(channels);
-        JSONObject savedCustom = customChannels();
+        JSONObject savedCustom = new JSONObject(savedSettings.getOrDefault("customChannels", "{}"));
         fixedCycleChannels = fixedCycles(savedCustom);
         for (String legacyKey : new String[]{"recent", "recent-tv"}) {
             String generatedId = UUID.nameUUIDFromBytes((connection + "/" + legacyKey).getBytes(StandardCharsets.UTF_8)).toString();
@@ -639,16 +650,16 @@ final class DirectGuide {
             long now = System.currentTimeMillis();
             long reference = now;
             try {
-                long synced = Long.parseLong(cache.value("synced", "0"));
+                long synced = Long.parseLong(savedSettings.getOrDefault("synced", "0"));
                 if (synced > 0 && synced <= now) reference = synced;
             } catch (NumberFormatException ignored) { }
             anchor = reference - reference % DirectSchedule.DAY;
             cache.set("anchor", Long.toString(anchor));
         }
-        String storedMode = cache.value("rotationVaries", "");
+        String storedMode = savedSettings.getOrDefault("rotationVaries", "");
         if (storedMode.isEmpty()) {
             try {
-                storedMode = Boolean.toString(varies(new JSONObject(cache.value("rules", "{}")).optString("order", "shuffle")));
+                storedMode = Boolean.toString(varies(new JSONObject(savedSettings.getOrDefault("rules", "{}")).optString("order", "shuffle")));
             } catch (org.json.JSONException ignored) { }
         }
         varyCycles = Boolean.parseBoolean(storedMode);

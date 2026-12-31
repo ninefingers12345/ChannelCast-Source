@@ -15,6 +15,7 @@ import java.util.UUID;
 
 public final class GuideRefreshInstrumentation extends Instrumentation {
     private String fixturePort;
+    private String fixtureHost;
     private String upgradePreferenceStage;
     private long upgradeBaselineVersion, upgradeTargetVersion;
     private boolean jellyfinQueueFixture, jellyfinWatchlistFixture;
@@ -29,11 +30,14 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
     private boolean mpvFallback;
     private String endpointStatus;
     private boolean providerSearchOnly;
+    private boolean rangeTimeoutOnly;
     @Override public void onCreate(Bundle arguments) {
         super.onCreate(arguments);
         fixturePort = arguments.getString("fixturePort", "");
+        fixtureHost = "10.0.2.2".equals(arguments.getString("fixtureHost")) ? "10.0.2.2" : "127.0.0.1";
         endpointStatus = arguments.getString("endpointStatus", "503");
         providerSearchOnly = "true".equals(arguments.getString("providerSearchOnly"));
+        rangeTimeoutOnly = "true".equals(arguments.getString("rangeTimeoutOnly"));
         upgradePreferenceStage = arguments.getString("upgradePreferenceStage", "");
         upgradeBaselineVersion = Long.parseLong(arguments.getString("upgradeBaselineVersion", "92"));
         upgradeTargetVersion = Long.parseLong(arguments.getString("upgradeTargetVersion", "93"));
@@ -60,6 +64,12 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
     @Override public void onStart() {
         Bundle report = new Bundle();
         try {
+            if (rangeTimeoutOnly) {
+                verifyRangeSocketTimeout();
+                report.putString("stream", "Plex socket timeout propagated without cancellation and the next range succeeded.");
+                finish(Activity.RESULT_OK, report);
+                return;
+            }
             if (providerSearchOnly) {
                 verifyProviderSearch();
                 report.putString("stream", "Plex native search and Jellyfin native search pagination passed.");
@@ -209,7 +219,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
         boolean plex = "plex".equals(kind);
         var context = getTargetContext();
         String connection = UUID.randomUUID().toString();
-        var provider = new DirectProvider(kind, "http://127.0.0.1:" + fixturePort, "Playback fixture",
+        var provider = new DirectProvider(kind, "http://" + fixtureHost + ":" + fixturePort, "Playback fixture",
             "0000000000000000000000000000005a", "direct-play-test",
             plex ? "fixture-plex-server" : "fixture-jellyfin-viewer-token", true);
         var guide = new DirectGuide(context, connection, provider);
@@ -372,7 +382,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
     }
     private void verifyJellyfinWatchlist() throws Exception {
         require(fixturePort.matches("3847[0-9]"), "Use a loopback fixture port.");
-        var provider = new DirectProvider("jellyfin", "http://127.0.0.1:" + fixturePort, "Watchlist fixture",
+        var provider = new DirectProvider("jellyfin", "http://" + fixtureHost + ":" + fixturePort, "Watchlist fixture",
             "0000000000000000000000000000005a", "watchlist-fixture", "fixture-jellyfin-viewer-token", true);
         String list = provider.createJellyfinWatchlist();
         String movie = "0000000000000000000000000000012c";
@@ -408,7 +418,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
         require(fixturePort.matches("3847[0-9]"), "Use a loopback fixture port.");
         var context = getTargetContext();
         String connection = UUID.randomUUID().toString();
-        var provider = new DirectProvider(jellyfinQueueFixture ? "jellyfin" : "plex", "http://127.0.0.1:" + fixturePort,
+        var provider = new DirectProvider(jellyfinQueueFixture ? "jellyfin" : "plex", "http://" + fixtureHost + ":" + fixturePort,
             "Handoff fixture", jellyfinQueueFixture ? "0000000000000000000000000000005a" : "fixture-handoff",
             "programme-handoff-test", jellyfinQueueFixture ? "fixture-jellyfin-viewer-token" : "fixture-plex-server", true);
         var guide = new DirectGuide(context, connection, provider);
@@ -566,7 +576,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
     private String verifyBrowserWatchedAndEntry() throws Exception {
         var context = getTargetContext();
         String connection = UUID.randomUUID().toString();
-        String origin = "http://127.0.0.1:" + fixturePort;
+        String origin = "http://" + fixtureHost + ":" + fixturePort;
         var provider = new DirectProvider("plex", origin, "Browser fixture",
             "fixture-browser", "browser-test", "fixture-plex-server", true);
         var guide = new DirectGuide(context, connection, provider);
@@ -772,9 +782,44 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             "Diagnostic exports or connection records retained deleted events.");
     }
 
+    private void verifyRangeSocketTimeout() throws Exception {
+        require(fixturePort.matches("3847[0-9]"), "Use a fixture port.");
+        String origin = "http://" + fixtureHost + ":" + fixturePort;
+        String url = origin + "/library/parts/300/1/sample.mp4";
+        okhttp3.OkHttpClient transport = new okhttp3.OkHttpClient.Builder()
+            .readTimeout(500, java.util.concurrent.TimeUnit.MILLISECONDS)
+            .retryOnConnectionFailure(false)
+            .addInterceptor(chain -> {
+                okhttp3.Request.Builder request = chain.request().newBuilder();
+                DirectProvider.headers("plex", "range-timeout-test", "fixture-plex-server").forEach(request::header);
+                return chain.proceed(request.build());
+            })
+            .build();
+        var closed = new java.util.concurrent.atomic.AtomicBoolean();
+        var active = new java.util.concurrent.atomic.AtomicReference<okhttp3.Call>();
+        List<String> trace = new ArrayList<>();
+        setMediaFault(origin, "socket-timeout");
+        try {
+            try {
+                PlexRangeRequest.download(url, 0, 255, -1, null, new byte[256], transport, closed, active, trace::add);
+                throw new AssertionError("The fixture request must time out.");
+            } catch (java.net.SocketTimeoutException expected) {
+                require(active.get() == null && trace.stream().anyMatch(event -> event.contains("response=none")) &&
+                    trace.stream().noneMatch(event -> event.contains("cancelled=true")),
+                    "Timeout must leave no active call and must not appear as intentional cancellation.");
+            }
+            var retryTransport = transport.newBuilder().readTimeout(5000, java.util.concurrent.TimeUnit.MILLISECONDS).build();
+            var next = PlexRangeRequest.download(url, 0, 255, -1, null, new byte[256], retryTransport, closed, active, trace::add);
+            require(next.length() == 256 && active.get() == null, "The next request must return the complete range.");
+        } finally {
+            setMediaFault(origin, "");
+            transport.connectionPool().evictAll();
+            transport.dispatcher().executorService().shutdown();
+        }
+    }
     private void verifyProviderSearch() throws Exception {
         require(fixturePort.matches("3847[0-9]"), "Use a loopback fixture port.");
-        String origin = "http://127.0.0.1:" + fixturePort;
+        String origin = "http://" + fixtureHost + ":" + fixturePort;
         var plex = new DirectProvider("plex", origin, "Fixture", "fixture-plex",
             "provider-search-test", "fixture-plex-server", true);
         var jellyfin = new DirectProvider("jellyfin", origin, "Fixture", "0000000000000000000000000000005a",
@@ -801,7 +846,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
         require(fixturePort.matches("3847[0-9]"), "Use a loopback fixture port.");
         var context = getTargetContext();
         String connection = UUID.randomUUID().toString();
-        var provider = new DirectProvider("plex", "http://127.0.0.1:" + fixturePort, "Recovery fixture",
+        var provider = new DirectProvider("plex", "http://" + fixtureHost + ":" + fixturePort, "Recovery fixture",
             "fixture-recovery", "endpoint-recovery-test", "fixture-plex-server", true);
         var guide = new DirectGuide(context, connection, provider);
         try (var cache = guide.cache) {
@@ -832,18 +877,30 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
         require(fixturePort.matches("3847[0-9]"), "Use a loopback fixture port.");
         var context = getTargetContext();
         String connection = UUID.randomUUID().toString();
-        var provider = new DirectProvider("plex", "http://127.0.0.1:" + fixturePort, "Fixture Plex",
+        var provider = new DirectProvider("plex", "http://" + fixtureHost + ":" + fixturePort, "Fixture Plex",
             "fixture-startup", "guide-startup-test", "fixture-plex-server", true);
-        var guide = new DirectGuide(context, connection, provider);
-        try (var cache = guide.cache) {
-            guide.refresh(provider.libraries(), new DirectSchedule.Settings());
-            var station = guide.directory().optJSONObject(0);
-            require(station != null, "The startup fixture must have channels.");
-            for (MainActivity.HomeScreen choice : MainActivity.HomeScreen.values())
-                verifyStartupDestination(guide, station, choice);
+        try {
+            var original = new DirectGuide(context, connection, provider);
+            String firstChannel;
+            int channels;
+            try (var cache = original.cache) {
+                original.refresh(provider.libraries(), new DirectSchedule.Settings());
+                JSONArray directory = original.directory();
+                require(directory.length() > 0, "The startup fixture must have channels.");
+                firstChannel = directory.getJSONObject(0).getString("id");
+                channels = directory.length();
+            }
+            var restored = new DirectGuide(context, connection, provider);
+            try (var cache = restored.cache) {
+                JSONArray directory = restored.directory();
+                require(restored.ready() && directory.length() == channels &&
+                    firstChannel.equals(directory.getJSONObject(0).getString("id")),
+                    "The saved channel lineup and order must survive a cold database reopen.");
+                for (MainActivity.HomeScreen choice : MainActivity.HomeScreen.values())
+                    verifyStartupDestination(restored, directory.getJSONObject(0), choice);
+            }
         } finally { context.deleteDatabase("jellycast-direct-" + connection + ".sqlite"); }
     }
-
     private void verifyStartupDestination(DirectGuide guide, JSONObject station, MainActivity.HomeScreen choice) throws Exception {
         verifyStartupDestination(guide, station, choice, null);
     }
@@ -1006,7 +1063,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
     private void verifyAudioPlaybackFixture(boolean automatic, boolean localDecode) throws Exception {
         var context = getTargetContext();
         var id = UUID.randomUUID().toString();
-        var provider = new DirectProvider("plex", "http://127.0.0.1:" + fixturePort, "Audio fixture",
+        var provider = new DirectProvider("plex", "http://" + fixtureHost + ":" + fixturePort, "Audio fixture",
             "0000000000000000000000000000005a", "audio-hls-fixture", "fixture-plex-server", true);
         var guide = new DirectGuide(context, id, provider);
         var intent = new android.content.Intent(context, MainActivity.class)
@@ -1126,7 +1183,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
     }
 
     private void verifyAudioOnly() throws Exception {
-        String origin = "http://127.0.0.1:" + fixturePort;
+        String origin = "http://" + fixtureHost + ":" + fixturePort;
         String user = "0000000000000000000000000000005a";
         var englishDts = new DirectProvider.AudioSelection("eng", "audio/vnd.dts", 6);
         for (String kind : new String[]{"plex", "jellyfin"}) {
@@ -1165,7 +1222,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
     }
 
     private void verifyContinueWatchingProviders() throws Exception {
-        String origin = "http://127.0.0.1:" + fixturePort;
+        String origin = "http://" + fixtureHost + ":" + fixturePort;
         String user = "0000000000000000000000000000005a";
         DirectProvider plex = new DirectProvider("plex", origin, "Fixture", user, "watching-fixture",
             "fixture-plex-server", true);
@@ -1444,7 +1501,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
     private void verifyCatalogue(String kind) throws Exception {
         Context context = getTargetContext();
         String connection = UUID.randomUUID().toString();
-        String origin = "http://127.0.0.1:" + fixturePort;
+        String origin = "http://" + fixtureHost + ":" + fixturePort;
         String user = "0000000000000000000000000000005a";
         String token = kind.equals("plex") ? "fixture-plex-server" : "fixture-jellyfin-viewer-token";
         DirectProvider provider = new DirectProvider(kind, origin, "Fixture", user, "guide-refresh-test", token, true);
