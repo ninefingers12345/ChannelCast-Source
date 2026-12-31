@@ -4963,6 +4963,31 @@ public final class MainActivity extends Activity {
             .setSeekBackIncrementMs(-SKIP_BACK_MS).setSeekForwardIncrementMs(SKIP_FORWARD_MS).build();
         player.addAnalyticsListener(new androidx.media3.exoplayer.analytics.AnalyticsListener() {
             private long lastFrameDropReport = -10_000;
+            private final androidx.media3.common.Timeline.Window timingWindow = new androidx.media3.common.Timeline.Window();
+
+            private PlaybackTiming timing(EventTime event) {
+                if (event.timeline.isEmpty()) return null;
+                MediaItem item = event.timeline.getWindow(event.windowIndex, timingWindow).mediaItem;
+                if (item.localConfiguration == null || !(item.localConfiguration.tag instanceof PlaybackTiming)) return null;
+                PlaybackTiming timing = (PlaybackTiming) item.localConfiguration.tag;
+                return timing.revision == tuneRevision ? timing : null;
+            }
+
+            @Override public void onTracksChanged(EventTime event, Tracks tracks) {
+                PlaybackTiming timing = timing(event);
+                if (timing == null || timing.tracksReported || tracks.getGroups().isEmpty()) return;
+                timing.tracksReported = true;
+                diagnosticEvent("Tracks discovered revision=" + timing.revision +
+                    " elapsed_ms=" + (event.realtimeMs - timing.startedAt) + " groups=" + tracks.getGroups().size());
+            }
+
+            @Override public void onAudioPositionAdvancing(EventTime event, long playoutStartSystemTimeMs) {
+                PlaybackTiming timing = timing(event);
+                if (timing == null || timing.audioReported) return;
+                timing.audioReported = true;
+                diagnosticEvent("First audio output advancing revision=" + timing.revision +
+                    " observed_elapsed_ms=" + (event.realtimeMs - timing.startedAt));
+            }
 
             @Override public void onDroppedVideoFrames(EventTime event, int count, long elapsedMs) {
                 if (mediaBrowserReturn == null || playingConverted || count == 0 || event.realtimeMs - lastFrameDropReport < 5000) return;
@@ -4985,6 +5010,18 @@ public final class MainActivity extends Activity {
         });
         player.setPlaybackSpeed(1f);
         playerView.setPlayer(player);
+    }
+
+    private static final class PlaybackTiming {
+        final long revision;
+        final long startedAt;
+        boolean tracksReported;
+        boolean audioReported;
+
+        PlaybackTiming(long revision, long startedAt) {
+            this.revision = revision;
+            this.startedAt = startedAt;
+        }
     }
 
     private okhttp3.OkHttpClient createPlexRangeClient(DirectProvider provider, long revision) {
@@ -5613,7 +5650,8 @@ public final class MainActivity extends Activity {
         okhttp3.Call.Factory sourceCalls = request -> sourceTransport.newCall(request.newBuilder()
             .tag(MediaRequestTrace.class, new MediaRequestTrace(revision,
                 System.identityHashCode(sourceTransport.connectionPool()), this::diagnosticEvent)).build());
-        MediaItem media = MediaItem.fromUri((endpoint == null ? base : endpoint.origin) + path);
+        MediaItem media = new MediaItem.Builder().setUri((endpoint == null ? base : endpoint.origin) + path)
+            .setTag(new PlaybackTiming(revision, startedAt)).build();
         androidx.media3.datasource.DataSource.Factory mediaSource = new OkHttpDataSource.Factory(sourceCalls);
         if (usePlexRanges) {
             okhttp3.OkHttpClient rangeClient = createPlexRangeClient(rangeProvider, revision);
