@@ -15,6 +15,15 @@ import okhttp3.Response;
 final class PlexRangeRequest {
     private PlexRangeRequest() {}
 
+    static final class Cancelled extends InterruptedIOException {
+        Cancelled() { super("Plex range cancelled"); }
+
+        static boolean causedBy(Throwable failure) {
+            for (Throwable error = failure; error != null; error = error.getCause())
+                if (error instanceof Cancelled) return true;
+            return false;
+        }
+    }
     static final class HttpFailure extends IOException {
         final int status;
         final String retryAfter;
@@ -34,7 +43,7 @@ final class PlexRangeRequest {
             throw new IOException("Invalid Plex range window");
         int filled = 0;
         for (int attempt = 0; ; attempt++) {
-            if (closed.get() || Thread.currentThread().isInterrupted()) throw new InterruptedIOException();
+            if (closed.get() || Thread.currentThread().isInterrupted()) throw new Cancelled();
             long start = first + filled;
             Request.Builder request = new Request.Builder().url(url).header("Range", "bytes=" + start + "-" + last)
                 .header("Accept-Encoding", "identity").header("Connection", "close");
@@ -79,9 +88,14 @@ final class PlexRangeRequest {
                     trace.accept("Plex range interrupted; recovery_offset=" + (first + filled) +
                         " retained_bytes=" + filled + " fresh_connection=true");
                 }
+            } catch (IOException failure) {
+                if (closed.get() || Thread.currentThread().isInterrupted()) throw new Cancelled();
+                throw failure;
             } finally {
                 inFlight.compareAndSet(call, null);
-                trace.accept("Plex range=" + start + "-" + last + " HTTP=" + status +
+                String outcome = closed.get() || Thread.currentThread().isInterrupted()
+                    ? " cancelled=true" : status == 0 ? " response=none" : " HTTP=" + status;
+                trace.accept("Plex range=" + start + "-" + last + outcome +
                     (range == null ? "" : " returned=" + range.first() + "-" + range.last() + "/" + range.total()) +
                     " expected=" + expected + " bytes=" + received +
                     " request_ms=" + ((System.nanoTime() - started) / 1_000_000));

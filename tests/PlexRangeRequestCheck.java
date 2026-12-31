@@ -110,9 +110,39 @@ final class PlexRangeRequestCheck {
                         throw new AssertionError("Incorrect retry or resource lifecycle");
                 }
             }
-            cancelled.set(true);
-            reject(() -> PlexRangeRequest.download(url, offset, offset + 3, -1, null, new byte[4],
-                transport, cancelled, inFlight, ignored -> {}));
+            var entered = new java.util.concurrent.CountDownLatch(1);
+            var release = new java.util.concurrent.CountDownLatch(1);
+            server.createContext("/pending", exchange -> {
+                try (exchange) {
+                    entered.countDown();
+                    try { release.await(5, java.util.concurrent.TimeUnit.SECONDS); }
+                    catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
+                }
+            });
+            var result = new AtomicReference<Throwable>();
+            var trace = new java.util.concurrent.CopyOnWriteArrayList<String>();
+            Thread pending = new Thread(() -> {
+                try {
+                    PlexRangeRequest.download(url.replace("/media", "/pending"), offset, offset + 3, -1, null,
+                        new byte[4], transport, cancelled, inFlight, trace::add);
+                } catch (IOException failure) { result.set(failure); }
+            });
+            pending.start();
+            try {
+                if (!entered.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                    throw new AssertionError("Cancellation fixture never received request");
+                cancelled.set(true);
+                Call call = inFlight.get();
+                if (call == null) throw new AssertionError("Range request was not tracked");
+                call.cancel();
+                pending.join(5000);
+                if (pending.isAlive() || !PlexRangeRequest.Cancelled.causedBy(new IOException(result.get())) ||
+                    trace.stream().noneMatch(line -> line.contains("cancelled=true")) ||
+                    trace.stream().anyMatch(line -> line.contains("HTTP=0")))
+                    throw new AssertionError("Intentional cancellation was not recorded correctly");
+                if (PlexRangeRequest.Cancelled.causedBy(new java.net.SocketTimeoutException()))
+                    throw new AssertionError("A genuine socket timeout was treated as cancellation");
+            } finally { release.countDown(); }
             PlexByteRange.validate("bytes 4-5/6", 4, 10, 6);
             reject(() -> PlexByteRange.validate("bytes 4-5/9223372036854775808", 4, 10, -1));
             System.out.println("Plex range HTTP 502/503/504 recovery, 64-bit offsets, continuity, body and cancellation checks passed.");

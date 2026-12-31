@@ -571,7 +571,7 @@ final class MediaBrowser {
     private void showShelves(JSONArray rows, Runnable previous, String emptyMessage) {
         shelves.clear();
         activeShelf = -1;
-        shelfContext = "Home".equals(section) ? "home" : "Watchlist".equals(section) ? (fullWatchlist ? "watchlist/all" : "watchlist") : "library:" + selectedLibrary.optString("id") + (rows.optJSONObject(0) == null ? "" : "/" + rows.optJSONObject(0).optString("title"));
+        shelfContext = "Home".equals(section) ? "home" : "Watchlist".equals(section) ? "watchlist" : "library:" + selectedLibrary.optString("id") + (rows.optJSONObject(0) == null ? "" : "/" + rows.optJSONObject(0).optString("title"));
         for (int i = 0; i < rows.length(); i++) {
             JSONObject row = rows.optJSONObject(i);
             if (row == null || row.optBoolean("featuredOnly")) continue;
@@ -674,7 +674,6 @@ final class MediaBrowser {
             PosterTile tile = new PosterTile(item, width, height, landscape, shelf.continuing);
             tile.setOnClickListener(view -> {
                 JSONObject selected = tile.item;
-                if (selected.optBoolean("watchlistViewAll")) { showWatchlist(true); return; }
                 if (selected.optBoolean("watchlistUnavailable")) { watchlist(selected); return; }
                 long resume = selected.optLong("resumeMs"), duration = selected.optLong("durationMs");
                 if (shelf.continuing && ("episode".equals(selected.optString("mediaType")) ||
@@ -683,7 +682,6 @@ final class MediaBrowser {
                 else openTitle(selected, "Home".equals(section) ? this::home : previous);
             });
             tile.setOnLongClickListener(view -> {
-                if (tile.item.optBoolean("watchlistViewAll")) return false;
                 if (tile.item.optBoolean("watchlistUnavailable")) watchlist(tile.item);
                 else contextOptions(tile.item, previous);
                 return true;
@@ -699,7 +697,6 @@ final class MediaBrowser {
                 if (column + 5 >= shelf.cards.size() && shelf.rendered < shelf.items.length())
                     appendShelf(shelf, index, previous, 24);
                 reveal(tile);
-                if (tile.item.optBoolean("watchlistViewAll")) return;
                 if (libraryFeatured == null || index > 0) {
                     if (libraryFeatured != null && featureCommands.getVisibility() == View.VISIBLE) {
                         stopFeatured();
@@ -2273,7 +2270,8 @@ final class MediaBrowser {
             activity.message("No matching titles.");
             return;
         }
-        int columns = browserColumns();
+        boolean watchlistGrid = key.startsWith("watchlist:");
+        int columns = watchlistGrid ? 6 : browserColumns();
         int width = Math.max(dp(70), browserWidth() / columns - dp(12));
         android.widget.GridView grid = new android.widget.GridView(activity);
         grid.setTag("media.catalogue");
@@ -2310,10 +2308,14 @@ final class MediaBrowser {
             int safeTop = Math.max(grid.getPaddingTop(),
                 Math.min(child.getTop(), grid.getHeight() - grid.getPaddingBottom() - child.getHeight()));
             catalogueTopOffsets.put(key, safeTop - grid.getPaddingTop());
-            openTitle(items.get(position), reopen);
+            JSONObject selected = items.get(position);
+            if (selected.optBoolean("watchlistUnavailable")) watchlist(selected);
+            else openTitle(selected, reopen);
         });
         grid.setOnItemLongClickListener((parent, child, position, id) -> {
-            contextOptions(items.get(position), reopen);
+            JSONObject selected = items.get(position);
+            if (selected.optBoolean("watchlistUnavailable")) watchlist(selected);
+            else contextOptions(selected, reopen);
             return true;
         });
         grid.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
@@ -2338,7 +2340,7 @@ final class MediaBrowser {
                 return alphabet[group.equals("#") ? 0 : group.charAt(0) - 'A' + 1].requestFocus();
             }
             if (direction(pressed, event, android.view.KeyEvent.KEYCODE_DPAD_LEFT) &&
-                grid.getSelectedItemPosition() % columns == 0) return sidebarTarget.requestFocus();
+                grid.getSelectedItemPosition() % columns == 0) return watchlistGrid || sidebarTarget.requestFocus();
             if (direction(pressed, event, android.view.KeyEvent.KEYCODE_DPAD_UP) &&
                 grid.getSelectedItemPosition() < columns) {
                 if (jump != null) jump.requestFocus();
@@ -3785,17 +3787,12 @@ final class MediaBrowser {
     }
 
     private JSONArray plexWatchlist;
-    private boolean fullWatchlist;
+    private void refreshWatchlist() { showWatchlist(); }
 
-    private void showWatchlist() { showWatchlist(false); }
-
-    private void refreshWatchlist() { showWatchlist(fullWatchlist); }
-
-    private void showWatchlist(boolean all) {
+    private void showWatchlist() {
         section = "Watchlist";
-        fullWatchlist = all;
-        screen("", all ? this::showWatchlist : this::focusPrimarySidebar);
-        buildHero(all ? "Full Watchlist" : "Watchlist");
+        screen("", this::focusPrimarySidebar);
+        buildHero("Watchlist", .32f);
         if (!source.provider.plex()) {
             showJellyfinWatchlist();
             return;
@@ -3822,17 +3819,16 @@ final class MediaBrowser {
         });
     }
 
-    static JSONArray watchlistPreview(JSONArray items) {
-        if (items.length() <= 15) return items;
-        JSONArray preview = new JSONArray();
-        for (int i = 0; i < 15; i++) preview.put(items.opt(i));
-        return preview.put(DirectProvider.json("id", "watchlist-view-all", "title", "View All",
-            "label", "View All", "watchlistViewAll", true));
-    }
-
     private void renderWatchlist(JSONArray items, String emptyMessage) {
-        showShelves(new JSONArray().put(DirectProvider.json("title", "Watchlist",
-            "items", fullWatchlist ? items : watchlistPreview(items))), this::refreshWatchlist, emptyMessage);
+        if (items.length() == 0) { activity.message(emptyMessage); return; }
+        List<JSONObject> cards = new ArrayList<>();
+        for (int i = 0; i < items.length(); i++) {
+            JSONObject item = items.optJSONObject(i);
+            if (item != null) cards.add(item);
+        }
+        Catalogue catalogue = new Catalogue(offset -> new CatalogueBatch(java.util.Collections.emptyList(), -1));
+        catalogue.append(new CatalogueBatch(cards, -1));
+        catalogueGrid("watchlist:" + libraryOrderKey(), catalogue, null, this::refreshWatchlist);
     }
     private record LegacyWatchlistEntry(String label, String ratingKey, String status) {}
 

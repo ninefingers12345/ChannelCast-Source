@@ -111,7 +111,7 @@ final class PrefetchedPlexSource extends BaseDataSource {
             return task.get();
         } catch (InterruptedException | java.util.concurrent.CancellationException cancelled) {
             if (cancelled instanceof InterruptedException) Thread.currentThread().interrupt();
-            throw new InterruptedIOException("Plex range cancelled");
+            throw new PlexRangeRequest.Cancelled();
         } catch (ExecutionException failure) {
             if (failure.getCause() instanceof IOException io) throw io;
             throw new IOException("Plex range failed", failure.getCause());

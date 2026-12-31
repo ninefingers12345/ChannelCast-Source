@@ -4201,6 +4201,10 @@ public final class MainActivity extends Activity {
         overlay.addView(playerMode);
         overlay.addView(playerTitle);
         overlay.addView(playerTime);
+        if (mediaBrowserReturn != null) {
+            playerMode.setVisibility(View.GONE);
+            playerTime.setVisibility(View.GONE);
+        }
         Button restart = programmeTile("Play from start", TvTheme.surface(), false, () -> {
             if (restartAction != null && !switching) restartAction.run();
         });
@@ -5530,6 +5534,10 @@ public final class MainActivity extends Activity {
 
             @Override public void onPlayerError(PlaybackException error) {
                 if (!active || switching || revision != tuneRevision) return;
+                if (PlexRangeRequest.Cancelled.causedBy(error)) {
+                    diagnosticEvent("Ignoring intentional Plex range cancellation revision=" + revision);
+                    return;
+                }
                 if (playingAudioOnly) {
                     diagnosticEvent("Audio-only stream failed revision=" + revision + failureDetails(error));
                     playbackNotice("The audio-only stream stopped. Open Playback quality to try Original or another option.");

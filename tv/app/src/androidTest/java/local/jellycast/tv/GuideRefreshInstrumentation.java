@@ -68,13 +68,6 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
                 return;
             }
             if (betaLibraryValidation) {
-                JSONArray items = new JSONArray();
-                for (int i = 0; i < 18; i++) items.put(DirectProvider.json("itemId", Integer.toString(i)));
-                JSONArray preview = MediaBrowser.watchlistPreview(items);
-                require(items.length() == 18 && preview.length() == 16 &&
-                    preview.optJSONObject(14).optString("itemId").equals("14") &&
-                    preview.optJSONObject(15).optBoolean("watchlistViewAll"),
-                    "Watchlist preview must retain its first 15 entries and a separate View All tile.");
                 report.putString("stream", verifyBrowserWatchedAndEntry());
                 finish(Activity.RESULT_OK, report);
                 return;
