@@ -38,6 +38,10 @@ final class MediaBrowser {
     private List<JSONObject> titles;
     private String library = "";
     private String search = "";
+    private record CachedSearch(CatalogueBatch firstPage, long savedAt) {}
+    private final android.util.LruCache<String, CachedSearch> searchCache = new android.util.LruCache<>(12);
+    private java.util.concurrent.Future<?> searchRequest;
+    private DirectProvider.PlaybackRequest searchConnection;
     private String genre = "";
     private String selectedTitle = "";
     private int type;
@@ -125,14 +129,114 @@ final class MediaBrowser {
     private void section(String name) {
         section = name;
         search = "";
-        screen("", this::focusPrimarySidebar);
-        if ("Search".equals(name)) {
-            activity.button("Search media", this::search);
-            search();
-        } else loadCatalogue(this::resetPage);
+        if ("Search".equals(name)) openSearch();
+        else {
+            screen("", this::focusPrimarySidebar);
+            loadCatalogue(this::resetPage);
+        }
     }
+
+    private void openSearch() {
+        section = "Search";
+        screen("", this::focusPrimarySidebar);
+        activity.hideEmptyBrowserStatus();
+        long generation = pageGeneration;
+        EditText field = new EditText(activity);
+        field.setSingleLine(true);
+        field.setInputType(InputType.TYPE_CLASS_TEXT);
+        field.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
+        field.setHint("Search by title");
+        field.setText(search);
+        field.setTextColor(TvTheme.primary());
+        field.setPadding(dp(12), dp(8), dp(12), dp(8));
+        LinearLayout controls = row();
+        controls.addView(field, new LinearLayout.LayoutParams(0, -2, 1));
+        action(controls, "Filters", false, () -> {
+            search = field.getText().toString().trim();
+            cancelSearch();
+            loadCatalogue(this::resetPage);
+        });
+        activity.addSetupControl(controls);
+        TextView status = label("", 15, TvTheme.secondary());
+        activity.addSetupControl(status);
+        FrameLayout results = new FrameLayout(activity);
+        activity.mountBrowserCatalogue(results);
+        Runnable submit = () -> {
+            if (generation != pageGeneration || !field.isAttachedToWindow()) return;
+            String query = field.getText().toString().trim();
+            search = query;
+            results.removeAllViews();
+            if (query.isEmpty()) {
+                status.setText("");
+                return;
+            }
+            String key = query.toLowerCase(Locale.ROOT);
+            Catalogue catalogue = new Catalogue(offset -> {
+                DirectProvider.LibraryPage response = source.provider.browserSearch(query, offset, 24);
+                return new CatalogueBatch(response.items, response.next);
+            });
+            CachedSearch cached = searchCache.get(key);
+            if (cached != null && android.os.SystemClock.elapsedRealtime() - cached.savedAt() < 60_000) {
+                catalogue.append(cached.firstPage());
+                showSearchResults(results, status, key, catalogue);
+                return;
+            }
+            status.setText("Searching…");
+            DirectProvider.PlaybackRequest connection = new DirectProvider.PlaybackRequest();
+            searchConnection = connection;
+            searchRequest = activity.loadBrowserHome(() -> {
+                if (!connection.begin()) return null;
+                try { return catalogue.page.load(0); }
+                catch (Exception unavailable) { return null; }
+                finally { connection.end(); }
+            }, response -> {
+                if (searchConnection != connection || generation != pageGeneration ||
+                    !query.equals(field.getText().toString().trim()) ||
+                    !field.isAttachedToWindow()) return;
+                if (!(response instanceof CatalogueBatch batch)) {
+                    status.setText("Search is temporarily unavailable");
+                    return;
+                }
+                catalogue.append(batch);
+                searchCache.put(key, new CachedSearch(batch, android.os.SystemClock.elapsedRealtime()));
+                showSearchResults(results, status, key, catalogue);
+            });
+        };
+        field.addTextChangedListener(new android.text.TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence value, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence value, int start, int before, int count) {
+                cancelSearch();
+                field.removeCallbacks(submit);
+                field.postDelayed(submit, 350);
+            }
+            @Override public void afterTextChanged(android.text.Editable value) {}
+        });
+        field.setOnEditorActionListener((view, action, event) -> {
+            if (action != EditorInfo.IME_ACTION_SEARCH) return false;
+            cancelSearch();
+            field.removeCallbacks(submit);
+            submit.run();
+            return true;
+        });
+        field.requestFocus();
+        field.post(submit);
+    }
+
+    private void showSearchResults(FrameLayout results, TextView status, String key, Catalogue catalogue) {
+        status.setText(catalogue.items.isEmpty() ? "No matching titles" : "");
+        if (!catalogue.items.isEmpty())
+            catalogueGrid("search:" + key, catalogue, null, this::openSearch, results);
+    }
+    private void cancelSearch() {
+        if (searchRequest != null) searchRequest.cancel(true);
+        if (searchConnection != null) activity.disconnectBrowserRequest(searchConnection);
+        searchRequest = null;
+        searchConnection = null;
+    }
+
     private void screen(String title, Runnable previous) {
         pageGeneration++;
+        cancelSearch();
         cancelHomeLoads();
         portraitRequests.values().forEach(Runnable::run);
         portraitRequests.clear();
@@ -2265,6 +2369,10 @@ final class MediaBrowser {
         }).setNegativeButton("Back", null).show();
     }
     private void catalogueGrid(String key, Catalogue catalogue, TextView jump, Runnable reopen) {
+        catalogueGrid(key, catalogue, jump, reopen, null);
+    }
+
+    private void catalogueGrid(String key, Catalogue catalogue, TextView jump, Runnable reopen, FrameLayout host) {
         List<JSONObject> items = catalogue.items;
         if (items.isEmpty()) {
             activity.message("No matching titles.");
@@ -2302,7 +2410,8 @@ final class MediaBrowser {
         body.setGravity(Gravity.TOP);
         body.addView(grid, new LinearLayout.LayoutParams(0, -1, 1));
         TextView[] alphabet = jump == null ? new TextView[0] : mountAlphabet(body, grid, catalogue, adapter);
-        activity.mountBrowserCatalogue(body);
+        if (host == null) activity.mountBrowserCatalogue(body);
+        else host.addView(body, new FrameLayout.LayoutParams(-1, -1));
         grid.setOnItemClickListener((parent, child, position, id) -> {
             cataloguePositions.put(key, position);
             int safeTop = Math.max(grid.getPaddingTop(),
@@ -2324,7 +2433,7 @@ final class MediaBrowser {
                 cataloguePositions.put(key, position);
                 for (int i = 0; i < grid.getChildCount(); i++) if (grid.getChildAt(i) instanceof PosterTile tile)
                     tile.showFocus(tile == child && grid.hasFocus());
-                if (!key.contains(":library:")) highlight(items.get(position), "");
+                if (!key.contains(":library:") && !key.startsWith("search:")) highlight(items.get(position), "");
                 if (position >= items.size() - columns * 2) loadCataloguePage(catalogue, grid, adapter, "");
             }
         });
@@ -2354,7 +2463,7 @@ final class MediaBrowser {
                 return currentLibraryTab.requestFocus();
             return direction(pressed, event, android.view.KeyEvent.KEYCODE_DPAD_DOWN) && grid.requestFocus();
         });
-        grid.requestFocus();
+        if (host == null) grid.requestFocus();
         int position = Math.min(items.size() - 1, cataloguePositions.getOrDefault(key, 0));
         grid.setSelectionFromTop(position, catalogueTopOffsets.getOrDefault(key, 0));
         grid.post(() -> {
@@ -2949,6 +3058,7 @@ final class MediaBrowser {
                 activity.load(() -> {
                     try { return source.provider.browserEpisodeDetails(id, episodeId); }
                     catch (Exception unavailable) { return null; }
+
                 }, result -> {
                     if (!(result instanceof JSONObject details)) return;
                     episodeDetails.put(episodeId, details);

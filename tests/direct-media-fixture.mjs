@@ -78,7 +78,7 @@ const server = createServer(async (req,res) => {
         const mode = url.searchParams.get('mode') ?? '';
         if (mode === 'close') {
             for (const socket of mediaSockets) socket.destroy();
-        } else if (['', 'unavailable', '502', '503', '504', 'interrupt'].includes(mode)) {
+        } else if (['', 'unavailable', '502', '503', '504', 'persistent-502', 'persistent-503', 'persistent-504', 'interrupt'].includes(mode)) {
             mediaFault = mode;
         } else {
             return json(400, {});
@@ -211,6 +211,13 @@ const server = createServer(async (req,res) => {
         }
         if (url.pathname === '/playlists/96/items') return container({Metadata:plexRows(movies.slice(0,1))});
         if (url.pathname === '/playlists/'+plexId(list)+'/items') return container({Metadata:plexRows(movies.slice(0,4))});
+        if (url.pathname === '/hubs/search') {
+            const query = (url.searchParams.get('query') ?? '').toLowerCase();
+            const limit = Number(url.searchParams.get('limit') ?? 24);
+            return container({Hub: [['movie', movies], ['show', series], ['episode', episodes]]
+                .map(([type, rows]) => ({type, Metadata: plexRows(rows
+                    .filter(row => row.Name.toLowerCase().includes(query)).slice(0, limit))}))});
+        }
         if (url.pathname === '/hubs/sections/' + plexId(tv)) {
             events.push('plex-tv-library-recommendations');
             return container({Hub:[
@@ -373,6 +380,14 @@ const server = createServer(async (req,res) => {
     if (url.pathname === '/UserViews') return json(200,{Items:[
         {Id:tv,Name:'TV Programmes',CollectionType:'tvshows'},{Id:films,Name:'Films',CollectionType:'movies'},
     ]});
+    if (url.pathname === '/Items' && url.searchParams.has('searchTerm')) {
+        if (url.searchParams.get('userId') !== user) return json(403,{});
+        const query = url.searchParams.get('searchTerm').toLowerCase();
+        const rows = [...movies, ...series, ...episodes].filter(row => row.Name.toLowerCase().includes(query));
+        const offset = Number(url.searchParams.get('startIndex') ?? 0);
+        const limit = Number(url.searchParams.get('limit') ?? 24);
+        return json(200, {Items: rows.slice(offset, offset + limit), TotalRecordCount: rows.length});
+    }
     if (url.pathname === '/Items') {
         if (url.searchParams.get('personIds') === fixturePerson.Id && url.searchParams.get('userId') === user)
             return json(200,{Items:[{...movies[0],People:[fixturePerson,{...fixturePerson,Type:'Director'}]},
@@ -478,9 +493,9 @@ const server = createServer(async (req,res) => {
         const socket = req.socket;
         mediaSockets.add(socket);
         res.once('close', () => mediaSockets.delete(socket));
-        if (mediaFault === 'unavailable' || /^(502|503|504)$/.test(mediaFault)) {
-            const status = mediaFault === 'unavailable' ? 503 : Number(mediaFault);
-            if (mediaFault !== 'unavailable') mediaFault = '';
+        if (mediaFault === 'unavailable' || /^(persistent-)?(502|503|504)$/.test(mediaFault)) {
+            const status = mediaFault === 'unavailable' ? 503 : Number(mediaFault.replace('persistent-', ''));
+            if (!mediaFault.startsWith('persistent-') && mediaFault !== 'unavailable') mediaFault = '';
             return res.writeHead(status, status === 503 ? retryHeaders : {}).end('Service Unavailable');
         }
         if (plex && failAfterMs > 0) {

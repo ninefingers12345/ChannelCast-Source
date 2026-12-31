@@ -3978,6 +3978,11 @@ public final class MainActivity extends Activity {
         } else scheduleEndpointRetry(health, revision);
     }
 
+    void disconnectBrowserRequest(DirectProvider.PlaybackRequest request) {
+        java.net.HttpURLConnection connection = request.cancel();
+        if (connection != null) mediaProbeNetwork.execute(connection::disconnect);
+    }
+
     private void cancelPlaybackResolution() {
         DirectProvider.PlaybackRequest request = playbackResolution;
         playbackResolution = null;

@@ -983,6 +983,37 @@ final class DirectProvider {
         return new LibraryPage(items, more ? position : -1);
     }
 
+    LibraryPage browserSearch(String query, int offset, int limit) throws Exception {
+        List<JSONObject> cards = new ArrayList<>();
+        if (plex()) {
+            JSONObject container = get("/hubs/search?query=" + encode(query) + "&limit=" + limit)
+                .optJSONObject("MediaContainer");
+            JSONArray hubs = array(container, "Hub");
+            java.util.Set<String> seen = new java.util.HashSet<>();
+            for (int i = 0; i < hubs.length(); i++) {
+                JSONObject hub = hubs.optJSONObject(i);
+                String type = field(hub, "type");
+                if (!"movie".equals(type) && !"show".equals(type) && !"episode".equals(type)) continue;
+                JSONArray rows = array(hub, "Metadata");
+                for (int row = 0; row < rows.length(); row++) {
+                    JSONObject card = plexBrowserCard(rows.optJSONObject(row));
+                    if (card != null && seen.add(card.optString("key"))) cards.add(card);
+                }
+            }
+            return new LibraryPage(cards, -1);
+        }
+        JSONObject response = cataloguePage("/Items?userId=" + encode(user) +
+            "&recursive=true&includeItemTypes=Movie,Series,Episode&searchTerm=" + encode(query) +
+            "&startIndex=" + offset + "&limit=" + limit + "&enableTotalRecordCount=true");
+        JSONArray rows = array(response, "Items");
+        for (int i = 0; i < rows.length(); i++) {
+            JSONObject card = jellyfinBrowserCard(rows.optJSONObject(i));
+            if (card != null) cards.add(card);
+        }
+        int next = offset + rows.length();
+        return new LibraryPage(cards, rows.length() > 0 && next < response.optInt("TotalRecordCount", next) ? next : -1);
+    }
+
     JSONObject plexBrowserProgramme(String id) throws Exception {
         if (!id.matches("[0-9]{1,36}")) throw new Rejected(404);
         JSONArray results = array(get("/library/metadata/" + id).optJSONObject("MediaContainer"), "Metadata");
