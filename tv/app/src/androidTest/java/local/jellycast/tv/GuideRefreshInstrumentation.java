@@ -37,6 +37,8 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
     private boolean guideScreenBenchmark;
     private boolean plexHomeOnly;
     private int modeSwitchCycles;
+    private boolean liveControls, liveGeometry;
+    private int onDemandEnduranceMinutes;
     private boolean diagnosticsOnly;
     private boolean skipIntroOnly;
     private boolean plexWatchlistPageOnly;
@@ -55,6 +57,9 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
         cachedGuideBenchmark = "true".equals(arguments.getString("cachedGuideBenchmark"));
         guideScreenBenchmark = "true".equals(arguments.getString("guideScreenBenchmark"));
         plexHomeOnly = "true".equals(arguments.getString("plexHomeOnly"));
+        onDemandEnduranceMinutes = Integer.parseInt(arguments.getString("onDemandEnduranceMinutes", "0"));
+        liveControls = "true".equals(arguments.getString("liveControls"));
+        liveGeometry = "true".equals(arguments.getString("liveGeometry"));
         modeSwitchCycles = Integer.parseInt(arguments.getString("modeSwitchCycles", "0"));
         diagnosticsOnly = "true".equals(arguments.getString("diagnosticsOnly"));
         skipIntroOnly = "true".equals(arguments.getString("skipIntroOnly"));
@@ -119,6 +124,11 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
                 verifyBetaDiagnostics(getTargetContext());
                 report.putString("stream", "Diagnostics clear and export passed. " + verifyCompactHomeSnapshot());
                 finish(Activity.RESULT_OK, report);
+                return;
+            }
+            if (onDemandEnduranceMinutes > 0) {
+                report.putString("stream", verifyOnDemandEndurance());
+                finish(android.app.Activity.RESULT_OK, report);
                 return;
             }
             if (modeSwitchCycles > 0) {
@@ -1067,7 +1077,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
     }
 
     private String verifyPlaybackModeSwitches() throws Exception {
-        require(fixturePort.matches("3847[0-9]") && modeSwitchCycles <= 100, "Invalid playback stress test configuration.");
+        require((fixturePort.matches("3847[0-9]") || liveGeometry && fixturePort.equals("38481")) && modeSwitchCycles <= 100, "Invalid playback stress test configuration.");
         var context = getTargetContext();
         String connection = UUID.randomUUID().toString();
         var provider = new DirectProvider("plex", "http://" + fixtureHost + ":" + fixturePort, "Mode switch fixture",
@@ -1081,6 +1091,20 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             guide.refresh(provider.libraries(), new DirectSchedule.Settings());
             JSONArray stations = guide.directory();
             require(stations.length() >= 2, "Mode switch stress needs two fixture stations.");
+            if (liveGeometry) {
+                var dedicated = new JSONArray();
+                for (String item : List.of("300", "301")) {
+                    String channel = UUID.randomUUID().toString();
+                    guide.saveCustom(channel, DirectProvider.json("name", "Aspect fixture " + item,
+                        "mode", "manual", "selected", new JSONArray().put("movie:" + item)));
+                    for (int index = 0; index < guide.directory().length(); index++) {
+                        JSONObject candidate = guide.directory().getJSONObject(index);
+                        if (channel.equals(candidate.optString("id"))) { dedicated.put(candidate); break; }
+                    }
+                }
+                require(dedicated.length() == 2, "Could not find the two aspect fixture channels.");
+                stations = dedicated;
+            }
             JSONObject station = stations.getJSONObject(0), next = stations.getJSONObject(1);
             String id = station.getString("id");
             var direct = MainActivity.class.getDeclaredField("direct");
@@ -1110,6 +1134,19 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
                 });
                 awaitHandoffState(() -> player.get(host) instanceof androidx.media3.common.Player live && live.isPlaying() &&
                     browser.get(host) == null, "Live playback did not start during mode switching.");
+                if (liveGeometry && i == 0) verifyLiveAspect(host, player, 16f / 9);
+                if (liveControls && i == 0) {
+                    var returnToVideo = MainActivity.class.getDeclaredMethod("returnToVideo");
+                    var guideVisible = MainActivity.class.getDeclaredField("guideVisible");
+                    returnToVideo.setAccessible(true);
+                    guideVisible.setAccessible(true);
+                    runOnMainSync(() -> {
+                        try { if (guideVisible.getBoolean(host)) returnToVideo.invoke(host); }
+                        catch (ReflectiveOperationException failure) { throw new IllegalStateException(failure); }
+                    });
+                    verifyLiveActionRow(host, (androidx.media3.ui.PlayerView)view.get(host), true);
+                    verifyLiveActionRow(host, (androidx.media3.ui.PlayerView)view.get(host), false);
+                }
                 runOnMainSync(() -> {
                     try { tune.invoke(host, next); }
                     catch (ReflectiveOperationException failure) { throw new AssertionError(failure); }
@@ -1117,6 +1154,23 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
                 awaitHandoffState(() -> player.get(host) instanceof androidx.media3.common.Player live && live.isPlaying() &&
                     programme.get(host) instanceof JSONObject row && row.optString("id").startsWith(next.optString("id") + "/"),
                     "The second live channel did not start.");
+                if (liveGeometry && i == 0) verifyLiveAspect(host, player, 4f / 3);
+                if ((liveControls || liveGeometry) && i == 0) {
+                    var mini = MainActivity.class.getDeclaredField("miniGuide");
+                    var cover = MainActivity.class.getDeclaredField("liveVideoCover");
+                    mini.setAccessible(true);
+                    cover.setAccessible(true);
+                    awaitHandoffState(() -> cover.get(host) instanceof android.view.View mask && !mask.isShown(),
+                        "The live first-frame cover did not clear on the changed channel.");
+                    boolean[] fullscreen = {false};
+                    runOnMainSync(() -> {
+                        try {
+                            fullscreen[0] = mini.get(host) == null &&
+                                !((androidx.media3.ui.PlayerView)view.get(host)).isControllerFullyVisible();
+                        } catch (IllegalAccessException failure) { throw new IllegalStateException(failure); }
+                    });
+                    require(fullscreen[0], "Manual channel tune opened an unsolicited playback overlay.");
+                }
                 boolean[] returned = {false};
                 runOnMainSync(() -> host.playBrowserMedia(guide, film, true, () -> returned[0] = true));
                 awaitHandoffState(() -> player.get(host) instanceof androidx.media3.common.Player vod && vod.isPlaying() &&
@@ -1145,6 +1199,143 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
         }
         return "Live-to-browser playback stress passed cycles=" + modeSwitchCycles + samples;
     }
+    private void verifyLiveAspect(MainActivity host, java.lang.reflect.Field player, float expected) throws Exception {
+        var cover = MainActivity.class.getDeclaredField("liveVideoCover");
+        cover.setAccessible(true);
+        awaitHandoffState(() -> {
+            if (!(player.get(host) instanceof androidx.media3.common.Player engine) ||
+                    !(cover.get(host) instanceof android.view.View mask) || mask.isShown() ||
+                    !(mask.getParent() instanceof android.view.View content) || content.getHeight() == 0) return false;
+            var size = engine.getVideoSize();
+            return size.height > 0 && Math.abs(size.width * size.pixelWidthHeightRatio / size.height - expected) < .03f &&
+                Math.abs((float)content.getWidth() / content.getHeight() - expected) < .03f;
+        }, "Live video surface did not expose the expected source and layout aspect " + expected);
+    }
+
+    private String verifyOnDemandEndurance() throws Exception {
+        require(onDemandEnduranceMinutes <= 240 && fixturePort.matches("384(?:7[0-9]|80)"), "Invalid endurance fixture settings.");
+        var context = getTargetContext();
+        String connection = UUID.randomUUID().toString();
+        var provider = new DirectProvider("plex", "http://" + fixtureHost + ":" + fixturePort, "Endurance fixture",
+            "fixture-endurance", "endurance-test", "fixture-plex-server", true);
+        var guide = new DirectGuide(context, connection, provider);
+        var intent = new android.content.Intent(context, MainActivity.class)
+            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK).putExtra("jellycast.setup", true);
+        var host = (MainActivity)startActivitySync(intent);
+        var pref = host.getPreferences(Context.MODE_PRIVATE);
+        Object originalEngine = pref.getAll().get("plexMpvPlayback");
+        var player = MainActivity.class.getDeclaredField("player");
+        player.setAccessible(true);
+        var trace = new StringBuilder();
+        long[] buffering = {0, 0, -1};
+        int[] dropped = {0};
+        long[] lastPosition = {0};
+        boolean[] replaced = {false};
+        try (var cache = guide.cache) {
+            pref.edit().putBoolean("plexMpvPlayback", false).commit();
+            JSONObject film = guide.browserProgramme("300");
+            long duration = onDemandEnduranceMinutes * 60_000L;
+            require(film.optLong("durationMs") > duration + 10_000, "The endurance file must outlast the elapsed test.");
+            runOnMainSync(() -> {
+                host.connectBrowserAccount(guide);
+                host.playBrowserMedia(guide, film, true, () -> {});
+            });
+            awaitHandoffState(() -> player.get(host) instanceof androidx.media3.common.Player media && media.isPlaying(),
+                "The endurance movie did not start.");
+            var engine = (androidx.media3.exoplayer.ExoPlayer)player.get(host);
+            runOnMainSync(() -> {
+                engine.addListener(new androidx.media3.common.Player.Listener() {
+                    @Override public void onPlaybackStateChanged(int state) {
+                        long now = android.os.SystemClock.elapsedRealtime();
+                        if (state == androidx.media3.common.Player.STATE_BUFFERING) buffering[2] = now;
+                        else if (buffering[2] >= 0) {
+                            buffering[0]++;
+                            buffering[1] += now - buffering[2];
+                            buffering[2] = -1;
+                        }
+                    }
+                });
+                engine.addAnalyticsListener(new androidx.media3.exoplayer.analytics.AnalyticsListener() {
+                    @Override public void onDroppedVideoFrames(EventTime event, int count, long window) {
+                        dropped[0] += count;
+                    }
+                });
+            });
+            long started = android.os.SystemClock.elapsedRealtime();
+            while (true) {
+                long elapsed = android.os.SystemClock.elapsedRealtime() - started;
+                boolean sample = elapsed >= duration || trace.isEmpty() || elapsed / 60_000 > (elapsed - 5000) / 60_000;
+                runOnMainSync(() -> {
+                    try { replaced[0] = player.get(host) != engine || engine.getPlayerError() != null; }
+                    catch (IllegalAccessException error) { throw new IllegalStateException(error); }
+                    lastPosition[0] = engine.getCurrentPosition();
+                    if (sample) {
+                        var memory = new android.os.Debug.MemoryInfo();
+                        android.os.Debug.getMemoryInfo(memory);
+                        String line = "elapsed_ms=" + elapsed + " position_ms=" + lastPosition[0] +
+                            " buffering_events=" + buffering[0] + " buffering_ms=" + buffering[1] +
+                            " dropped_frames=" + dropped[0] + " pss_kib=" + memory.getTotalPss() +
+                            " java_heap_bytes=" + (Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory()) +
+                            " native_heap_bytes=" + android.os.Debug.getNativeHeapAllocatedSize();
+                        trace.append(line).append('\n');
+                        android.util.Log.i("ChannelCastEndurance", line);
+                    }
+                });
+                require(!replaced[0], "Playback failed or replaced its engine during endurance. " + trace);
+                if (elapsed >= duration) break;
+                Thread.sleep(Math.min(5000L, duration - elapsed));
+            }
+            require(lastPosition[0] >= duration - 15_000L, "Media position fell more than 15 seconds behind real time. " + trace);
+            return "On-demand Media3 Plex endurance completed minutes=" + onDemandEnduranceMinutes + "\n" + trace;
+        } finally {
+            var restore = pref.edit();
+            if (originalEngine instanceof Boolean enabled) restore.putBoolean("plexMpvPlayback", enabled);
+            else restore.remove("plexMpvPlayback");
+            restore.apply();
+            runOnMainSync(host::finish);
+            context.deleteDatabase("jellycast-direct-" + connection + ".sqlite");
+        }
+    }
+
+    private void verifyLiveActionRow(MainActivity host, androidx.media3.ui.PlayerView playerView,
+                                     boolean queueAvailable) throws Exception {
+        var availability = MainActivity.class.getDeclaredMethod("setSequentialEpisodeAvailable", boolean.class);
+        availability.setAccessible(true);
+        var row = (android.widget.LinearLayout)host.getWindow().getDecorView().findViewWithTag("playback.action.row");
+        require(row != null && row.getChildCount() == 7, "Live action row is missing controls.");
+        int[] order = queueAvailable ? new int[]{0, 1, 2, 3, 4, 5, 6} : new int[]{0, 1, 2, 4, 5, 6};
+        StringBuilder path = new StringBuilder();
+        setInTouchMode(false);
+        runOnMainSync(() -> {
+            try { availability.invoke(host, queueAvailable); }
+            catch (ReflectiveOperationException failure) { throw new IllegalStateException(failure); }
+            playerView.showController();
+        });
+        awaitHandoffState(() -> playerView.isControllerFullyVisible() && row.isShown(),
+            "Live action row did not become available after opening controls.");
+        runOnMainSync(() -> {
+            row.getChildAt(0).requestFocus();
+            path.append(row.indexOfChild(host.getCurrentFocus()));
+            for (int i = 1; i < order.length; i++) {
+                sendPlaybackKey(host, android.view.KeyEvent.KEYCODE_DPAD_RIGHT);
+                path.append(",").append(row.indexOfChild(host.getCurrentFocus()));
+            }
+            for (int i = order.length - 2; i >= 0; i--) {
+                sendPlaybackKey(host, android.view.KeyEvent.KEYCODE_DPAD_LEFT);
+                path.append(",").append(row.indexOfChild(host.getCurrentFocus()));
+            }
+            sendPlaybackKey(host, android.view.KeyEvent.KEYCODE_DPAD_UP);
+            path.append(",up=").append(playerView.findViewById(androidx.media3.ui.R.id.exo_progress).hasFocus());
+            sendPlaybackKey(host, android.view.KeyEvent.KEYCODE_DPAD_DOWN);
+            path.append(",down=").append(row.indexOfChild(host.getCurrentFocus()));
+            sendPlaybackKey(host, android.view.KeyEvent.KEYCODE_BACK);
+        });
+        String expected = queueAvailable ? "0,1,2,3,4,5,6,5,4,3,2,1,0" : "0,1,2,4,5,6,5,4,2,1,0";
+        require(path.toString().equals(expected + ",up=true,down=0"),
+            "D-pad focus path with queueAvailable=" + queueAvailable + " observed=" + path);
+        awaitHandoffState(() -> !playerView.isControllerFullyVisible() && !row.isShown(), "Back did not dismiss the live controls.");
+    }
+
     private void verifyPlexHomeSwitch() throws Exception {
         require(fixturePort.matches("3847[0-9]"), "Use a fixture port.");
         String origin = "http://127.0.0.1:" + fixturePort;
@@ -1532,6 +1723,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
         MainActivity host = (MainActivity)startActivitySync(intent);
         var preferences = host.getPreferences(Context.MODE_PRIVATE);
         String original = preferences.getString("homeScreen", null);
+        Object originalEngine = preferences.getAll().get("plexMpvPlayback");
         var startup = MainActivity.class.getDeclaredField("startupHomePending");
         var whatsOn = MainActivity.class.getDeclaredField("whatsOnPage");
         var guideScroll = MainActivity.class.getDeclaredField("guideScroll");
@@ -1540,7 +1732,10 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
         scope.setAccessible(true);
         for (var field : new java.lang.reflect.Field[]{startup, whatsOn, guideScroll, player}) field.setAccessible(true);
         try {
-            require(preferences.edit().putString("homeScreen", choice.name()).commit(), "Could not save startup preference.");
+            var seedPreferences = preferences.edit().putString("homeScreen", choice.name());
+            if (choice == MainActivity.HomeScreen.LAST_CHANNEL && failingOrigin == null)
+                seedPreferences.putBoolean("plexMpvPlayback", true);
+            require(seedPreferences.commit(), "Could not save startup preferences.");
             runOnMainSync(() -> {
                 try {
                     startup.setBoolean(host, true);
@@ -1649,7 +1844,10 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
                 awaitHandoffState(() -> ranges.getBoolean(host), "Truncated HTTP body did not recover using bounded Plex ranges.");
             }
         } finally {
-            preferences.edit().putString("homeScreen", original).apply();
+            var restore = preferences.edit().putString("homeScreen", original);
+            if (originalEngine instanceof Boolean enabled) restore.putBoolean("plexMpvPlayback", enabled);
+            else restore.remove("plexMpvPlayback");
+            restore.apply();
             runOnMainSync(host::finish);
         }
     }

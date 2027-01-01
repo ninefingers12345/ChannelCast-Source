@@ -538,7 +538,7 @@ final class DirectSetup {
             DirectProvider next = recovered;
             activity.runOnUiThread(() -> {
                 checkingPlex = false;
-                if (next == null) refreshIfNeeded(guide);
+                if (next == null) resume(guide);
                 else if (activity.canReconnectDirect(guide)) {
                     sync.execute(() -> {
                         try {
@@ -750,7 +750,7 @@ final class DirectSetup {
         cancelGuideMonitor();
         guideMonitor = () -> {
             if (!activity.usesDirect(guide) || activity.isFinishing()) return;
-            refreshIfNeeded(guide);
+            resume(guide);
             monitor(guide);
         };
         main.postDelayed(guideMonitor, 60 * 60 * 1000);
@@ -780,14 +780,8 @@ final class DirectSetup {
         return settings;
     }
 
-    private void refreshIfNeeded(DirectGuide guide) {
-        if (activity.isFinishing()) return;
-        long synced = Long.parseLong(guide.cache.value("synced","0"));
-        if (System.currentTimeMillis() - synced >= SYNC_INTERVAL && activity.canRefreshDirect(guide))
-            update(guide, false);
-    }
-
     void resume(DirectGuide guide) {
+        if (activity.isFinishing() || !activity.canRefreshDirect(guide)) return;
         // SQLite and refresh preparation stay on the maintenance executor.
         sync.execute(() -> {
             long synced = Long.parseLong(guide.cache.value("synced","0"));

@@ -269,6 +269,8 @@ public final class MainActivity extends Activity {
     private JSONObject browsedMiniProgramme;
     private JSONObject queuedEpisode, sequentialCandidate;
     private Button queueNextEpisodeButton;
+    private View liveVideoCover;
+    private LinearLayout playerActionRow;
     private long sleepDeadline;
     private Runnable updateGuideClock;
     private final Runnable expireSleepTimer = () -> {
@@ -1288,7 +1290,7 @@ public final class MainActivity extends Activity {
                 }
                 case 6 -> {
                     row("Video scaling", () -> open("Video scaling", this::scaling));
-                    row("Playback engine", () -> open("Direct Plex playback engine", this::engine));
+                    row("On-demand playback engine", () -> open("Direct Plex playback engine", this::engine));
                     row("Plex Live TV transport", () -> open("Plex Live TV transport", this::liveTransport));
                 }
                 case 7 -> appearance();
@@ -1722,6 +1724,7 @@ public final class MainActivity extends Activity {
         long day = MediaBrowser.artworkDay(now);
         if (artworkDay != day) {
             artworkDay = day;
+            if (mediaBrowserReturn != null) diagnosticEvent("Artwork cache day rollover during on-demand playback");
             artwork.evictAll();
             programmeArtwork.evictAll();
             guideBackdrops.evictAll();
@@ -2691,6 +2694,7 @@ public final class MainActivity extends Activity {
         var preferences = getPreferences(MODE_PRIVATE);
         String id = preferences.getString("lastTuned:" + scope, "");
         if (id.isEmpty()) return false;
+        diagnosticEvent("Last Channel startup selected saved channel");
         returnChannel = new ReturnChannel(scope, id, preferences.getString("lastTunedName:" + scope, "Last watched channel"));
         return resumePreviousChannel();
     }
@@ -2726,6 +2730,7 @@ public final class MainActivity extends Activity {
                     rememberedSession.clear();
                     signIn();
                 } else if (programme == null || programme.optLong("endsAt") <= scheduleNow()) {
+                    diagnosticEvent("Last Channel startup has no current occurrence lookup_failed=" + (error != null));
                     stopWithPlaybackNotice("The last channel is unavailable right now.");
                 } else {
                     tuneProgrammeStream(programme, false, true, LIVE_POSITION, revision, started, "resume_channel");
@@ -3626,7 +3631,7 @@ public final class MainActivity extends Activity {
                         (android.os.SystemClock.elapsedRealtime() - startedAt));
                     DirectProvider provider = selectedEndpoint != null ? selectedEndpoint : source == null ? null : source.provider;
                     String item = programme.optString("itemId");
-                    if (provider != null && provider.plex() && player == null && !conversion &&
+                    if (mediaBrowserReturn != null && provider != null && provider.plex() && player == null && !conversion &&
                         !ready.optBoolean("conversion") && item.matches("[0-9]+") &&
                         path.matches("/library/parts/[0-9]+(?:/[0-9]+)?/[^?&#]+") &&
                         getPreferences(MODE_PRIVATE).getBoolean("plexMpvPlayback", false) && !trailer &&
@@ -4203,7 +4208,7 @@ public final class MainActivity extends Activity {
             if (control != null) styleTransportFocus(control);
         }
         view.setControllerAutoShow(false);
-        view.setKeepContentOnPlayerReset(true);
+        view.setKeepContentOnPlayerReset(mediaBrowserReturn != null);
         view.setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING);
         View controls = view.findViewById(androidx.media3.ui.R.id.exo_center_controls);
         if (controls != null && controls.getLayoutParams() instanceof FrameLayout.LayoutParams) {
@@ -4227,6 +4232,14 @@ public final class MainActivity extends Activity {
         frame.setBackgroundColor(android.graphics.Color.BLACK);
         view.setBackgroundColor(android.graphics.Color.BLACK);
         view.setShutterBackgroundColor(android.graphics.Color.BLACK);
+        liveVideoCover = null;
+        if (mediaBrowserReturn == null &&
+                view.findViewById(androidx.media3.ui.R.id.exo_content_frame) instanceof FrameLayout contentFrame) {
+            liveVideoCover = new View(this);
+            liveVideoCover.setBackgroundColor(android.graphics.Color.BLACK);
+            liveVideoCover.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            contentFrame.addView(liveVideoCover, new FrameLayout.LayoutParams(-1, -1));
+        }
         playbackRoot.addView(videoFrame, new FrameLayout.LayoutParams(-1, -1));
         frame.addView(view, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         LinearLayout overlay = new LinearLayout(this);
@@ -4259,6 +4272,7 @@ public final class MainActivity extends Activity {
         Button queue = programmeTile("Queue Next Episode", TvTheme.surface(), false, this::toggleSequentialEpisode);
         queue.setId(View.generateViewId());
         queue.setEnabled(false);
+        queue.setFocusable(false);
         queueNextEpisodeButton = mediaBrowserReturn == null ? queue : null;
         Button audio = programmeTile("Audio tracks", TvTheme.surface(), false, () -> chooseAudio(view));
         audio.setId(View.generateViewId());
@@ -4268,7 +4282,8 @@ public final class MainActivity extends Activity {
         manage.setId(View.generateViewId());
         LinearLayout actions = new LinearLayout(this);
         actions.setGravity(Gravity.CENTER_VERTICAL);
-        Button previousAction = null;
+        actions.setTag("playback.action.row");
+        playerActionRow = actions;
         TextView actionHint = guideLabel("", TvTheme.META, TvTheme.primary());
         actionHint.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
         Button[] playerActions = {restart, scale, live, queue, audio, timer, manage};
@@ -4305,6 +4320,7 @@ public final class MainActivity extends Activity {
             if ((action == live || action == queue) && mediaBrowserReturn != null) continue;
             String label = action.getText().toString();
             action.setContentDescription(label);
+            action.setFocusableInTouchMode(action.isEnabled());
             action.setText("");
             action.setBackgroundTintList(null);
             action.setStateListAnimator(null);
@@ -4318,28 +4334,22 @@ public final class MainActivity extends Activity {
             action.setMinimumWidth(0);
             action.setPadding(dp(8), 0, dp(8), 0);
             LinearLayout.LayoutParams buttonBounds = new LinearLayout.LayoutParams(dp(36), dp(36));
-            if (previousAction != null) {
-                buttonBounds.setMarginStart(dp(3));
-                previousAction.setNextFocusRightId(action.getId());
-                action.setNextFocusLeftId(previousAction.getId());
-            }
+            if (actions.getChildCount() > 0) buttonBounds.setMarginStart(dp(3));
             if (timeline != null) action.setNextFocusUpId(timeline.getId());
             actions.addView(action, buttonBounds);
-            previousAction = action;
+
         }
         View captions = view.findViewById(androidx.media3.ui.R.id.exo_subtitle);
-        if (captions != null) {
-            manage.setNextFocusRightId(captions.getId());
-            captions.setNextFocusLeftId(manage.getId());
-        }
-        FrameLayout bottomBar = view.findViewById(androidx.media3.ui.R.id.exo_bottom_bar);
-        FrameLayout.LayoutParams actionBounds = new FrameLayout.LayoutParams(-2, -2,
-            (bottomBar == null ? Gravity.BOTTOM : Gravity.CENTER_VERTICAL) | Gravity.END);
+        if (captions != null) captions.setNextFocusLeftId(manage.getId());
+        android.widget.HorizontalScrollView actionScroll = new android.widget.HorizontalScrollView(this);
+        actionScroll.setHorizontalScrollBarEnabled(false);
+        actionScroll.setFocusable(false);
+        actionScroll.addView(actions, new FrameLayout.LayoutParams(-2, -2));
+        FrameLayout.LayoutParams actionBounds = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.END);
         actionBounds.setMarginEnd(dp(52));
-        if (bottomBar == null) {
-            actionBounds.bottomMargin = dp(10);
-            frame.addView(actions, actionBounds);
-        } else bottomBar.addView(actions, actionBounds);
+        actionBounds.bottomMargin = dp(8);
+        // Media3 can hide its compact bottom bar independently of controller visibility.
+        frame.addView(actionScroll, actionBounds);
         FrameLayout.LayoutParams hintBounds = new FrameLayout.LayoutParams(-2, dp(25), Gravity.BOTTOM | Gravity.END);
         hintBounds.bottomMargin = dp(51);
         hintBounds.setMarginEnd(dp(52));
@@ -4404,7 +4414,7 @@ public final class MainActivity extends Activity {
         playerInformation = overlay;
         playerControls = controller;
         playerActionHint = actionHint;
-        externalPlayerActions = bottomBar == null ? actions : null;
+        externalPlayerActions = actionScroll;
         view.setControllerVisibilityListener((PlayerView.ControllerVisibilityListener) visibility -> {
             closingPlayerOptions = false;
             progress.removeCallbacks(hidePlayerOptions);
@@ -5034,9 +5044,24 @@ public final class MainActivity extends Activity {
             }
 
             @Override public void onDroppedVideoFrames(EventTime event, int count, long elapsedMs) {
-                if (mediaBrowserReturn == null || playingConverted || count == 0 || event.realtimeMs - lastFrameDropReport < 5000) return;
+                PlaybackTiming timing = timing(event);
+                if (mediaBrowserReturn == null || timing == null || count == 0 ||
+                        event.realtimeMs - lastFrameDropReport < 5000) return;
                 lastFrameDropReport = event.realtimeMs;
-                diagnosticEvent("Media Browser original playback dropped_frames=" + count + " window_ms=" + elapsedMs);
+                diagnosticEvent("On-demand video drops revision=" + timing.revision +
+                    " elapsed_ms=" + (event.realtimeMs - timing.startedAt) + " position_ms=" + event.currentPlaybackPositionMs +
+                    " count=" + count + " window_ms=" + elapsedMs);
+            }
+
+            @Override public void onAudioUnderrun(EventTime event, int bufferSize, long bufferSizeMs,
+                                                  long elapsedSinceLastFeedMs) {
+                PlaybackTiming timing = timing(event);
+                if (mediaBrowserReturn == null || timing == null ||
+                        event.realtimeMs - timing.lastUnderrunReport < 1000) return;
+                timing.lastUnderrunReport = event.realtimeMs;
+                diagnosticEvent("On-demand audio underrun revision=" + timing.revision +
+                    " elapsed_ms=" + (event.realtimeMs - timing.startedAt) + " position_ms=" + event.currentPlaybackPositionMs +
+                    " buffer_ms=" + bufferSizeMs + " since_feed_ms=" + elapsedSinceLastFeedMs);
             }
             @Override public void onAudioDecoderInitialized(EventTime event, String decoder, long timestamp, long duration) {
                 String name = decoder != null && decoder.matches("[a-zA-Z0-9._-]{1,100}") ? decoder : "unknown";
@@ -5061,6 +5086,7 @@ public final class MainActivity extends Activity {
         final long startedAt;
         boolean tracksReported;
         boolean audioReported;
+        long lastUnderrunReport = -1000;
 
         PlaybackTiming(long revision, long startedAt) {
             this.revision = revision;
@@ -5374,6 +5400,18 @@ public final class MainActivity extends Activity {
             @Override public void onRenderedFirstFrame() {
                 if (firstFrame || revision != tuneRevision) return;
                 firstFrame = true;
+                View cover = liveVideoCover;
+                if (cover != null) {
+                    // Draw once with the current source's aspect-ratio layout before exposing its surface.
+                    cover.getViewTreeObserver().addOnPreDrawListener(new android.view.ViewTreeObserver.OnPreDrawListener() {
+                        @Override public boolean onPreDraw() {
+                            cover.getViewTreeObserver().removeOnPreDrawListener(this);
+                            if (revision == tuneRevision && cover == liveVideoCover) cover.setVisibility(View.GONE);
+                            return true;
+                        }
+                    });
+                    cover.invalidate();
+                }
                 diagnosticEvent("First rendered video revision=" + revision + " trigger=" + reason +
                     " elapsed_ms=" + (android.os.SystemClock.elapsedRealtime() - startedAt) +
                     " position_ms=" + player.getCurrentPosition() + " buffered_ms=" + player.getBufferedPosition());
@@ -5725,6 +5763,7 @@ public final class MainActivity extends Activity {
                     return C.TIME_UNSET;
                 }
             });
+        if (liveVideoCover != null) liveVideoCover.setVisibility(View.VISIBLE);
         player.setMediaSource(sourceFactory.createMediaSource(media), offset);
         diagnosticEvent("Playback source attached revision=" + revision + " initial_position_ms=" + offset +
             " elapsed_ms=" + (android.os.SystemClock.elapsedRealtime() - startedAt));
@@ -5732,7 +5771,7 @@ public final class MainActivity extends Activity {
         diagnosticEvent("Playback prepare submitted revision=" + revision +
             " elapsed_ms=" + (android.os.SystemClock.elapsedRealtime() - startedAt));
         player.play();
-        if (channelChanged && !guideVisible) openMiniGuide();
+
         if (progressId != null) progress.postDelayed(saveProgress, 15000);
         progress.postDelayed(keepPlayback, 20000);
         ExoPlayer playing = player;
@@ -5842,6 +5881,7 @@ public final class MainActivity extends Activity {
     }
 
     private void goLive(JSONObject programme, boolean live) {
+        hideTuneOverlays();
         queuedEpisode = null;
         long now = scheduleNow();
         if (player != null && live && player.isCurrentMediaItemSeekable()
@@ -6633,11 +6673,11 @@ public final class MainActivity extends Activity {
     private void tuneChannel(JSONObject row) {
         if (mediaBrowserReturn != null || row == null || player == null) return;
         String id = row.optString("id");
-        closeMiniGuide();
+        hideTuneOverlays();
+        if (guideVisible) returnToVideo();
         if (id.equals(playerChannel) && player.getMediaItemCount() > 0 &&
             !reconnecting && !switching && player.getPlayerError() == null) return;
         queuedEpisode = null;
-        if (guideVisible) returnToVideo();
         channelId = id;
         channelName = row.optString("name");
         focusedProgramme = null;
@@ -6743,6 +6783,7 @@ public final class MainActivity extends Activity {
 
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
         if (playerView != null && !guideVisible && hasWindowFocus()) keepPlayerOptionsOpen();
+        if (dispatchPlayerActionNavigation(event)) return true;
         if (handleRemoteOverride(event)) return true;
         int key = event.getKeyCode();
         boolean pressed = event.getAction() == KeyEvent.ACTION_DOWN;
@@ -7129,9 +7170,61 @@ public final class MainActivity extends Activity {
         return queuedEpisode == null ? "Queue Next Episode" : "Cancel episode queue";
     }
 
+    private boolean dispatchPlayerActionNavigation(KeyEvent event) {
+        LinearLayout row = playerActionRow;
+        if (playerView == null || guideVisible || row == null || !row.isShown()) return false;
+        View focused = getCurrentFocus();
+        if (focused == null) return false;
+        int key = event.getKeyCode();
+        if (focused.getParent() == row) return movePlayerActionFocus(row, focused, key, event);
+        if (key != KeyEvent.KEYCODE_DPAD_DOWN || focused.getId() != androidx.media3.ui.R.id.exo_progress)
+            return false;
+        if (event.getAction() == KeyEvent.ACTION_DOWN) {
+            for (int i = 0; i < row.getChildCount(); i++) {
+                View action = row.getChildAt(i);
+                if (action.isEnabled() && action.isFocusable() && action.requestFocus()) break;
+            }
+        }
+        return true;
+    }
+
+    private boolean movePlayerActionFocus(LinearLayout row, View focused, int key, KeyEvent event) {
+        if (key == KeyEvent.KEYCODE_DPAD_UP) {
+            View timeline = playerView.findViewById(androidx.media3.ui.R.id.exo_progress);
+            if (timeline == null || !timeline.isShown() || !timeline.isFocusable()) return false;
+            if (event.getAction() == KeyEvent.ACTION_DOWN) timeline.requestFocus();
+            return true;
+        }
+        if (key != KeyEvent.KEYCODE_DPAD_LEFT && key != KeyEvent.KEYCODE_DPAD_RIGHT) return false;
+        if (event.getAction() != KeyEvent.ACTION_DOWN) return true;
+        int step = key == KeyEvent.KEYCODE_DPAD_RIGHT ? 1 : -1;
+        for (int index = row.indexOfChild(focused) + step; index >= 0 && index < row.getChildCount(); index += step) {
+            View target = row.getChildAt(index);
+            if (target.isShown() && target.isEnabled() && target.isFocusable() && target.requestFocus()) return true;
+        }
+        if (step > 0 && playerView != null) {
+            View captions = playerView.findViewById(androidx.media3.ui.R.id.exo_subtitle);
+            if (captions != null && captions.isShown() && captions.isEnabled()) captions.requestFocus();
+        }
+        return true;
+    }
+
+    private void setSequentialEpisodeAvailable(boolean available) {
+        Button queue = queueNextEpisodeButton;
+        if (queue == null) return;
+        boolean restore = queue.hasFocus() && !available;
+        queue.setEnabled(available);
+        queue.setFocusableInTouchMode(available);
+        queue.setFocusable(available);
+        if (restore && queue.getParent() instanceof LinearLayout row) {
+            View next = row.getChildAt(row.indexOfChild(queue) + 1);
+            if (next != null) next.requestFocus();
+        }
+    }
+
     private void resolveSequentialEpisode(JSONObject programme, long revision) {
         sequentialCandidate = null;
-        if (queueNextEpisodeButton != null) queueNextEpisodeButton.setEnabled(false);
+        setSequentialEpisodeAvailable(false);
         DirectGuide source = direct;
         if (source == null || mediaBrowserReturn != null || programme.optString("seriesId").isEmpty() ||
                 (!isLiveChannelOccurrence(programme) && !programme.optBoolean("temporarySequentialEpisode"))) return;
@@ -7141,7 +7234,7 @@ public final class MainActivity extends Activity {
                 runOnUiThread(() -> {
                     if (revision != tuneRevision || direct != source || mediaBrowserReturn != null) return;
                     sequentialCandidate = next;
-                    if (queueNextEpisodeButton != null) queueNextEpisodeButton.setEnabled(next != null);
+                    setSequentialEpisodeAvailable(next != null);
                 });
             } catch (Exception ignored) { /* The button remains disabled without a next episode. */ }
         });
@@ -7328,6 +7421,14 @@ public final class MainActivity extends Activity {
             || code == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED;
     }
 
+    private void hideTuneOverlays() {
+        closeMiniGuide();
+        progress.removeCallbacks(hidePlayerOptions);
+        progress.removeCallbacks(finishHidingPlayerOptions);
+        closingPlayerOptions = false;
+        if (playerView != null) playerView.hideController();
+    }
+
     private void prepareSwitch() {
         clearSeekFeedback();
         if (switching) return;
@@ -7354,6 +7455,7 @@ public final class MainActivity extends Activity {
         if (!reason.equals("compatibility")) resetRecovery();
         prepareSwitch();
         if (reason.startsWith("guide_")) {
+            hideTuneOverlays();
             if (pendingTune != null) progress.removeCallbacks(pendingTune);
             discardMediaSource("manual_" + reason);
         }
@@ -7572,6 +7674,8 @@ public final class MainActivity extends Activity {
         restartAction = null;
         restartPlayback = null;
         playerView = null;
+        liveVideoCover = null;
+        playerActionRow = null;
         refreshPlayerPalette = null;
         playbackRoot = null;
         videoFrame = null;

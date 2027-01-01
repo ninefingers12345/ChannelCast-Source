@@ -5,6 +5,8 @@ import { join } from 'node:path';
 
 const port = Number(process.env.JELLYCAST_DIRECT_FIXTURE_PORT ?? 38476);
 const media = await readFile(process.argv[2] ?? 'builds/epg-back-long.mp4');
+const alternateMedia = process.env.CHANNELCAST_FIXTURE_ALT_MEDIA
+    ? await readFile(process.env.CHANNELCAST_FIXTURE_ALT_MEDIA) : null;
 const audioHls = process.env.CHANCAST_AUDIO_HLS_FIXTURE;
 const durationOverride = Number(process.env.CHANCAST_FIXTURE_MEDIA_DURATION_MS || 0);
 if (!Number.isSafeInteger(durationOverride) || durationOverride < 0) throw new Error("Invalid fixture media duration.");
@@ -568,6 +570,7 @@ const server = createServer(async (req,res) => {
         return json(200,{PlaySessionId:'fixture-session',MediaSources:[row]});
     }
     if (plex || /^\/Videos\/[a-f0-9]{32}\/stream$/.test(url.pathname)) {
+        const content = alternateMedia && url.pathname.startsWith('/library/parts/301/') ? alternateMedia : media;
         events.push('media');
         const socket = req.socket;
         mediaSockets.add(socket);
@@ -597,20 +600,20 @@ const server = createServer(async (req,res) => {
         if (mediaFault === 'interrupt') {
             mediaFault = '';
             const start = Number(range?.[1] ?? 0);
-            if (start >= media.length) return res.writeHead(416, {'Content-Range':'bytes */' + media.length}).end();
-            const end = Math.min(Number(range?.[2] || media.length - 1), media.length - 1);
-            if (end < start) return res.writeHead(416, {'Content-Range':'bytes */' + media.length}).end();
+            if (start >= content.length) return res.writeHead(416, {'Content-Range':'bytes */' + content.length}).end();
+            const end = Math.min(Number(range?.[2] || content.length - 1), content.length - 1);
+            if (end < start) return res.writeHead(416, {'Content-Range':'bytes */' + content.length}).end();
             const headers = {'Content-Type':'video/mp4', 'Content-Length':end - start + 1};
-            if (range) headers['Content-Range'] = 'bytes ' + start + '-' + end + '/' + media.length;
+            if (range) headers['Content-Range'] = 'bytes ' + start + '-' + end + '/' + content.length;
             res.writeHead(range ? 206 : 200, headers);
-            res.write(media.subarray(start, Math.min(start + 4096, end + 1)), () => socket.destroy());
+            res.write(content.subarray(start, Math.min(start + 4096, end + 1)), () => socket.destroy());
             return;
         }
-        if (!range) return res.writeHead(200,{'Content-Type':'video/mp4','Accept-Ranges':'bytes','Content-Length':media.length}).end(media);
-        const start=Number(range[1]), end=Math.min(range[2] ? Number(range[2]) : media.length-1,media.length-1);
-        if (start>end) return res.writeHead(416,{'Content-Range':'bytes */'+media.length}).end();
+        if (!range) return res.writeHead(200,{'Content-Type':'video/mp4','Accept-Ranges':'bytes','Content-Length':content.length}).end(content);
+        const start=Number(range[1]), end=Math.min(range[2] ? Number(range[2]) : content.length-1,content.length-1);
+        if (start>end) return res.writeHead(416,{'Content-Range':'bytes */'+content.length}).end();
         return res.writeHead(206,{'Content-Type':'video/mp4','Accept-Ranges':'bytes',
-            'Content-Range':'bytes '+start+'-'+end+'/'+media.length,'Content-Length':end-start+1}).end(media.subarray(start,end+1));
+            'Content-Range':'bytes '+start+'-'+end+'/'+content.length,'Content-Length':end-start+1}).end(content.subarray(start,end+1));
     }
     if (url.pathname.startsWith('/Sessions/')) {
         for await (const chunk of req) { /* Drain playback telemetry. */ }
