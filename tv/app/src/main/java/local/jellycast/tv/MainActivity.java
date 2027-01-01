@@ -5704,7 +5704,7 @@ public final class MainActivity extends Activity {
                 }
                 MediaRequestTrace previous = lastMediaHeaders;
                 Runtime runtime = Runtime.getRuntime();
-                diagnosticEvent("Playback error " + error.getErrorCodeName() + " (" + error.errorCode + ") revision=" + revision +
+                diagnostics.recordWithPss("Playback error " + error.getErrorCodeName() + " (" + error.errorCode + ") revision=" + revision +
                     " provider=" + (direct == null ? "gateway" : direct.provider.kind) + " converted=" + conversion +
                     " position=" + player.getCurrentPosition() + " buffered=" + player.getBufferedPosition() +
                     " forward_ms=" + Math.max(0, player.getBufferedPosition() - player.getCurrentPosition()) +
@@ -5715,7 +5715,7 @@ public final class MainActivity extends Activity {
                     " part=" + Integer.toHexString(path.hashCode()) +
                     " java_heap_bytes=" + (runtime.totalMemory() - runtime.freeMemory()) +
                     " native_heap_bytes=" + android.os.Debug.getNativeHeapAllocatedSize() +
-                    " pss_kib=" + android.os.Debug.getPss() + " sockets=" + playbackTransport.connectionPool().connectionCount() +
+                    " sockets=" + playbackTransport.connectionPool().connectionCount() +
                     (previous != null && previous.revision == revision ? previous.successDetails() : "") +
                     failureDetails(error));
                 long retryAt = Math.max(0, player.getCurrentPosition());
@@ -5805,6 +5805,9 @@ public final class MainActivity extends Activity {
         if (progressId != null) progress.postDelayed(saveProgress, 15000);
         progress.postDelayed(keepPlayback, 20000);
         ExoPlayer playing = player;
+        boolean browserPlayback = mediaBrowserReturn != null;
+        String qualityBadge = playingAudioOnly ? "Audio transcoding only" : conversion ? "Server transcoding" : "Original";
+        if (browserPlayback) playerMode.setText(qualityBadge);
         if (scheduledChannel) lookupNextProgramme(programme, revision);
 
         Runnable updateMode = new Runnable() {
@@ -5845,10 +5848,9 @@ public final class MainActivity extends Activity {
                 if (usePlexRanges && clock - lastRangeSample >= 30000) {
                     lastRangeSample = clock;
                     Runtime runtime = Runtime.getRuntime();
-                    diagnosticEvent("Plex range playback revision=" + revision + " elapsed_ms=" + (clock - startedAt) +
+                    diagnostics.recordWithPss("Plex range playback revision=" + revision + " elapsed_ms=" + (clock - startedAt) +
                         " position_ms=" + position + " forward_ms=" + Math.max(0, playing.getBufferedPosition() - position) +
                         " heap_bytes=" + (runtime.totalMemory() - runtime.freeMemory()) +
-                        " pss_kib=" + android.os.Debug.getPss() +
                         " active_http=" + (plexRanges == null ? 0 : plexRanges.dispatcher().runningCallsCount()) +
                         " monitor_active=true");
                 }
@@ -5862,16 +5864,15 @@ public final class MainActivity extends Activity {
                             " playing=" + playing.isPlaying() + " state=" + playing.getPlaybackState());
                     }
                 }
-                long lag = scheduleNow() - programme.optLong("startsAt") + programme.optLong("mediaOffsetMs") - playing.getCurrentPosition();
-                String label = recoveringLineup || scheduledChannel && (!live || lag > 12000) ? "TIME SHIFT" :
-                    scheduledChannel ? "LIVE" : "ON DEMAND";
-                int displayedNumber = studioStationNumber(playerChannel);
-                String badge = (displayedNumber > 0 ? String.format(java.util.Locale.ROOT, "%02d  ", displayedNumber) : "") +
-                    channelName + "  ·  " + label + "  ·  " +
-                    (playingAudioOnly ? "Audio transcoding only" : conversion ? "Server transcoding" : "Original");
-                if (mediaBrowserReturn != null)
-                    badge = playingAudioOnly ? "Audio transcoding only" : conversion ? "Server transcoding" : "Original";
-                if (!badge.contentEquals(playerMode.getText())) playerMode.setText(badge);
+                if (!browserPlayback) {
+                    long lag = scheduleNow() - programme.optLong("startsAt") + programme.optLong("mediaOffsetMs") - position;
+                    String label = recoveringLineup || scheduledChannel && (!live || lag > 12000) ? "TIME SHIFT" :
+                        scheduledChannel ? "LIVE" : "ON DEMAND";
+                    int displayedNumber = studioStationNumber(playerChannel);
+                    String badge = (displayedNumber > 0 ? String.format(java.util.Locale.ROOT, "%02d  ", displayedNumber) : "") +
+                        channelName + "  ·  " + label + "  ·  " + qualityBadge;
+                    if (!badge.contentEquals(playerMode.getText())) playerMode.setText(badge);
+                }
                 if (pendingSeek == C.TIME_UNSET && playerView.isControllerFullyVisible()) {
                     long duration = playing.getDuration();
                     String time = mediaBrowserReturn != null ? "" : recoveringLineup ? "Playing now" : timeRange(programme);

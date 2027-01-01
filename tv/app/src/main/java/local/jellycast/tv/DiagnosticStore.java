@@ -49,10 +49,21 @@ final class DiagnosticStore extends SQLiteOpenHelper {
 
     @Override public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {}
 
-    void record(String detail) {
+    void record(String detail) { record(detail, false); }
+
+    void recordWithPss(String detail) { record(detail, true); }
+
+    private void record(String detail, boolean samplePss) {
         long time = System.currentTimeMillis();
+        long requestedAt = samplePss ? android.os.SystemClock.elapsedRealtime() : 0;
         worker.execute(() -> access(db -> {
-            if (time >= DiagnosticRetention.cutoff(System.currentTimeMillis())) insert(db, time, detail);
+            if (time < DiagnosticRetention.cutoff(System.currentTimeMillis())) return;
+            String entry = detail;
+            if (samplePss) {
+                entry += " pss_kib=" + android.os.Debug.getPss() + " pss_sample_lag_ms=" +
+                    (android.os.SystemClock.elapsedRealtime() - requestedAt);
+            }
+            insert(db, time, entry);
         }));
     }
 
