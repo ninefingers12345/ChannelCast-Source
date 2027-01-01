@@ -40,7 +40,8 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
     private boolean liveControls, liveGeometry;
     private int onDemandEnduranceMinutes;
     private boolean enduranceReference, enduranceMpv, referenceSoftware, referenceWithoutSurfaceRate;
-    private String enduranceProvider;
+    private String enduranceProvider, enduranceAudioLanguage;
+    private boolean enduranceAudioOnly;
     private boolean diagnosticsOnly;
     private boolean skipIntroOnly;
     private boolean plexWatchlistPageOnly;
@@ -61,6 +62,8 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
         plexHomeOnly = "true".equals(arguments.getString("plexHomeOnly"));
         enduranceReference = "true".equals(arguments.getString("enduranceReference"));
         enduranceProvider = arguments.getString("enduranceProvider", "plex");
+        enduranceAudioLanguage = arguments.getString("enduranceAudioLanguage", "");
+        enduranceAudioOnly = "true".equals(arguments.getString("enduranceAudioOnly"));
         enduranceMpv = "true".equals(arguments.getString("enduranceMpv"));
         referenceSoftware = "true".equals(arguments.getString("referenceSoftware"));
         referenceWithoutSurfaceRate = "true".equals(arguments.getString("referenceWithoutSurfaceRate"));
@@ -1227,7 +1230,8 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             "browserSpeed", 1f,
             "browserDecoder", 0,
             "browserMatchRefresh", false,
-            "browserPlexPrefetch", false);
+            "browserPlexPrefetch", false,
+            "browserAudioOnly", enduranceAudioOnly || preferences.getBoolean("browserAudioOnly", true));
         var previous = preferences.getAll();
         var editor = preferences.edit();
         values.forEach((key, value) -> putFixturePreference(editor, key, value));
@@ -1243,6 +1247,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
         if (value instanceof Boolean enabled) editor.putBoolean(key, enabled);
         else if (value instanceof Integer number) editor.putInt(key, number);
         else if (value instanceof Float speed) editor.putFloat(key, speed);
+        else if (value instanceof String text) editor.putString(key, text);
         else editor.remove(key);
     }
 
@@ -1303,6 +1308,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
         var context = getTargetContext();
         String connection = UUID.randomUUID().toString();
         boolean plex = "plex".equals(enduranceProvider);
+        require(!enduranceReference || !enduranceAudioOnly, "The bare reference uses original quality.");
         require(plex || "jellyfin".equals(enduranceProvider) && !enduranceReference, "Invalid endurance provider.");
         var provider = new DirectProvider(enduranceProvider, "http://" + fixtureHost + ":" + fixturePort, "Endurance fixture",
             plex ? "fixture-endurance" : "0000000000000000000000000000005a", "endurance-test",
@@ -1317,9 +1323,18 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
         player.setAccessible(true);
         var converted = MainActivity.class.getDeclaredField("playingConverted");
         converted.setAccessible(true);
+        var audioOnly = MainActivity.class.getDeclaredField("playingAudioOnly");
+        audioOnly.setAccessible(true);
+        var trackPreferences = host.getSharedPreferences("media-browser-tracks", Context.MODE_PRIVATE);
+        var previousTrackPreferences = trackPreferences.getAll();
+        if (!enduranceAudioLanguage.isEmpty()) {
+            require(trackPreferences.edit().putBoolean("initialised", true)
+                .putString("preferredAudio", enduranceAudioLanguage).commit(), "Could not choose the fixture audio language.");
+        }
         var trace = new StringBuilder();
         long[] buffering = {0, 0, -1};
         int[] dropped = {0};
+        int[] audioUnderruns = {0};
         long[] lastPosition = {0};
         long[] initialPosition = {0};
         boolean[] replaced = {false};
@@ -1394,6 +1409,9 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
                     @Override public void onDroppedVideoFrames(EventTime event, int count, long window) {
                         dropped[0] += count;
                     }
+                    @Override public void onAudioUnderrun(EventTime event, int size, long bufferMs, long feedMs) {
+                        audioUnderruns[0]++;
+                    }
                 });
             });
             require(counters[0] != null, "The player did not provide video decoder counters.");
@@ -1403,7 +1421,8 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
                 boolean sample = elapsed >= duration || trace.isEmpty() || elapsed / 60_000 > (elapsed - 5000) / 60_000;
                 runOnMainSync(() -> {
                     try {
-                        replaced[0] = (!enduranceReference && (player.get(host) != engine || converted.getBoolean(host))) ||
+                        replaced[0] = (!enduranceReference && (player.get(host) != engine ||
+                            converted.getBoolean(host) != enduranceAudioOnly || audioOnly.getBoolean(host) != enduranceAudioOnly)) ||
                             engine.getPlayerError() != null || engine.getVideoDecoderCounters() != counters[0];
                     }
                     catch (IllegalAccessException error) { throw new IllegalStateException(error); }
@@ -1414,8 +1433,13 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
                         var stats = counters[0];
                         if (stats != null) stats.ensureUpdated();
                         var format = engine.getVideoFormat();
+                        var audio = engine.getAudioFormat();
                         String line = "elapsed_ms=" + elapsed + " position_ms=" + lastPosition[0] +
                             " fps=" + (format == null ? -1 : format.frameRate) +
+                            " video_mime=" + (format == null ? "unknown" : format.sampleMimeType) +
+                            " audio_mime=" + (audio == null ? "none" : audio.sampleMimeType) +
+                            " audio_channels=" + (audio == null ? 0 : audio.channelCount) +
+                            " audio_underruns=" + audioUnderruns[0] +
                             " rendered=" + (stats == null ? -1 : stats.renderedOutputBufferCount - initial[0]) +
                             " decoder_dropped=" + (stats == null ? -1 : stats.droppedBufferCount - initial[1]) +
                             " decoder_skipped=" + (stats == null ? -1 : stats.skippedOutputBufferCount - initial[2]) +
@@ -1432,18 +1456,24 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
                         android.util.Log.i("ChannelCastEndurance", line);
                     }
                 });
-                require(!replaced[0], "Playback failed, transcoded or replaced its video decoder during endurance. " + trace);
+                require(!replaced[0], "Playback failed, changed its expected conversion route or replaced its video decoder during endurance. " + trace);
                 if (elapsed >= duration) break;
                 Thread.sleep(Math.min(5000L, duration - elapsed));
             }
             require(lastPosition[0] - initialPosition[0] >= duration - 15_000L, "Media position fell more than 15 seconds behind real time. " + trace);
             String label = enduranceReference ? "Minimal Media3 reference decoder=" + referenceDecoder[0] +
                 " software_only=" + referenceSoftware + " surface_rate_vote_disabled=" + referenceWithoutSurfaceRate :
-                "ChannelCast on-demand Media3";
+                "ChannelCast on-demand Media3 route=" + (enduranceAudioOnly ? "audio-only" : "original");
             return label +
                 " " + enduranceProvider + " fixture completed minutes=" + onDemandEnduranceMinutes + "\n" + trace;
         } finally {
             restorePlayback.run();
+            if (!enduranceAudioLanguage.isEmpty()) {
+                var restore = trackPreferences.edit();
+                putFixturePreference(restore, "initialised", previousTrackPreferences.get("initialised"));
+                putFixturePreference(restore, "preferredAudio", previousTrackPreferences.get("preferredAudio"));
+                restore.apply();
+            }
             runOnMainSync(() -> {
                 if (reference[0] != null) reference[0].release();
                 host.finish();

@@ -38,6 +38,16 @@ const media = await loadFixtureMedia(process.argv[2] ?? 'builds/epg-back-long.mp
 const alternateMedia = process.env.CHANNELCAST_FIXTURE_ALT_MEDIA
     ? await loadFixtureMedia(process.env.CHANNELCAST_FIXTURE_ALT_MEDIA) : null;
 const audioHls = process.env.CHANCAST_AUDIO_HLS_FIXTURE;
+
+async function serveFixtureAudioHls(response, name) {
+    if (name === 'audio.m3u8') {
+        const playlist = await readFile(join(audioHls, name));
+        return response.writeHead(200, {'Content-Type':'application/vnd.apple.mpegurl'}).end(playlist);
+    }
+    const segment = await loadFixtureMedia(join(audioHls, name));
+    response.writeHead(200, {'Content-Type':'video/mp2t', 'Content-Length':segment.size});
+    return sendFixtureMedia(response, segment, 0, segment.size - 1);
+}
 const qualityProfile = process.env.CHANNELCAST_FIXTURE_MEDIA_PROFILE
     ? JSON.parse(await readFile(process.env.CHANNELCAST_FIXTURE_MEDIA_PROFILE, 'utf8')) : null;
 const qualityStreams = qualityProfile
@@ -416,13 +426,9 @@ const server = createServer(async (req,res) => {
             const name = url.pathname.split('/').at(-1);
             if (name === 'start.m3u8' && url.searchParams.get('audioStreamID') === '11') {
                 events.push('plex-audio-only-manifest');
-                const playlist = await readFile(join(audioHls, 'audio.m3u8'));
-                return res.writeHead(200, {'Content-Type':'application/vnd.apple.mpegurl'}).end(playlist);
+                return serveFixtureAudioHls(res, 'audio.m3u8');
             }
-            if (/^audio-\d\d\.ts$/.test(name)) {
-                const segment = await readFile(join(audioHls, name));
-                return res.writeHead(200, {'Content-Type':'video/mp2t'}).end(segment);
-            }
+            if (/^audio-\d{2,6}\.ts$/.test(name)) return serveFixtureAudioHls(res, name);
         }
         if (req.method === 'PUT' && (url.pathname === '/:/scrobble' || url.pathname === '/:/unscrobble')) {
             const item = url.searchParams.get('key');
@@ -469,6 +475,15 @@ const server = createServer(async (req,res) => {
         return json(401,{});
     }
     if (!plex && !req.headers.authorization?.includes('Token="' + token + '"')) return json(401,{});
+    if (audioHls && !plex && /^\/Videos\/[a-f0-9]{32}\//.test(url.pathname)) {
+        const name = url.pathname.split('/').at(-1);
+        if (name === 'master.m3u8' && url.searchParams.get('VideoCodec') === 'copy' &&
+            url.searchParams.get('AudioCodec') === 'aac') {
+            events.push('jellyfin-audio-only-manifest');
+            return serveFixtureAudioHls(res, 'audio.m3u8');
+        }
+        if (/^audio-\d{2,6}\.ts$/.test(name)) return serveFixtureAudioHls(res, name);
+    }
     const played = /^\/UserPlayedItems\/([a-f0-9]{32})$/.exec(url.pathname);
     if (played && url.searchParams.get('userId') === user && ['POST', 'DELETE'].includes(req.method)) {
         if (watchedDelay) {

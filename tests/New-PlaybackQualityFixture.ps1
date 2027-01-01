@@ -5,20 +5,24 @@ param(
     [ValidateSet('24000/1001', '24', '25', '30', '60')][string]$FrameRate = '24000/1001',
     [ValidateSet('AAC', 'AC3', 'EAC3', 'DTS')][string]$Surround = 'AAC',
     [ValidateRange(1, 240)][int]$Minutes = 60,
-    [ValidateRange(2, 80)][int]$VideoMbit = 12
+    [ValidateRange(2, 80)][int]$VideoMbit = 12,
+    [switch]$NvidiaEncoder
 )
 
 $ErrorActionPreference = 'Stop'
 if ([IO.Path]::GetExtension($Output) -ne '.mkv') { throw 'Use an .mkv output for this fixture.' }
-$ffmpeg = (Get-Command ffmpeg -CommandType Application).Source
-$ffprobe = (Get-Command ffprobe -CommandType Application).Source
+$ffmpeg = (Get-Command ffmpeg -CommandType Application | Select-Object -First 1).Source
+$ffprobe = (Get-Command ffprobe -CommandType Application | Select-Object -First 1).Source
 $size = if ($Resolution -eq '4K') { '3840x2160' } else { '1920x1080' }
 $surroundCodec = @{ AAC = 'aac'; AC3 = 'ac3'; EAC3 = 'eac3'; DTS = 'dca' }[$Surround]
 $surroundBitrate = @{ AAC = '384k'; AC3 = '640k'; EAC3 = '768k'; DTS = '1536k' }[$Surround]
-$videoOptions = if ($Video -eq 'HEVC') {
-    @('-c:v', 'libx265', '-x265-params', 'pools=2:frame-threads=1')
+$videoOptions = if ($NvidiaEncoder) {
+    $encoder = if ($Video -eq 'HEVC') { 'hevc_nvenc' } else { 'h264_nvenc' }
+    @('-c:v', $encoder, '-preset', 'p4')
+} elseif ($Video -eq 'HEVC') {
+    @('-c:v', 'libx265', '-preset', 'fast', '-x265-params', 'pools=2:frame-threads=1')
 } else {
-    @('-c:v', 'libx264', '-threads:v', '2')
+    @('-c:v', 'libx264', '-preset', 'fast', '-threads:v', '2')
 }
 
 $temporarySubtitles = New-TemporaryFile
@@ -46,7 +50,7 @@ Synthetic playback fixture
         '-f', 'lavfi', '-i', 'sine=frequency=880:sample_rate=48000',
         '-f', 'srt', '-i', $temporarySubtitles.FullName,
         '-map', '0:v:0', '-map', '1:a:0', '-map', '2:a:0', '-map', '3:s:0',
-        '-t', $seconds, '-pix_fmt', 'yuv420p', '-preset', 'fast',
+        '-t', $seconds, '-pix_fmt', 'yuv420p',
         '-b:v', $outputBitrate, '-maxrate', $maximumBitrate, '-bufsize', $maximumBitrate)
     $argsList += $videoOptions
     if ($Surround -eq 'DTS') { $argsList += @('-strict:a:0', '-2') }
