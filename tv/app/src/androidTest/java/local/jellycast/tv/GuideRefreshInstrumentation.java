@@ -15,6 +15,8 @@ import java.util.UUID;
 
 public final class GuideRefreshInstrumentation extends Instrumentation {
     private String fixturePort;
+    private boolean memoryRecoveryOnly;
+    private boolean browserTruncationOnly;
     private String fixtureHost;
     private String upgradePreferenceStage;
     private long upgradeBaselineVersion, upgradeTargetVersion;
@@ -50,6 +52,8 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
     @Override public void onCreate(Bundle arguments) {
         super.onCreate(arguments);
         fixturePort = arguments.getString("fixturePort", "");
+        memoryRecoveryOnly = "true".equals(arguments.getString("memoryRecoveryOnly"));
+        browserTruncationOnly = "true".equals(arguments.getString("browserTruncationOnly"));
         fixtureHost = "10.0.2.2".equals(arguments.getString("fixtureHost")) ? "10.0.2.2" : "127.0.0.1";
         endpointStatus = arguments.getString("endpointStatus", "503");
         sessionTimeout = "true".equals(arguments.getString("sessionTimeout"));
@@ -104,6 +108,18 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
     @Override public void onStart() {
         Bundle report = new Bundle();
         try {
+            if (browserTruncationOnly) {
+                verifyBrowserTruncation();
+                report.putString("stream", "Interrupted original-quality on-demand HTTP recovered the same title and advanced.");
+                finish(Activity.RESULT_OK, report);
+                return;
+            }
+            if (memoryRecoveryOnly) {
+                verifyMemoryRecovery();
+                report.putString("stream", "Allocator policy and Media3 memory-failure release, one resume and bounded stop passed.");
+                finish(Activity.RESULT_OK, report);
+                return;
+            }
             if (librarySortOnly) {
                 verifyLibrarySort("plex");
                 verifyLibrarySort("jellyfin");
@@ -443,6 +459,110 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
     private static void sendPlaybackKey(MainActivity activity, int key) {
         activity.dispatchKeyEvent(new android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, key));
         activity.dispatchKeyEvent(new android.view.KeyEvent(android.view.KeyEvent.ACTION_UP, key));
+    }
+
+    private void verifyBrowserTruncation() throws Exception {
+        var context = getTargetContext();
+        String id = UUID.randomUUID().toString();
+        String origin = "http://" + fixtureHost + ":" + fixturePort;
+        var provider = new DirectProvider("plex", origin, "Truncation fixture", "fixture-plex",
+            "browser-truncation-test", "fixture-plex-server", true);
+        var guide = new DirectGuide(context, id, provider);
+        var intent = new android.content.Intent(context, MainActivity.class)
+            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK).putExtra("jellycast.setup", true);
+        var host = (MainActivity)startActivitySync(intent);
+        var player = MainActivity.class.getDeclaredField("player");
+        var revision = MainActivity.class.getDeclaredField("tuneRevision");
+        var current = MainActivity.class.getDeclaredField("playingProgramme");
+        for (var field : List.of(player, revision, current)) field.setAccessible(true);
+        var preferences = host.getPreferences(android.content.Context.MODE_PRIVATE);
+        var priorPrefetch = preferences.getAll().get("browserPlexPrefetch");
+        try (var cache = guide.cache) {
+            preferences.edit().putBoolean("browserPlexPrefetch", false).commit();
+            JSONObject film = guide.browserProgramme("300");
+            setMediaFault(origin, "interrupt");
+            long[] firstRevision = new long[1];
+            runOnMainSync(() -> {
+                host.connectBrowserAccount(guide);
+                host.playBrowserMedia(guide, film, true, () -> {});
+                try { firstRevision[0] = revision.getLong(host); }
+                catch (IllegalAccessException failure) { throw new IllegalStateException(failure); }
+            });
+            awaitHandoffState(() -> revision.getLong(host) > firstRevision[0] &&
+                player.get(host) instanceof androidx.media3.common.Player active &&
+                active.isPlaying() && active.getCurrentPosition() > 1_000 &&
+                current.get(host) instanceof JSONObject item && film.optString("id").equals(item.optString("id")),
+                "Truncated HTTP did not recover the same on-demand movie.");
+        } finally {
+            if (priorPrefetch instanceof Boolean setting) preferences.edit().putBoolean("browserPlexPrefetch", setting).commit();
+            else preferences.edit().remove("browserPlexPrefetch").commit();
+            runOnMainSync(host::finish);
+            setMediaFault(origin, "");
+            context.deleteDatabase("jellycast-direct-" + id + ".sqlite");
+        }
+    }
+
+    private void verifyMemoryRecovery() throws Exception {
+        int mib = PlaybackMemoryPolicy.MIB;
+        require(PlaybackMemoryPolicy.select(192, 192L * mib, 143L * mib, false, false).targetBytes() <= 13 * mib,
+            "AFTMM-like heap pressure must reduce the forward loading target.");
+        require(PlaybackMemoryPolicy.select(384, 384L * mib, 128L * mib, false, false).targetBytes() == 48 * mib,
+            "A healthy larger heap must retain the existing loading target.");
+        require(PlaybackMemoryPolicy.select(384, 384L * mib, 128L * mib, false, true).targetBytes() == 8 * mib,
+            "A retry must retain the smaller budget even on a larger heap.");
+        var context = getTargetContext();
+        String id = UUID.randomUUID().toString();
+        var provider = new DirectProvider("plex", "http://" + fixtureHost + ":" + fixturePort, "Memory fixture",
+            "fixture-plex", "memory-recovery-test", "fixture-plex-server", true);
+        var guide = new DirectGuide(context, id, provider);
+        var intent = new android.content.Intent(context, MainActivity.class)
+            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK).putExtra("jellycast.setup", true);
+        var host = (MainActivity)startActivitySync(intent);
+        var player = MainActivity.class.getDeclaredField("player");
+        var listener = MainActivity.class.getDeclaredField("playbackListener");
+        var policy = MainActivity.class.getDeclaredField("playbackMemoryPolicy");
+        var allocator = MainActivity.class.getDeclaredField("playbackAllocator");
+        for (var field : List.of(player, listener, policy, allocator)) field.setAccessible(true);
+        var oom = new androidx.media3.common.PlaybackException("Synthetic allocator failure",
+            new java.io.IOException(new OutOfMemoryError("Synthetic fixture")),
+            androidx.media3.common.PlaybackException.ERROR_CODE_IO_UNSPECIFIED);
+        boolean[] returned = {false};
+        try (var cache = guide.cache) {
+            JSONObject film = guide.browserProgramme("300");
+            runOnMainSync(() -> {
+                host.connectBrowserAccount(guide);
+                host.playBrowserMedia(guide, film, true, () -> returned[0] = true);
+            });
+            awaitHandoffState(() -> player.get(host) instanceof androidx.media3.common.Player active &&
+                active.isPlaying() && active.getCurrentPosition() >= 1_000, "Initial movie did not advance.");
+            Object[] previous = new Object[1];
+            var retired = new androidx.media3.exoplayer.upstream.DefaultAllocator[1];
+            long[] position = new long[1];
+            runOnMainSync(() -> {
+                try {
+                    var active = (androidx.media3.common.Player)player.get(host);
+                    previous[0] = active;
+                    retired[0] = (androidx.media3.exoplayer.upstream.DefaultAllocator)allocator.get(host);
+                    position[0] = active.getCurrentPosition();
+                    ((androidx.media3.common.Player.Listener)listener.get(host)).onPlayerError(oom);
+                } catch (ReflectiveOperationException failure) { throw new IllegalStateException(failure); }
+            });
+            awaitHandoffState(() -> player.get(host) instanceof androidx.media3.common.Player active &&
+                active != previous[0] && active.isPlaying() && active.getCurrentPosition() >= position[0] - 250 &&
+                ((PlaybackMemoryPolicy)policy.get(host)).targetBytes() <= 8 * mib,
+                "Allocation failure did not release and resume at the saved position with a reduced target.");
+            require(retired[0].getTotalBytesAllocated() == 0 && retired[0].getUnusedBytesAllocated() == 0,
+                "Released Media3 kept allocator segments after replacement.");
+            runOnMainSync(() -> {
+                try { ((androidx.media3.common.Player.Listener)listener.get(host)).onPlayerError(oom); }
+                catch (ReflectiveOperationException failure) { throw new IllegalStateException(failure); }
+            });
+            awaitHandoffState(() -> returned[0] && player.get(host) == null && allocator.get(host) == null,
+                "Second allocation failure must stop, return to the browser and release the allocator.");
+        } finally {
+            runOnMainSync(host::finish);
+            context.deleteDatabase("jellycast-direct-" + id + ".sqlite");
+        }
     }
 
     private String verifyUpgradePreferences() throws Exception {

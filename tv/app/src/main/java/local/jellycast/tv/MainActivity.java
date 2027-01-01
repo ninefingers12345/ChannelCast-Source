@@ -1840,6 +1840,7 @@ public final class MainActivity extends Activity {
         viewGeneration++;
         mediaBrowserReturn = returnToDetails;
         browserStandardFallback = false;
+        browserRangeRecovery = false;
         qualityAudio = null;
         mediaBrowserNext = next;
         fromStart |= !getPreferences(MODE_PRIVATE).getBoolean("browserResume", true);
@@ -2082,6 +2083,10 @@ public final class MainActivity extends Activity {
 
     private int compatibilityProfile = -1;
     private boolean browserStandardFallback;
+    private boolean browserRangeRecovery;
+    private boolean memoryRecoveryAttempted;
+    private androidx.media3.exoplayer.upstream.DefaultAllocator playbackAllocator;
+    private PlaybackMemoryPolicy playbackMemoryPolicy;
     private DirectProvider.AudioSelection qualityAudio;
 
     private int sourceHeight(JSONObject programme) {
@@ -3597,7 +3602,7 @@ public final class MainActivity extends Activity {
                 }
                 if (revision != tuneRevision || direct != source) return;
                 String mediaId = programme.optString("itemId");
-                boolean recovering = reason.equals("recovery") || reason.equals("plex_endpoint") || reason.equals("compatibility");
+                boolean recovering = reason.equals("memory_recovery") || reason.equals("recovery") || reason.equals("plex_endpoint") || reason.equals("compatibility");
                 if (resolved == null && source != null && (recovering || trailer) && mediaId.matches("[a-fA-F0-9-]{1,36}")) {
                     // Recovery belongs to the tuned media, independent of later guide rotations.
                     resolved = source.playItem(mediaId, conversion, quality == null ? 0 : quality.optInt("profile"),
@@ -3631,7 +3636,7 @@ public final class MainActivity extends Activity {
                         (android.os.SystemClock.elapsedRealtime() - startedAt));
                     DirectProvider provider = selectedEndpoint != null ? selectedEndpoint : source == null ? null : source.provider;
                     String item = programme.optString("itemId");
-                    if (mediaBrowserReturn != null && provider != null && provider.plex() && player == null && !conversion &&
+                    if (mediaBrowserReturn != null && provider != null && provider.plex() && player == null && !reason.equals("memory_recovery") && !conversion &&
                         !ready.optBoolean("conversion") && item.matches("[0-9]+") &&
                         path.matches("/library/parts/[0-9]+(?:/[0-9]+)?/[^?&#]+") &&
                         getPreferences(MODE_PRIVATE).getBoolean("plexMpvPlayback", false) && !trailer &&
@@ -4939,6 +4944,66 @@ public final class MainActivity extends Activity {
         });
     }
 
+    private String playbackMemoryDetails() {
+        Runtime heap = Runtime.getRuntime();
+        return " java_used_bytes=" + (heap.totalMemory() - heap.freeMemory()) +
+            " java_committed_bytes=" + heap.totalMemory() + " java_max_bytes=" + heap.maxMemory() +
+            " native_heap_bytes=" + android.os.Debug.getNativeHeapAllocatedSize() +
+            " allocator_bytes=" + (playbackAllocator == null ? 0 : playbackAllocator.getTotalBytesAllocated()) +
+            " allocator_unused_bytes=" + (playbackAllocator == null ? 0 : playbackAllocator.getUnusedBytesAllocated()) +
+            " allocator_target_bytes=" + (playbackMemoryPolicy == null ? 0 : playbackMemoryPolicy.targetBytes()) +
+            " gc_count=" + android.os.Debug.getRuntimeStat("art.gc.gc-count") +
+            " gc_time_ms=" + android.os.Debug.getRuntimeStat("art.gc.gc-time") +
+            " media_http_active=" + (playbackTransport == null ? 0 : playbackTransport.dispatcher().runningCallsCount());
+    }
+
+    private void releaseMedia3() {
+        if (player == null) return;
+        if (playbackListener != null) player.removeListener(playbackListener);
+        if (playerView != null) playerView.setPlayer(null);
+        player.release();
+        player = null;
+        playbackListener = null;
+        if (playbackAllocator != null) playbackAllocator.reset();
+        playbackAllocator = null;
+        playbackMemoryPolicy = null;
+    }
+
+    private void recoverAllocationFailure(JSONObject programme, boolean conversion, boolean live, long revision) {
+        long position = Math.max(0, player.getCurrentPosition());
+        boolean retry = !memoryRecoveryAttempted && !playingAudioOnly;
+        memoryRecoveryAttempted = true;
+        diagnosticEvent("Media3 allocator exhaustion revision=" + revision + " position_ms=" + position +
+            " forward_ms=" + Math.max(0, player.getBufferedPosition() - position) + playbackMemoryDetails());
+        reportProgress(false, playbackNetwork);
+        progressId = null;
+        prepareSwitch();
+        discardMediaSource("memory_exhaustion");
+        reportBrowserTimeline(true);
+        closeSession("/session", token);
+        var retiredAllocator = playbackAllocator;
+        releaseMedia3();
+        diagnostics.recordWithPss("Media3 released after allocation failure revision=" + revision +
+            " retired_allocator_bytes=" + retiredAllocator.getTotalBytesAllocated() + playbackMemoryDetails());
+        if (!retry) {
+            stopWithPlaybackNotice("The device ran out of playback memory. Try resuming from the title screen.");
+            return;
+        }
+        playbackNotice("Recovering playback with a smaller memory budget…");
+        recoveryTask = () -> {
+            recoveryTask = null;
+            if (!active || !foreground || revision != tuneRevision) return;
+            Runtime heap = Runtime.getRuntime();
+            if (heap.maxMemory() - (heap.totalMemory() - heap.freeMemory()) < 24L * PlaybackMemoryPolicy.MIB) {
+                stopWithPlaybackNotice("The device has too little memory to resume playback.");
+                return;
+            }
+            tuneProgrammeStream(programme, conversion, live, position, ++tuneRevision,
+                android.os.SystemClock.elapsedRealtime(), "memory_recovery");
+        };
+        progress.postDelayed(recoveryTask, 750);
+    }
+
     private void attachPlaybackEngine() {
         DefaultRenderersFactory renderers = new DefaultRenderersFactory(this).setEnableDecoderFallback(true);
         if (BuildConfig.FFMPEG_AUDIO && (mediaBrowserReturn == null ||
@@ -5008,12 +5073,19 @@ public final class MainActivity extends Activity {
             });
         if (origin.startsWith("http:")) transport.proxy(Proxy.NO_PROXY);
         android.app.ActivityManager memory = getSystemService(android.app.ActivityManager.class);
-        int bufferMiB = memory != null && (memory.isLowRamDevice() || memory.getMemoryClass() <= 128) ? 24 : 48;
+        android.app.ActivityManager.MemoryInfo systemMemory = new android.app.ActivityManager.MemoryInfo();
+        if (memory != null) memory.getMemoryInfo(systemMemory);
+        Runtime heap = Runtime.getRuntime();
+        playbackMemoryPolicy = PlaybackMemoryPolicy.select(memory == null ? 256 : memory.getMemoryClass(),
+            heap.maxMemory(), heap.totalMemory() - heap.freeMemory(), systemMemory.lowMemory || memory != null && memory.isLowRamDevice(),
+            memoryRecoveryAttempted);
+        playbackAllocator = new androidx.media3.exoplayer.upstream.DefaultAllocator(true, C.DEFAULT_BUFFER_SEGMENT_SIZE);
         playbackTransport = transport.build();
         player = new ExoPlayer.Builder(this, renderers)
-
-            .setLoadControl(new DefaultLoadControl.Builder().setTargetBufferBytes(bufferMiB * 1024 * 1024)
-                .setPrioritizeTimeOverSizeThresholds(false).setBackBuffer(5000, false).build())
+            .setLoadControl(new DefaultLoadControl.Builder().setAllocator(playbackAllocator)
+                .setTargetBufferBytes(playbackMemoryPolicy.targetBytes())
+                .setPrioritizeTimeOverSizeThresholds(false)
+                .setBackBuffer(playbackMemoryPolicy.backBufferMs(), false).build())
             .setSeekBackIncrementMs(-SKIP_BACK_MS).setSeekForwardIncrementMs(SKIP_FORWARD_MS).build();
         player.addAnalyticsListener(new androidx.media3.exoplayer.analytics.AnalyticsListener() {
             private long lastFrameDropReport = -10_000;
@@ -5274,16 +5346,14 @@ public final class MainActivity extends Activity {
         boolean initial = player == null;
         if (initial) {
             viewGeneration++;
-            createPlayer();
+            if (playerView == null) createPlayer();
+            else attachPlaybackEngine();
         } else if (reason.equals("compatibility") || endpointChanged) {
             // A failed decoder may no longer be able to flush for a new source.
-            if (playbackListener != null) player.removeListener(playbackListener);
-            playerView.setPlayer(null);
             diagnosticEvent("Playback engine disposed engine=Media3 reason=" +
                 (endpointChanged ? "endpoint_changed" : "compatibility_restart") + " revision=" + revision +
                 " position_ms=" + player.getCurrentPosition() + " buffered_ms=" + player.getBufferedPosition());
-            player.release();
-            playbackListener = null;
+            releaseMedia3();
             attachPlaybackEngine();
         }
         manualCaptions = false;
@@ -5373,12 +5443,13 @@ public final class MainActivity extends Activity {
             " programme=" + programme.optString("id") + " revision=" + revision + " trigger=" + reason +
             " requested_position_ms=" + offset);
         boolean preferRanges = mediaBrowserReturn != null
-            ? !browserStandardFallback && getPreferences(MODE_PRIVATE).getBoolean("browserPlexPrefetch", false)
+            ? !browserStandardFallback && (browserRangeRecovery || getPreferences(MODE_PRIVATE).getBoolean("browserPlexPrefetch", false))
             : recoverWithRanges || (!scheduledChannel || !endpointRecovery.containsKey(playbackServerKey())) &&
                 (!liveTvTransport || ("handoff".equals(reason) && playingPlexRanges) ||
                     getPreferences(MODE_PRIVATE).getBoolean("livePlexPrefetch", true));
-        boolean usePlexRanges = preferRanges && !conversion && rangeProvider != null && rangeProvider.plex() &&
+        boolean eligiblePlexRanges = !conversion && rangeProvider != null && rangeProvider.plex() &&
             path.matches("/library/parts/[0-9]+(?:/[0-9]+)?/[^?&#]+") && !localPreview;
+        boolean usePlexRanges = preferRanges && eligiblePlexRanges;
         playingPlexRanges = usePlexRanges;
         boolean matchRefresh = mediaBrowserReturn != null && !conversion && !playingAudioOnly &&
             !programme.optBoolean("browserTrailer") && rangeProvider != null && rangeProvider.plex() &&
@@ -5696,6 +5767,10 @@ public final class MainActivity extends Activity {
                     diagnosticEvent("Ignoring intentional Plex range cancellation revision=" + revision);
                     return;
                 }
+                if (PlaybackMemoryPolicy.allocationFailed(error)) {
+                    recoverAllocationFailure(programme, conversion, live, revision);
+                    return;
+                }
                 if (playingAudioOnly) {
                     diagnosticEvent("Audio-only stream failed revision=" + revision + failureDetails(error));
                     playbackNotice("The audio-only stream stopped. Open Playback quality to try Original or another option.");
@@ -5753,6 +5828,18 @@ public final class MainActivity extends Activity {
                 } else if (scheduledChannel && usePlexRanges && PlaybackRecovery.isTransport(category)) {
                     recoverWithRanges = false;
                 }
+                boolean truncated = PlaybackRecovery.interruptedResponse(error);
+                if (mediaBrowserReturn != null && truncated && !usePlexRanges) {
+                    playbackTransport.dispatcher().cancelAll();
+                    playbackTransport.connectionPool().evictAll();
+                    renewMediaPool = true;
+                }
+                if (mediaBrowserReturn != null && eligiblePlexRanges && !usePlexRanges &&
+                    !browserStandardFallback && !playbackMemoryPolicy.constrained() &&
+                    truncated) {
+                    browserRangeRecovery = true;
+                    diagnosticEvent("Truncated direct response; retrying with validated Plex ranges revision=" + revision);
+                }
                 if (mediaBrowserReturn != null && usePlexRanges && PlaybackRecovery.isTransport(category)) {
                     browserStandardFallback = true;
                     diagnosticEvent("On-demand falling back to authenticated standard HTTP revision=" + revision);
@@ -5794,6 +5881,7 @@ public final class MainActivity extends Activity {
                 }
             });
         if (liveVideoCover != null) liveVideoCover.setVisibility(View.VISIBLE);
+        diagnosticEvent("Playback memory before prepare revision=" + revision + playbackMemoryDetails());
         player.setMediaSource(sourceFactory.createMediaSource(media), offset);
         diagnosticEvent("Playback source attached revision=" + revision + " initial_position_ms=" + offset +
             " elapsed_ms=" + (android.os.SystemClock.elapsedRealtime() - startedAt));
@@ -5845,12 +5933,11 @@ public final class MainActivity extends Activity {
                 }
                 priorPosition = position;
                 long clock = android.os.SystemClock.elapsedRealtime();
-                if (usePlexRanges && clock - lastRangeSample >= 30000) {
+                if (clock - lastRangeSample >= 30000) {
                     lastRangeSample = clock;
-                    Runtime runtime = Runtime.getRuntime();
-                    diagnostics.recordWithPss("Plex range playback revision=" + revision + " elapsed_ms=" + (clock - startedAt) +
+                    diagnostics.recordWithPss("Playback memory revision=" + revision + " elapsed_ms=" + (clock - startedAt) +
                         " position_ms=" + position + " forward_ms=" + Math.max(0, playing.getBufferedPosition() - position) +
-                        " heap_bytes=" + (runtime.totalMemory() - runtime.freeMemory()) +
+                        playbackMemoryDetails() +
                         " active_http=" + (plexRanges == null ? 0 : plexRanges.dispatcher().runningCallsCount()) +
                         " monitor_active=true");
                 }
@@ -7599,6 +7686,10 @@ public final class MainActivity extends Activity {
     }
 
     private void reportProgress(boolean finished) {
+        reportProgress(finished, network);
+    }
+
+    private void reportProgress(boolean finished, ExecutorService executor) {
         if (progressId == null || player == null || progressDuration <= 0) return;
         long position = finished ? progressDuration : Math.min(player.getCurrentPosition(), progressDuration);
         if (position <= 0) return;
@@ -7607,7 +7698,7 @@ public final class MainActivity extends Activity {
         try { payload.put("playbackId", progressId).put("positionMs", position)
             .put("isPaused", mediaBrowserReturn != null && !player.getPlayWhenReady()); }
         catch (org.json.JSONException invalid) { return; }
-        network.execute(() -> {
+        executor.execute(() -> {
             try { request("POST", "/session/progress", payload, auth); }
             catch (Exception ignored) { }
         });
@@ -7698,7 +7789,8 @@ public final class MainActivity extends Activity {
         liveTransition = null;
         reportProgress(false);
         progressId = null;
-        if (player != null) { player.release(); player = null; }
+        releaseMedia3();
+        memoryRecoveryAttempted = false;
         playingPlexRanges = false;
         recoverWithRanges = renewMediaPool = false;
         playbackListener = null;
