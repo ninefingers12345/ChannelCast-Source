@@ -1186,6 +1186,22 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
         var hero = root.findViewWithTag("media.hero");
         awaitHandoffState(() -> findLabel(root, "Crew") != null, "Missing Crew row.");
         var crew = findLabel(root, "Crew");
+        var episodeTick = new java.util.concurrent.atomic.AtomicReference<android.widget.TextView>();
+        String watchedDescription = episode.optString("label", episode.optString("title")) + " · Watched";
+        awaitHandoffState(() -> {
+            var matches = new ArrayList<android.view.View>();
+            root.findViewsWithText(matches, watchedDescription, android.view.View.FIND_VIEWS_WITH_CONTENT_DESCRIPTION);
+            for (var candidate : matches) {
+                if (!watchedDescription.contentEquals(candidate.getContentDescription())) continue;
+                android.widget.TextView tick = candidate.findViewWithTag("media.watched");
+                if (tick != null && tick.isShown()) {
+                    episodeTick.set(tick);
+                    return "\u2713".contentEquals(tick.getText()) &&
+                        tick.getCurrentTextColor() == android.graphics.Color.WHITE;
+                }
+            }
+            return false;
+        }, "Watched episode did not show a white tick.");
         var focus = host.getCurrentFocus();
         runOnMainSync(() -> invoke(setWatched, browser, episode, false));
         long deadline = android.os.SystemClock.elapsedRealtime() + 5000;
@@ -1194,6 +1210,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
         Thread.sleep(500);
         runOnMainSync(() -> {
             require(!episode.optBoolean("watched", true), "Episode watched edit never completed.");
+            require(!episodeTick.get().isShown(), "The tick remained after marking the episode unwatched.");
             require(root.findViewWithTag("media.hero") == hero &&
                 root.findViewWithTag("media.carousel") == null && findLabel(root, "Crew") == crew,
                 "Home shelves were inserted into the episode screen.");

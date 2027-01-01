@@ -1139,13 +1139,16 @@ final class DirectProvider {
         boolean episode = "episode".equals(type);
         String series = episode ? field(row, "grandparentRatingKey") : "";
         long duration = row.optLong("duration");
+        int leafCount = row.optInt("leafCount");
+        boolean watched = ("show".equals(type) || "season".equals(type)) && leafCount > 0 && row.has("viewedLeafCount")
+            ? row.optInt("viewedLeafCount") >= leafCount : row.optInt("viewCount") > 0;
         long offset = row.optLong("viewOffset");
         return json("id", "media/" + id, "key", type + ":" + id, "itemId", id,
             "artId", series.matches("[0-9]{1,36}") ? series : id, "label", title, "title", title,
             "tv", "show".equals(type), "seriesId", series, "seriesTitle", episode ? field(row, "grandparentTitle") : "",
             "seasonArtId", field(row, "parentRatingKey"),
             "summary", field(row, "summary"), "rating", field(row, "contentRating"), "year", row.optInt("year"),
-            "airDate", field(row, "originallyAvailableAt"), "watched", row.optInt("viewCount") > 0,
+            "airDate", field(row, "originallyAvailableAt"), "watched", watched,
             "resolution", field(array(row, "Media").optJSONObject(0), "videoResolution"),
             "activityMs", row.optLong("lastViewedAt", row.optLong("viewedAt", 0)) * 1000,
             "durationMs", duration, "resumeMs", offset > 0 && (duration <= 0 || offset < duration) ? offset : 0,

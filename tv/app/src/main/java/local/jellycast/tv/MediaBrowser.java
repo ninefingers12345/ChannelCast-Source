@@ -1083,6 +1083,7 @@ final class MediaBrowser {
         private long requestedDay = -1;
         private android.widget.ProgressBar watchProgress;
         private TextView episodeStatus;
+        private TextView watchedBadge;
 
         PosterTile(JSONObject item, int width, int height, boolean landscape, boolean continuing) {
             super(activity);
@@ -1109,11 +1110,10 @@ final class MediaBrowser {
                 watchProgress.setProgressTintList(android.content.res.ColorStateList.valueOf(TvTheme.accent()));
                 watchProgress.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(0x806c7075));
                 art.addView(watchProgress, new FrameLayout.LayoutParams(-1, dp(4), Gravity.BOTTOM));
-                updateProgress(item);
             }
             if (landscape && "episode".equals(item.optString("mediaType"))) {
                 String number = Integer.toString(item.optInt("episode"));
-                TextView status = label(item.optBoolean("watched") ? number + "  \u2713" : number, 13, 0xffffffff);
+                TextView status = label(number, 13, 0xffffffff);
                 episodeStatus = status;
                 status.setPadding(dp(6), dp(2), dp(6), dp(2));
                 status.setBackground(TvTheme.panel(activity, 0xb0000000, 0, 4));
@@ -1124,31 +1124,52 @@ final class MediaBrowser {
             title.setEllipsize(TextUtils.TruncateAt.END);
             title.setPadding(0, dp(6), 0, 0);
             addView(title);
+            updateProgress(item);
         }
 
         void updateProgress(JSONObject next) {
             item = next;
-            if (episodeStatus != null) episodeStatus.setText(next.optInt("episode") +
-                (next.optBoolean("watched") ? "  \u2713" : ""));
-            setContentDescription(displayTitle(next) + (next.optBoolean("watched") ? " · Watched" : ""));
+            boolean watched = next.optBoolean("watched");
+            if (watched && watchedBadge == null) {
+                watchedBadge = label("\u2713", 18, android.graphics.Color.WHITE);
+                watchedBadge.setTag("media.watched");
+                watchedBadge.setGravity(Gravity.CENTER);
+                watchedBadge.setTypeface(TvTheme.MEDIUM);
+                watchedBadge.setShadowLayer(dp(3), 0, dp(1), android.graphics.Color.BLACK);
+                watchedBadge.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+                FrameLayout.LayoutParams badgeBounds = new FrameLayout.LayoutParams(dp(24), dp(24),
+                    Gravity.TOP | Gravity.RIGHT);
+                badgeBounds.topMargin = dp(3);
+                badgeBounds.rightMargin = dp(4);
+                art.addView(watchedBadge, badgeBounds);
+            }
+            if (watchedBadge != null) watchedBadge.setVisibility(watched ? View.VISIBLE : View.GONE);
+            if (episodeStatus != null) {
+                episodeStatus.setText(Integer.toString(next.optInt("episode")));
+                var bounds = (FrameLayout.LayoutParams)episodeStatus.getLayoutParams();
+                int inset = watched ? dp(29) : 0;
+                if (bounds.getMarginEnd() != inset) {
+                    bounds.setMarginEnd(inset);
+                    episodeStatus.setLayoutParams(bounds);
+                }
+            }
+            setContentDescription(next.optString("label", displayTitle(next)) + (watched ? " · Watched" : ""));
             if (watchProgress == null) return;
             long position = next.optLong("resumeMs"), duration = next.optLong("durationMs");
             boolean partial = position > 0 && duration > position;
             watchProgress.setVisibility(partial ? View.VISIBLE : View.GONE);
             if (!partial) return;
-            int watched = (int)Math.round(1000d * position / duration);
-            watchProgress.setProgress(watched);
-            watchProgress.setContentDescription(Math.round(watched / 10f) + "% watched");
+            int progress = (int)Math.round(1000d * position / duration);
+            watchProgress.setProgress(progress);
+            watchProgress.setContentDescription(Math.round(progress / 10f) + "% watched");
         }
 
         void bindPortrait(JSONObject next) {
             if (item == next) return;
-            item = next;
             requestedDay = -1;
             image.setImageDrawable(null);
-            String name = next.optString("label", displayTitle(next));
-            setContentDescription(name);
-            title.setText(name);
+            title.setText(next.optString("label", displayTitle(next)));
+            updateProgress(next);
         }
 
         void showFocus(boolean focused) {
@@ -3188,7 +3209,8 @@ final class MediaBrowser {
                 String seasonArt = season.getValue().get(0).optString("seasonArtId");
                 if (seasonArt.isEmpty()) seasonArt = id;
                 PosterTile tile = new PosterTile(DirectProvider.json("title", name, "label", name,
-                    "itemId", seasonArt, "artId", seasonArt, "mediaType", "season", "seriesId", id, "season", number),
+                    "itemId", seasonArt, "artId", seasonArt, "mediaType", "season", "seriesId", id, "season", number,
+                    "watched", allEpisodesWatched(season.getValue())),
                     width, width * 3 / 2, false, false);
                 tile.setOnLongClickListener(view -> { contextOptions(tile.item, this::refresh); return true; });
                 seasonRow.add(tile, width, () -> {
@@ -3987,12 +4009,24 @@ final class MediaBrowser {
             "Some episodes could not be updated", android.widget.Toast.LENGTH_SHORT).show();
     }
 
+    private static boolean allEpisodesWatched(List<JSONObject> episodes) {
+        return !episodes.isEmpty() && episodes.stream().allMatch(episode -> episode.optBoolean("watched"));
+    }
+
     private void refreshVisibleWatched(View view, java.util.Set<String> changed, boolean watched, JSONObject selected,
             boolean complete) throws org.json.JSONException {
-        if (view instanceof PosterTile tile && (changed.contains(tile.item.optString("itemId")) ||
-                complete && tile.item == selected)) {
-            tile.item.put("watched", watched).put("resumeMs", 0);
-            tile.updateProgress(tile.item);
+        if (view instanceof PosterTile tile) {
+            if ("season".equals(tile.item.optString("mediaType"))) {
+                var seasons = showSeasons.get(tile.item.optString("seriesId"));
+                var episodes = seasons == null ? null : seasons.get(tile.item.optInt("season", -1));
+                if (episodes != null && episodes.stream().anyMatch(episode -> changed.contains(episode.optString("itemId")))) {
+                    tile.item.put("watched", allEpisodesWatched(episodes));
+                    tile.updateProgress(tile.item);
+                }
+            } else if (changed.contains(tile.item.optString("itemId")) || complete && tile.item == selected) {
+                tile.item.put("watched", watched).put("resumeMs", 0);
+                tile.updateProgress(tile.item);
+            }
         }
         if (view instanceof ViewGroup group)
             for (int i = 0; i < group.getChildCount(); i++) refreshVisibleWatched(group.getChildAt(i), changed, watched, selected, complete);

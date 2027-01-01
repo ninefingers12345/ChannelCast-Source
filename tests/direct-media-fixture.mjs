@@ -363,7 +363,7 @@ const server = createServer(async (req,res) => {
         const leaves = /^\/library\/metadata\/([0-9]+)\/allLeaves$/.exec(url.pathname);
         if (leaves) {
             const rows = episodes.filter(item => plexId(item.SeriesId) === leaves[1]);
-            const entries = plexRows(rows);
+            const entries = plexRows(rows).map(row => ({...row, viewCount:plexWatched.get(row.ratingKey) ? 1 : 0}));
             if (process.env.CHANNELCAST_FIXTURE_CAROUSEL && leaves[1] === plexId(series[0].Id)) {
                 entries.push({...entries[0], ratingKey:'5000', parentIndex:2});
             }
