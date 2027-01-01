@@ -1308,6 +1308,9 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             .putExtra("jellycast.setup", true);
         MainActivity host = (MainActivity)startActivitySync(intent);
         StringBuilder samples = new StringBuilder();
+        var preferences = host.getPreferences(Context.MODE_PRIVATE);
+        Object priorEngine = preferences.getAll().get("plexMpvPlayback");
+        preferences.edit().putBoolean("plexMpvPlayback", false).apply();
         try (var cache = guide.cache) {
             guide.refresh(provider.libraries(), new DirectSchedule.Settings());
             JSONArray stations = guide.directory();
@@ -1415,6 +1418,8 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
                 }
             }
         } finally {
+            if (priorEngine instanceof Boolean enabled) preferences.edit().putBoolean("plexMpvPlayback", enabled).apply();
+            else preferences.edit().remove("plexMpvPlayback").apply();
             runOnMainSync(host::finish);
             context.deleteDatabase("jellycast-direct-" + connection + ".sqlite");
         }
