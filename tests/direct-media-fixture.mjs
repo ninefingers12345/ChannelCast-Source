@@ -92,7 +92,7 @@ const episodes = series.flatMap((show,i) => Array.from({length:process.env.CHANN
 const movies = Array.from({length:process.env.JELLYCAST_FIXTURE_GRID ? 48 : 10},(_,i) => ({
     Id:id(300+i), Name:'Action film ' + (i+1), ProductionYear:1994+i%10, Type:'Movie', Genres:i === 0 ? ['Action','Indie'] : ['Action'], RunTimeTicks:(durationOverride || 1_800_000) * 10000,
     DateCreated:new Date(Date.now() - (i === 0 ? 1 : 120) * 86400000).toISOString(),
-    ProviderIds:{Tmdb:String(1000+i)},
+    ProviderIds:{Tmdb:String(1000+i)}, SortBitrate:(i * 13 % 49) * 1000, SortCritic:(i * 17 % 49),
 }));
 const token = 'fixture-jellyfin-viewer-token';
 let testPosterRevision = 0;
@@ -290,8 +290,10 @@ const server = createServer(async (req,res) => {
             const type = url.searchParams.get('type');
             const sourceRows = type === '1' ? movies : type === '2' ? series : episodes;
             const order = url.searchParams.get('sort');
-            const rows = process.env.CHANNELCAST_SORT_FIXTURE && order?.startsWith('titleSort:')
-                ? sourceRows.slice().sort((a,b) => (order.endsWith(':desc') ? -1 : 1) * a.Name.localeCompare(b.Name))
+            const sort = order?.split(':')[0];
+            const rows = process.env.CHANNELCAST_SORT_FIXTURE && ['titleSort', 'media.bitrate', 'criticRating'].includes(sort)
+                ? sourceRows.slice().sort((a,b) => (order.endsWith(':desc') ? -1 : 1) *
+                    (sort === 'media.bitrate' ? a.SortBitrate - b.SortBitrate : sort === 'criticRating' ? a.SortCritic - b.SortCritic : a.Name.localeCompare(b.Name)))
                 : sourceRows;
             const offset = Number(url.searchParams.get('X-Plex-Container-Start') ?? 0);
             const limit = Number(url.searchParams.get('X-Plex-Container-Size') ?? rows.length);
@@ -300,7 +302,7 @@ const server = createServer(async (req,res) => {
         if (process.env.CHANNELCAST_SORT_FIXTURE && url.pathname === '/library/sections/' + plexId(films) &&
             url.searchParams.get('includeMeta') === '1') {
             return container({Meta:{Type:[{type:'movie',Sort:[{key:'titleSort',title:'Title'},
-                {key:'criticRating',title:'Critic rating'}, {key:'random',title:'Random'}]}]}});
+                {key:'criticRating:desc',title:'Critic rating'}, {key:'media.bitrate:asc',title:'Bitrate'}, {key:'originallyAvailableAt:desc',title:'Release date'}, {key:'random:desc',title:'Random'}]}]}});
         }
         if (url.pathname === '/library/sections/'+plexId(films)+'/collections')
             return container({Metadata:[{ratingKey:'95',title:'Fixture Collection',type:'collection'}]});
@@ -523,9 +525,10 @@ const server = createServer(async (req,res) => {
         if (url.searchParams.get('parentId') !== films || url.searchParams.get('userId') !== user ||
             url.searchParams.get('includeItemTypes') !== 'Movie') return json(400,{});
         const sort = url.searchParams.get('sortBy');
-        if (sort !== 'SortName') return json(400,{});
+        if (!['SortName', 'VideoBitRate,SortName', 'CriticRating,SortName'].includes(sort)) return json(400,{});
         const direction = url.searchParams.get('sortOrder') === 'Descending' ? -1 : 1;
-        const rows = movies.slice().sort((a,b) => direction * a.Name.localeCompare(b.Name));
+        const rows = movies.slice().sort((a,b) => direction * (sort.startsWith('VideoBitRate') ? a.SortBitrate - b.SortBitrate :
+            sort.startsWith('CriticRating') ? a.SortCritic - b.SortCritic : a.Name.localeCompare(b.Name)));
         const offset = Number(url.searchParams.get('startIndex') ?? 0), limit = Number(url.searchParams.get('limit') ?? 36);
         return json(200,{Items:rows.slice(offset, offset + limit), TotalRecordCount:rows.length});
     }

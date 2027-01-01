@@ -981,31 +981,54 @@ final class DirectProvider {
 
     List<LibrarySort> librarySorts(String id, boolean television) throws Exception {
         if (!validId(id)) throw new Rejected(404);
-        if (!plex()) return List.of(new LibrarySort("SortName", "Title"),
-            new LibrarySort("DateCreated", "Date added"), new LibrarySort("PremiereDate", "Release date"),
-            new LibrarySort("ProductionYear", "Release year"), new LibrarySort("DatePlayed", "Date viewed"),
-            new LibrarySort("PlayCount", "Play count"), new LibrarySort("CommunityRating", "Audience rating"),
-            new LibrarySort("CriticRating", "Critic rating"), new LibrarySort("Runtime", "Duration"));
-        JSONObject container = get("/library/sections/" + id + "?includeMeta=1").optJSONObject("MediaContainer");
+        if (!plex()) {
+            List<LibrarySort> sorts = new ArrayList<>(List.of(
+                new LibrarySort("SortName", "Title"), new LibrarySort("DateCreated", "Date added"),
+                new LibrarySort("PremiereDate", "Release date"), new LibrarySort("ProductionYear", "Release year"),
+                new LibrarySort("DatePlayed", "Date viewed"), new LibrarySort("PlayCount", "Play count"),
+                new LibrarySort("CommunityRating", "Audience rating"), new LibrarySort("CriticRating", "Critic rating"),
+                new LibrarySort("OfficialRating", "Age classification"), new LibrarySort("Runtime", "Duration"),
+                new LibrarySort("Studio", "Studio"), new LibrarySort("IsFavoriteOrLiked", "Favourite"),
+                new LibrarySort("IsPlayed", "Watched status")));
+            if (television) {
+                sorts.add(new LibrarySort("DateLastContentAdded", "Latest episode added"));
+                sorts.add(new LibrarySort("SeriesDatePlayed", "Series last played"));
+            } else sorts.add(new LibrarySort("VideoBitRate", "Video bitrate"));
+            return List.copyOf(sorts);
+        }
+        Map<String, LibrarySort> sorts = new java.util.LinkedHashMap<>();
+        sorts.put("titleSort", new LibrarySort("titleSort", "Title"));
+        String section = "/library/sections/" + id;
+        try {
+            addPlexLibrarySorts(sorts, get(section + "?includeMeta=1"), television);
+        } catch (Rejected unavailable) {
+            if (unavailable.status != 404) throw unavailable;
+        }
+        if (sorts.size() == 1) {
+            addPlexLibrarySorts(sorts, get(section + "/all?includeMeta=1&type=" + (television ? "2" : "1") +
+                "&X-Plex-Container-Start=0&X-Plex-Container-Size=1"), television);
+        }
+        return List.copyOf(sorts.values());
+    }
+
+    private static void addPlexLibrarySorts(Map<String, LibrarySort> sorts, JSONObject response, boolean television) {
+        JSONObject container = response.optJSONObject("MediaContainer");
         JSONObject meta = container == null ? null : container.optJSONObject("Meta");
         JSONArray types = array(meta, "Type");
         if (types.length() == 0) types = array(container, "Type");
-        Map<String, LibrarySort> sorts = new java.util.LinkedHashMap<>();
-        sorts.put("titleSort", new LibrarySort("titleSort", "Title"));
         for (int i = 0; i < types.length(); i++) {
             JSONObject type = types.optJSONObject(i);
-            String itemType = field(type, "type");
-            if (!(television ? "show" : "movie").equals(itemType)) continue;
+            if (!(television ? "show" : "movie").equals(field(type, "type"))) continue;
             JSONArray advertised = array(type, "Sort");
             for (int j = 0; j < advertised.length(); j++) {
                 JSONObject sort = advertised.optJSONObject(j);
-                String key = field(sort, "key"), title = field(sort, "title");
-                // Random order is unstable across independent page requests.
-                if (!title.isBlank() && key.matches("[A-Za-z][A-Za-z0-9.]{0,63}") && !key.equals("random"))
+                String key = field(sort, "key").replaceFirst("(?i):(asc|desc)$", "");
+                String title = field(sort, "title");
+                // Independent page requests cannot preserve a random order.
+                if (!title.isBlank() && key.matches("[A-Za-z][A-Za-z0-9.]{0,63}") && !key.equalsIgnoreCase("random"))
                     sorts.putIfAbsent(key, new LibrarySort(key, title));
             }
         }
-        return List.copyOf(sorts.values());
     }
 
     LibraryPage browserSortedLibraryPage(String id, boolean television, String query, int offset, int limit,

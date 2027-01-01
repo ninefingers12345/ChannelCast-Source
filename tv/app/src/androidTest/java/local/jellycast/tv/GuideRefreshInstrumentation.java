@@ -622,11 +622,15 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
                     var active = (androidx.media3.common.Player)player.get(host);
                     active.pause();
                     active.seekTo(2000);
-                    ((androidx.media3.ui.PlayerView)view.get(host)).hideController();
+                    ((androidx.media3.ui.PlayerView)view.get(host)).showController();
                 } catch (IllegalAccessException failure) { throw new AssertionError(failure); }
             });
             awaitHandoffState(() -> button.get(host) instanceof android.view.View skip && skip.isShown(),
-                kind + " Skip Intro did not appear inside the marker.");
+                kind + " Skip Intro did not appear with playback controls visible.");
+            runOnMainSync(() -> {
+                try { ((androidx.media3.ui.PlayerView)view.get(host)).hideController(); }
+                catch (IllegalAccessException failure) { throw new IllegalStateException(failure); }
+            });
             runOnMainSync(() -> {
                 sendPlaybackKey(host, android.view.KeyEvent.KEYCODE_DPAD_DOWN);
                 sendPlaybackKey(host, android.view.KeyEvent.KEYCODE_DPAD_CENTER);
@@ -892,6 +896,23 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             "Sorting must expose the provider title option and exclude unstable random pagination.");
         if (plex) require(options.stream().anyMatch(option -> "criticRating".equals(option.key())),
             "Plex did not expose the advertised critic rating sort.");
+        String bitrate = plex ? "media.bitrate" : "VideoBitRate";
+        String critic = plex ? "criticRating" : "CriticRating";
+        String date = plex ? "originallyAvailableAt" : "PremiereDate";
+        for (String option : List.of(bitrate, critic, date))
+            require(options.stream().anyMatch(sort -> option.equals(sort.key())), "Missing sort option " + option);
+        for (String numeric : List.of(bitrate, critic)) {
+            List<String> ordered = sortedFixtureLabels(provider, library, numeric, false);
+            int multiplier = numeric.equals(bitrate) ? 13 : 17;
+            List<Integer> expected = new ArrayList<>();
+            for (int film = 1; film <= 48; film++) expected.add(film);
+            expected.sort(java.util.Comparator.comparingInt(film -> (film - 1) * multiplier % 49));
+            require(ordered.equals(expected.stream().map(film -> "Action film " + film).toList()),
+                "Numeric sort did not apply across the full library.");
+            java.util.Collections.reverse(expected);
+            require(sortedFixtureLabels(provider, library, numeric, true)
+                .equals(expected.stream().map(film -> "Action film " + film).toList()), "Numeric descending sort was incorrect.");
+        }
         List<String> ascending = sortedFixtureLabels(provider, library, field, false);
         List<String> descending = sortedFixtureLabels(provider, library, field, true);
         List<String> sorted = new ArrayList<>(ascending);

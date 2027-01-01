@@ -5333,7 +5333,11 @@ public final class MainActivity extends Activity {
                 if (revision != tuneRevision) return;
                 try {
                     var markers = provider.browserPlaybackMarkers(item);
-                    runOnUiThread(() -> { if (revision == tuneRevision && mediaBrowserReturn != null) playingMarkers = markers; });
+                    runOnUiThread(() -> {
+                        if (revision != tuneRevision || mediaBrowserReturn == null) return;
+                        playingMarkers = markers;
+                        updateSkipIntro();
+                    });
                 } catch (Exception ignored) { /* Older providers may have no segment API. */ }
                 if (revision != tuneRevision || Thread.currentThread().isInterrupted()) return;
                 try {
@@ -5754,11 +5758,13 @@ public final class MainActivity extends Activity {
                 boolean hasVideo = false;
                 for (Tracks.Group group : tracks.getGroups()) {
                     if (group.getType() != C.TRACK_TYPE_VIDEO) continue;
-                    if (group.isSupported()) return;
+                    if (group.isSupported(true)) return;
                     hasVideo = true;
                 }
-                if (hasVideo) recoverPlayback(programme, false, live, Math.max(0, player.getCurrentPosition()),
-                    "unsupported", revision);
+                if (hasVideo) {
+                    diagnosticEvent("No decodable video tracks revision=" + revision);
+                    recoverPlayback(programme, false, live, Math.max(0, player.getCurrentPosition()), "unsupported", revision);
+                }
             }
 
             @Override public void onPlayerError(PlaybackException error) {
@@ -7720,7 +7726,7 @@ public final class MainActivity extends Activity {
 
     private void updateSkipIntro() {
         if (skipIntroButton == null || playerView == null) return;
-        boolean visible = currentIntro() != null && !playerView.isControllerFullyVisible();
+        boolean visible = currentIntro() != null;
         if (!visible && skipIntroButton.hasFocus()) playerView.requestFocus();
         skipIntroButton.setVisibility(visible ? View.VISIBLE : View.GONE);
     }
