@@ -3537,7 +3537,7 @@ public final class MainActivity extends Activity {
         String server = playbackServerKey();
         boolean manual = "manual_channel".equals(reason) || reason.startsWith("guide_");
         EndpointRecovery health = isLiveChannelOccurrence(programme) ? endpointRecovery.get(server) : null;
-        if (manual && health != null) {
+        if (manual && health != null && health.canTuneManually(android.os.SystemClock.elapsedRealtime())) {
             diagnosticEvent("Manual tune bypasses media cooldown for one attempt trigger=" + reason +
                 " revision=" + revision + " channel=" + channelId);
             health = null;
@@ -3547,7 +3547,6 @@ public final class MainActivity extends Activity {
             channelUnavailable();
             return;
         }
-        boolean probeAlternate = "endpoint_retry".equals(reason) && health != null && health.failures() >= 2;
         if (health != null && health.remaining(android.os.SystemClock.elapsedRealtime()) > 0) {
             reconnecting = true;
             switching = false;
@@ -3555,6 +3554,7 @@ public final class MainActivity extends Activity {
             scheduleEndpointRetry(health, revision);
             return;
         }
+        boolean probeAlternate = "endpoint_retry".equals(reason) && health != null && health.claimAlternateProbe();
         String failedOrigin = playbackEndpoint == null ? base : playbackEndpoint.origin;
         PlexRoute prepared = preparedPlexRoute;
         preparedPlexRoute = null;
@@ -4895,12 +4895,32 @@ public final class MainActivity extends Activity {
     private String responseSignature(okhttp3.Response response) {
         if (!PlaybackRecovery.isUnavailable(response.code())) return "";
         String body = "";
-        try { body = response.peekBody(512).string(); }
-        catch (java.io.IOException ignored) { }
-        return " retry_after_ms=" + retryAfterValue(response.header("Retry-After")) +
+        long length = response.body() == null ? -1 : response.body().contentLength();
+        if (length > 0 && length <= 512) {
+            try { body = response.peekBody(length).string(); }
+            catch (java.io.IOException ignored) { }
+        }
+        String type = response.header("Content-Type", "");
+        int parameter = type.indexOf(';');
+        if (parameter >= 0) type = type.substring(0, parameter);
+        type = type.trim().toLowerCase(java.util.Locale.ROOT);
+        if (!java.util.Set.of("text/plain", "text/html", "application/json", "application/xml", "text/xml",
+                "application/problem+json").contains(type)) type = "other";
+        String requestId = response.header("X-Request-Id", response.header("X-Correlation-Id", ""));
+        return " retry_after_present=" + (response.header("Retry-After") != null) +
+            " retry_after_ms=" + retryAfterValue(response.header("Retry-After")) +
+            " content_type=" + type + " content_length=" + length +
+            " response_id_hash=" + (requestId.isEmpty() ? "none" : Integer.toHexString(requestId.hashCode())) +
             " server_signature=" + PlaybackRecovery.responseSignature("", response.header("Server"), "") +
             " via_signature=" + PlaybackRecovery.responseSignature("", "", response.header("Via")) +
             " body_signature=" + PlaybackRecovery.responseSignature(body, "", "");
+    }
+
+    private static String plexMediaShape(okhttp3.Request request) {
+        String path = request.url().encodedPath();
+        if (path.startsWith("/library/parts/")) return "library/parts/{id}/{file}";
+        if (path.startsWith("/video/:/transcode/")) return "video/transcode/{resource}";
+        return "other";
     }
 
     private void preparePlexRecovery(long revision, String range, DirectProvider provider, DirectGuide source) {
@@ -5037,6 +5057,7 @@ public final class MainActivity extends Activity {
                     okhttp3.Request.Builder authenticated = request.newBuilder();
                     for (java.util.Map.Entry<String,String> header : DirectProvider.headers(mediaProvider.kind,
                         mediaProvider.device, mediaProvider.token).entrySet()) authenticated.header(header.getKey(), header.getValue());
+                    if (mediaProvider.plex()) authenticated.header("User-Agent", "ChannelCast/" + BuildConfig.VERSION_NAME);
                     request = authenticated.build();
                 } else if (mediaToken != null && request.url().encodedPath().startsWith("/stream/")) {
                     request = request.newBuilder().header("Authorization", "Bearer " + mediaToken).build();
@@ -5062,7 +5083,8 @@ public final class MainActivity extends Activity {
                     String requestType = request.url().encodedPath().endsWith(".m3u8") ? "manifest" : "media";
                     diagnosticEvent("Media HTTP status=" + response.code() + " revision=" + requestRevision +
                         " type=" + requestType + " scheme=" + request.url().scheme() +
-                        " method=" + request.method() + " range=" + PlaybackRecovery.safeRange(request.header("Range")) +
+                        " method=" + request.method() + " path_shape=" + plexMediaShape(request) +
+                        " range=" + PlaybackRecovery.safeRange(request.header("Range")) +
                         " auth_header=" + authenticated + " redirect=" + response.isRedirect() +
                         " protocol=" + response.protocol() + " ms=" + (android.os.SystemClock.elapsedRealtime() - requestStarted) +
 
@@ -5183,7 +5205,15 @@ public final class MainActivity extends Activity {
                 ServerAddress.requireSameOrigin(provider.origin, original.url().toString(), BuildConfig.DEBUG);
                 okhttp3.Request.Builder authenticated = original.newBuilder();
                 DirectProvider.headers(provider.kind, provider.device, provider.token).forEach(authenticated::header);
-                return chain.proceed(authenticated.build());
+                okhttp3.Request request = authenticated.header("User-Agent", "ChannelCast/" + BuildConfig.VERSION_NAME).build();
+                okhttp3.Response response = chain.proceed(request);
+                if (PlaybackRecovery.isUnavailable(response.code()) && revision == tuneRevision) {
+                    diagnosticEvent("Plex range response status=" + response.code() + " revision=" + revision +
+                        " method=" + request.method() + " protocol=" + response.protocol() +
+                        " path_shape=" + plexMediaShape(request) + " range=" + PlaybackRecovery.safeRange(request.header("Range")) +
+                        " endpoint=" + Integer.toHexString(provider.origin.hashCode()) + responseSignature(response));
+                }
+                return response;
             });
         if (provider.origin.startsWith("http:")) builder.proxy(Proxy.NO_PROXY);
         return builder.build();

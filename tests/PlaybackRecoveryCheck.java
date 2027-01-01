@@ -9,6 +9,14 @@ public final class PlaybackRecoveryCheck {
         var outage = new EndpointRecovery();
         check(outage.failed(100, 12_000, 0) == 12_000, "honour Retry-After");
         check(outage.remaining(12_100) == 0, "cooldown expires");
+        check(!outage.canTuneManually(12_099) && outage.canTuneManually(12_100), "manual tuning respects server Retry-After");
+        var localBackoff = new EndpointRecovery();
+        localBackoff.failed(100, 0, 0);
+        check(localBackoff.canTuneManually(200), "manual tuning bypasses app-generated cooldown");
+        check(!localBackoff.claimAlternateProbe(), "first failure does not probe a second endpoint");
+        localBackoff.failed(3000, 0, 0);
+        check(localBackoff.claimAlternateProbe() && !localBackoff.claimAlternateProbe(),
+            "an outage permits only one alternative endpoint probe");
         for (int attempt = 2; attempt <= 6; attempt++) {
             outage.failed(100_000L * attempt, 0, 0);
             check(!outage.exhausted(), "retry remains available at failure " + attempt);

@@ -83,6 +83,8 @@ final class DirectProvider {
         if (kind.equals("plex")) {
             headers.put("X-Plex-Product", "ChannelCast");
             headers.put("X-Plex-Platform", "Android");
+            headers.put("X-Plex-Version", BuildConfig.VERSION_NAME);
+            headers.put("X-Plex-Device", "Android TV");
             headers.put("X-Plex-Client-Identifier", device);
             if (!token.isEmpty()) headers.put("X-Plex-Token", token);
         } else {

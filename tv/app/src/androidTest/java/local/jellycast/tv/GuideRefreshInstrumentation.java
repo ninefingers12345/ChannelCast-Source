@@ -2271,7 +2271,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
                             var states = (java.util.Map<?, ?>)health.get(host);
                             var cooldown = (EndpointRecovery)states.get(guide.connection + ":" + failingOrigin);
                             require(cooldown != null, "Expected a media cooldown before manual tune.");
-                            cooldown.failed(android.os.SystemClock.elapsedRealtime(), 60_000, 0);
+                            cooldown.failed(android.os.SystemClock.elapsedRealtime(), 0, 0);
                             tune.invoke(host, alternate);
                         } catch (Exception failure) { throw new AssertionError(failure); }
                     });

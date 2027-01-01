@@ -649,6 +649,8 @@ const server = createServer(async (req,res) => {
         res.once('close', () => mediaSockets.delete(socket));
         if (mediaFault === 'unavailable' || /^(persistent-)?(502|503|504)$/.test(mediaFault)) {
             const status = mediaFault === 'unavailable' ? 503 : Number(mediaFault.replace('persistent-', ''));
+            const bounded = /^bytes=\d+-\d+$/.test(req.headers.range ?? "");
+            events.push("media-status:" + status + ":" + (bounded ? "bounded" : "standard"));
             if (!mediaFault.startsWith('persistent-') && mediaFault !== 'unavailable') mediaFault = '';
             return res.writeHead(status, status === 503 ? retryHeaders : {}).end('Service Unavailable');
         }
