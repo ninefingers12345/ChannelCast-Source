@@ -5241,6 +5241,7 @@ public final class MainActivity extends Activity {
         } else {
             FrameLayout layout = new FrameLayout(this);
             layout.addView(view, new FrameLayout.LayoutParams(-1, -1));
+            enableMpvScrubbing(view, layout);
             Button skip = new Button(this);
             skip.setText("Skip Intro");
             skip.setAllCaps(false);
@@ -5296,6 +5297,53 @@ public final class MainActivity extends Activity {
             preferences.getBoolean("browserMpvPassthrough", false),
             syncOffset(preferences.getInt("browserMpvAudioDelay", 0)),
             syncOffset(preferences.getInt("browserMpvSubtitleDelay", 0)));
+    }
+
+    private void enableMpvScrubbing(MpvComparison view, FrameLayout layout) {
+        TextView preview = makeSeekPreview(layout);
+        preview.setVisibility(View.GONE);
+        preview.setAlpha(1f);
+        view.setOnKeyListener(new View.OnKeyListener() {
+            private int direction = KeyEvent.KEYCODE_UNKNOWN;
+            private long target;
+            private long lastStep;
+            private boolean held;
+
+            @Override public boolean onKey(View ignored, int key, KeyEvent event) {
+                if (key != KeyEvent.KEYCODE_DPAD_LEFT && key != KeyEvent.KEYCODE_DPAD_RIGHT) return false;
+                if (event.getAction() == KeyEvent.ACTION_UP) {
+                    if (key == direction) {
+                        direction = KeyEvent.KEYCODE_UNKNOWN;
+                        preview.setVisibility(View.GONE);
+                        if (!event.isCanceled()) {
+                            if (held) view.seekTo(target);
+                            else view.seekBy(key == KeyEvent.KEYCODE_DPAD_RIGHT ? SKIP_FORWARD_MS : SKIP_BACK_MS);
+                        }
+                    }
+                    return true;
+                }
+                if (event.getAction() != KeyEvent.ACTION_DOWN) return true;
+                boolean first = event.getRepeatCount() == 0;
+                if (first) {
+                    direction = key;
+                    held = false;
+                    target = view.fallbackPosition();
+                } else if (key != direction || event.getEventTime() - lastStep < 175) return true;
+                lastStep = event.getEventTime();
+                boolean forward = key == KeyEvent.KEYCODE_DPAD_RIGHT;
+                long step = first ? (forward ? SKIP_FORWARD_MS : -SKIP_BACK_MS) :
+                    PlaybackRecovery.timelineStep(event.getRepeatCount(), lastStep - event.getDownTime());
+                target = Math.max(0, target + (forward ? step : -step));
+                long duration = view.durationMs();
+                if (duration > 0) target = Math.min(target, duration - 1);
+                if (!first) {
+                    held = true;
+                    preview.setText("Seek to " + android.text.format.DateUtils.formatElapsedTime(target / 1000));
+                    preview.setVisibility(View.VISIBLE);
+                }
+                return true;
+            }
+        });
     }
 
     private static double syncOffset(int choice) {
@@ -7030,7 +7078,13 @@ public final class MainActivity extends Activity {
             (key == KeyEvent.KEYCODE_DPAD_LEFT || key == KeyEvent.KEYCODE_DPAD_RIGHT)) {
             View seekBar = playerView.findViewById(androidx.media3.ui.R.id.exo_progress);
             boolean focusedTimeline = seekBar != null && seekBar.hasFocus();
-            if (pendingSeek == C.TIME_UNSET && !playerView.isControllerFullyVisible() && miniGuide == null) {
+            boolean unobstructedVideo = !playerView.isControllerFullyVisible() && miniGuide == null;
+            if (mediaBrowserReturn != null && (pendingSeek != C.TIME_UNSET || focusedTimeline || unobstructedVideo)) {
+                if (pendingSeek != C.TIME_UNSET || player.isCurrentMediaItemSeekable() && player.getDuration() > 0)
+                    scrubOnDemand(event);
+                return true;
+            }
+            if (pendingSeek == C.TIME_UNSET && unobstructedVideo) {
                 if (first) seekRelative(key == KeyEvent.KEYCODE_DPAD_RIGHT ? SKIP_FORWARD_MS : SKIP_BACK_MS);
                 return true;
             }
@@ -7085,12 +7139,51 @@ public final class MainActivity extends Activity {
         return super.dispatchKeyEvent(event);
     }
 
+    private void scrubOnDemand(KeyEvent event) {
+        int key = event.getKeyCode();
+        if (event.getAction() == KeyEvent.ACTION_UP) {
+            if (key == seekDirection) finishSeek(!event.isCanceled());
+            return;
+        }
+        if (event.getAction() != KeyEvent.ACTION_DOWN) return;
+        if (!player.isCurrentMediaItemSeekable() || player.getDuration() <= 0) return;
+        boolean first = event.getRepeatCount() == 0;
+        if (first) {
+            finishSeek(false);
+            clearSeekFeedback();
+            seekDirection = key;
+            seekLabel = playerTime.getText();
+            pendingSeek = player.getCurrentPosition();
+            seekStepAt = 0;
+            progress.removeCallbacks(hidePlayerOptions);
+        } else if (pendingSeek == C.TIME_UNSET || seekDirection != key ||
+                event.getEventTime() - seekStepAt < 175) return;
+        seekStepAt = event.getEventTime();
+        boolean forward = key == KeyEvent.KEYCODE_DPAD_RIGHT;
+        long step = first ? (forward ? SKIP_FORWARD_MS : -SKIP_BACK_MS) :
+            PlaybackRecovery.timelineStep(event.getRepeatCount(), seekStepAt - event.getDownTime());
+        pendingSeek = Math.max(0, Math.min(player.getDuration() - 1, pendingSeek + (forward ? step : -step)));
+        if (!first) {
+            String text = "Seek to " + android.text.format.DateUtils.formatElapsedTime(pendingSeek / 1000);
+            playerTime.setText(text);
+            View bar = playerView.findViewById(androidx.media3.ui.R.id.exo_progress);
+            if (bar instanceof androidx.media3.ui.TimeBar timeline && bar.hasFocus())
+                timeline.setPosition(pendingSeek);
+            if (!playerView.isControllerFullyVisible()) {
+                showSeekPreview().setText(text);
+                seekPreview.setContentDescription(text);
+                seekPreview.setAlpha(1f);
+            }
+        }
+    }
+
     private void finishSeek(boolean commit) {
         if (pendingSeek == C.TIME_UNSET) return;
         long target = pendingSeek;
         pendingSeek = C.TIME_UNSET;
         seekDirection = KeyEvent.KEYCODE_UNKNOWN;
         if (playerTime != null) playerTime.setText(seekLabel);
+        if (seekPreview != null && seekDistance == 0) clearSeekFeedback();
         keepPlayerOptionsOpen();
         if (commit && player != null && player.isCurrentMediaItemSeekable() && player.getDuration() > 0)
             seekToWithFeedback(Math.min(target, player.getDuration() - 1));
@@ -7135,22 +7228,30 @@ public final class MainActivity extends Activity {
         seekDistance += delta;
         feedbackTarget = target;
         progress.removeCallbacks(dismissSeekFeedback);
-        if (seekPreview == null) {
-            seekPreview = guideLabel("", TvTheme.CHANNEL, TvTheme.primary());
-            seekPreview.setGravity(Gravity.CENTER);
-            seekPreview.setAlpha(0);
-            seekPreview.setBackground(rounded(TvTheme.overlay(), 0));
-            FrameLayout.LayoutParams bounds = new FrameLayout.LayoutParams(dp(100), dp(38),
-                Gravity.TOP | Gravity.CENTER_HORIZONTAL);
-            bounds.topMargin = dp(22);
-            playbackRoot.addView(seekPreview, bounds);
-        }
+        showSeekPreview();
         seekPreview.animate().cancel();
         long seconds = Math.round(Math.abs(seekDistance) / 1000d);
         seekPreview.setText((seekDistance < 0 ? "«  −" : "»  +") + seconds + "s");
         seekPreview.setContentDescription("Skipped " + (seekDistance < 0 ? "back " : "forward ") + seconds + " seconds");
         seekPreview.animate().alpha(1f).setDuration(120).start();
         progress.postDelayed(dismissSeekFeedback, 1820);
+    }
+
+    private TextView showSeekPreview() {
+        if (seekPreview == null) seekPreview = makeSeekPreview(playbackRoot);
+        return seekPreview;
+    }
+
+    private TextView makeSeekPreview(FrameLayout parent) {
+        TextView preview = guideLabel("", TvTheme.CHANNEL, TvTheme.primary());
+        preview.setGravity(Gravity.CENTER);
+        preview.setAlpha(0);
+        preview.setBackground(rounded(TvTheme.overlay(), 0));
+        FrameLayout.LayoutParams bounds = new FrameLayout.LayoutParams(dp(mediaBrowserReturn == null ? 100 : 176), dp(38),
+            Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        bounds.topMargin = dp(22);
+        parent.addView(preview, bounds);
+        return preview;
     }
 
     private void adjacentProgramme(boolean forward) {

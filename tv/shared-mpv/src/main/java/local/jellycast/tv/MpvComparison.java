@@ -42,6 +42,7 @@ final class MpvComparison extends SurfaceView implements SurfaceHolder.Callback 
     private File caFile;
     private boolean loaded;
     private volatile long lastPosition;
+    private volatile long durationMs;
     private java.util.function.LongConsumer positionListener;
     private Consumer<String> diagnostics;
     private boolean firstRestart;
@@ -56,6 +57,10 @@ final class MpvComparison extends SurfaceView implements SurfaceHolder.Callback 
     void seekTo(long positionMs) {
         command("seek", Double.toString(positionMs / 1000.0), "absolute+exact");
     }
+    void seekBy(long offsetMs) {
+        command("seek", Double.toString(offsetMs / 1000.0), "relative+exact");
+    }
+
     private volatile boolean advanced;
 
     record Options(boolean software, boolean dolbyDigitalPassthrough, double audioDelay, double subtitleDelay) {
@@ -201,6 +206,7 @@ final class MpvComparison extends SurfaceView implements SurfaceHolder.Callback 
                 String state = Boolean.TRUE.equals(player.getFlag("pause")) ? "paused"
                     : Boolean.TRUE.equals(player.getFlag("paused-for-cache")) ? "buffering" : "playing";
                 lastPosition = millis("time-pos");
+                durationMs = millis("duration");
                 if (!advanced && lastPosition > startPosition + 100) {
                     advanced = true;
                     reportStage("position-advanced");
@@ -216,7 +222,7 @@ final class MpvComparison extends SurfaceView implements SurfaceHolder.Callback 
                 }
                 if (timeline != null && now - lastTimelineSample >= 3000) {
                     lastTimelineSample = now;
-                    timeline.report(state, position, millis("duration"));
+                    timeline.report(state, position, durationMs);
                 }
             });
             main.postDelayed(this, positionListener == null ? 3000 : 500);
@@ -257,6 +263,8 @@ final class MpvComparison extends SurfaceView implements SurfaceHolder.Callback 
             " position_ms=" + quality.positionMs() + " vo_drops=" + quality.outputDrops() +
             " decoder_drops=" + quality.decoderDrops() + " source_fps=" + quality.fps());
     }
+
+    long durationMs() { return durationMs; }
 
     long fallbackPosition() {
         return advanced ? lastPosition : startPosition;

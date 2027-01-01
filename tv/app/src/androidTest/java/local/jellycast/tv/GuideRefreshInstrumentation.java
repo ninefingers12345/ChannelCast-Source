@@ -640,11 +640,53 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
                     !(button.get(host) instanceof android.view.View skip)) return false;
                 return active.getCurrentPosition() >= 5000 && active.getCurrentPosition() < 5700 && !skip.isShown();
             }, kind + " Skip Intro did not seek to the 5000 ms marker end.");
+            verifyOnDemandScrubbing(host, player, view);
         } finally {
             runOnMainSync(host::finish);
             context.deleteDatabase("jellycast-direct-" + id + ".sqlite");
         }
     }
+    private void verifyOnDemandScrubbing(MainActivity host, java.lang.reflect.Field player,
+                                        java.lang.reflect.Field playerView) throws Exception {
+        var pending = MainActivity.class.getDeclaredField("pendingSeek");
+        pending.setAccessible(true);
+        long[] origin = new long[1], target = new long[1];
+        runOnMainSync(() -> {
+            try {
+                var active = (androidx.media3.common.Player)player.get(host);
+                origin[0] = active.getCurrentPosition();
+                target[0] = Math.min(active.getDuration() - 1, origin[0] + 30_000);
+                sendPlaybackKey(host, android.view.KeyEvent.KEYCODE_DPAD_RIGHT);
+            } catch (IllegalAccessException error) { throw new IllegalStateException(error); }
+        });
+        awaitHandoffState(() -> ((androidx.media3.common.Player)player.get(host)).getCurrentPosition() == target[0],
+            "An on-demand right tap did not skip 30 seconds, capped at the end.");
+        boolean[] previewOnly = {false};
+        runOnMainSync(() -> {
+            try {
+                var active = (androidx.media3.common.Player)player.get(host);
+                var controls = (androidx.media3.ui.PlayerView)playerView.get(host);
+                controls.showController();
+                var timeline = controls.findViewById(androidx.media3.ui.R.id.exo_progress);
+                if (!timeline.requestFocus()) return;
+                long at = android.os.SystemClock.uptimeMillis();
+                int left = android.view.KeyEvent.KEYCODE_DPAD_LEFT;
+                long before = active.getCurrentPosition();
+                host.dispatchKeyEvent(new android.view.KeyEvent(at, at, android.view.KeyEvent.ACTION_DOWN, left, 0));
+                long tap = pending.getLong(host);
+                host.dispatchKeyEvent(new android.view.KeyEvent(at, at + 500, android.view.KeyEvent.ACTION_DOWN, left, 1));
+                long held = pending.getLong(host);
+                previewOnly[0] = tap == Math.max(0, before - 10_000) && held == Math.max(0, tap - 60_000) &&
+                    before == active.getCurrentPosition();
+                target[0] = held;
+                host.dispatchKeyEvent(new android.view.KeyEvent(at, at + 600, android.view.KeyEvent.ACTION_UP, left, 0));
+            } catch (IllegalAccessException error) { throw new IllegalStateException(error); }
+        });
+        require(previewOnly[0], "Holding the timeline did not move the preview independently of playback.");
+        awaitHandoffState(() -> ((androidx.media3.common.Player)player.get(host)).getCurrentPosition() == target[0],
+            "Releasing the D-pad did not seek to the preview position.");
+    }
+
     private void verifyIntroWindow() throws Exception {
         var matcher = MainActivity.class.getDeclaredMethod("introAt", java.util.List.class, long.class);
         matcher.setAccessible(true);
@@ -2338,6 +2380,22 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
         long paused = active.fallbackPosition();
         Thread.sleep(1100);
         require(active.fallbackPosition() <= paused + 250, "Native libmpv did not stay paused.");
+        var scrubStart = new long[1];
+        int left = android.view.KeyEvent.KEYCODE_DPAD_LEFT;
+        runOnMainSync(() -> {
+            active.requestFocus();
+            long at = android.os.SystemClock.uptimeMillis();
+            scrubStart[0] = at;
+            active.dispatchKeyEvent(new android.view.KeyEvent(at, at, android.view.KeyEvent.ACTION_DOWN, left, 0));
+            active.dispatchKeyEvent(new android.view.KeyEvent(at, at + 500, android.view.KeyEvent.ACTION_DOWN, left, 1));
+        });
+        Thread.sleep(700);
+        require(Math.abs(active.fallbackPosition() - paused) <= 250, "Native scrubbing sought before release.");
+        runOnMainSync(() -> active.dispatchKeyEvent(new android.view.KeyEvent(scrubStart[0],
+            android.os.SystemClock.uptimeMillis(), android.view.KeyEvent.ACTION_UP, left, 0)));
+        awaitHandoffState(() -> active.fallbackPosition() < 700, "Native libmpv did not commit the held seek.");
+        runOnMainSync(() -> active.seekTo(paused));
+        awaitHandoffState(() -> active.fallbackPosition() >= paused - 250, "Native fixture could not restore its position.");
         sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_MEDIA_PLAY);
         awaitHandoffState(() -> active.fallbackPosition() >= paused + 700, "Native libmpv did not resume.");
     }
