@@ -966,10 +966,18 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
                 runOnMainSync(() -> {
                     long before = android.os.SystemClock.elapsedRealtime();
                     invoke(home, browser);
-                    require(host.getWindow().getDecorView().findViewWithTag("media.carousel") != null, "Warm Home shelf was not attached immediately.");
+                    if (host.getWindow().getDecorView().findViewWithTag("media.carousel") == null)
+                        problem.set(new AssertionError("Warm Home shelf was not attached immediately."));
                     timings[0] = android.os.SystemClock.elapsedRealtime() - before;
                 });
-                JSONObject pin = provider.libraries().optJSONObject(0);
+                if (problem.get() != null) throw new AssertionError(problem.get());
+                JSONArray libraries = provider.libraries();
+                JSONObject films = null;
+                for (int i = 0; i < libraries.length(); i++) {
+                    JSONObject entry = libraries.getJSONObject(i);
+                    if ("Films".equals(entry.optString("name"))) films = entry;
+                }
+                JSONObject pin = films;
                 require(pin != null, "Pin fixture needs an accessible library.");
                 var save = MediaBrowser.class.getDeclaredMethod("saveSidebarPreference", String.class, JSONArray.class);
                 save.setAccessible(true);
@@ -988,6 +996,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
                 if (problem.get() != null) throw new AssertionError(problem.get());
                 awaitHandoffState(() -> host.getWindow().getDecorView().findViewWithTag("media.library.tabs") != null,
                     "The pinned library did not open directly.");
+                verifyLibraryTiles(host);
                 runOnMainSync(() -> {
                     try {
                         save.invoke(browser, "sidebar-pins", new JSONArray());

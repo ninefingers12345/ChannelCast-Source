@@ -539,6 +539,7 @@ final class MediaBrowser {
         panel.onBackPressed();
     }
     private java.util.concurrent.Future<?> homeRemoteTask;
+    private boolean watchedHomeRefreshPending;
     private final Object homeSnapshotLock = new Object();
     private long homeMutationVersion;
     private TextView heroTitle, heroEpisode, heroMeta, heroSummary, heroDirector;
@@ -597,7 +598,10 @@ final class MediaBrowser {
         screen("", this::focusPrimarySidebar);
         buildHero("");
         addAccountAvatar();
-        if (homeRows != null) showShelves(applyWatchedEdits(homeRows), this::refreshHome, "No video rows are available. Open Library to browse titles.");
+        if (homeRows != null) {
+            showShelves(applyWatchedEdits(homeRows), this::refreshHome, "No video rows are available. Open Library to browse titles.");
+            if (watchedHomeRefreshPending) reloadHomeRows(null);
+        }
         else {
             FrameLayout loading = placeholders();
             long generation = pageGeneration;
@@ -715,7 +719,7 @@ final class MediaBrowser {
 
     private void refreshHome() {
         home();
-        if (homeRows != null) reloadHomeRows(null);
+        if (homeRows != null && !watchedHomeRefreshPending) reloadHomeRows(null);
     }
 
     private void reloadHomeRows(FrameLayout loading) {
@@ -734,6 +738,7 @@ final class MediaBrowser {
             }
             JSONArray fresh = applyWatchedEdits((JSONArray)result);
             homeRows = fresh;
+            watchedHomeRefreshPending = false;
             if (updateUnchangedHomeShelves(fresh)) return;
             if (shelfContext != null && activeShelf >= 0) activeRows.put(shelfContext, activeShelf);
             if (shelfHeading != null && shelfHeading.getParent() instanceof ViewGroup parent) parent.removeView(shelfHeading);
@@ -2127,7 +2132,7 @@ final class MediaBrowser {
         List<JSONObject> items = new ArrayList<>();
         String needle = query.toLowerCase(Locale.ROOT);
         for (JSONObject item : catalogue) {
-            if (!item.optString("label").toLowerCase(Locale.ROOT).contains(needle)) continue;
+            if (!needle.isEmpty() && !item.optString("label").toLowerCase(Locale.ROOT).contains(needle)) continue;
             JSONArray ids = DirectProvider.array(item, "libraries");
             for (int i = 0; i < ids.length(); i++) if (id.equals(ids.optString(i))) {
                 items.add(item);
@@ -2172,6 +2177,16 @@ final class MediaBrowser {
     }
 
     private record LibraryTile(String name, String art, String playlist, Runnable select) {}
+    private record LibraryTileBinding(LibraryTile card, String cover) {}
+
+    private void bindLibraryTile(PosterTile tile, LibraryTile card, String cover) {
+        LibraryTileBinding binding = new LibraryTileBinding(card, cover);
+        if (!binding.equals(tile.getTag())) {
+            tile.setTag(binding);
+            tile.bindPortrait(DirectProvider.json("title", card.name(), "artId", cover == null ? "" : cover));
+        }
+        if (cover != null && !cover.isEmpty()) tile.loadArt();
+    }
     private final android.util.LruCache<String, Map<String, List<JSONObject>>> categoryDirectory = new android.util.LruCache<>(8);
     private final android.util.LruCache<String, String> playlistCovers = new android.util.LruCache<>(40);
     private JSONArray playlistDirectory;
@@ -2253,15 +2268,10 @@ final class MediaBrowser {
                 PosterTile tile = recycled instanceof PosterTile poster ? poster :
                     new PosterTile(DirectProvider.json("title", card.name()), width, width * 9 / 16, true, false);
                 String cover = card.playlist().isEmpty() ? card.art() : playlistCovers.get(card.playlist());
-                String binding = card.name() + "\n" + cover;
-                if (!binding.equals(tile.getTag())) {
-                    tile.setTag(binding);
-                    tile.bindPortrait(DirectProvider.json("title", card.name(), "artId", cover == null ? "" : cover));
-                }
+                bindLibraryTile(tile, card, cover);
                 tile.setFocusable(false);
                 tile.showFocus(grid.hasFocus() && position == grid.getSelectedItemPosition());
-                if (cover != null && !cover.isEmpty()) tile.loadArt();
-                else if (cover == null && playlistCoverPending.add(card.playlist())) activity.load(() -> {
+                if (cover == null && playlistCoverPending.add(card.playlist())) activity.load(() -> {
                     String art;
                     try { art = source.provider.browserPlaylistCover(card.playlist()); }
                     catch (Exception unavailable) { art = ""; }
@@ -2269,7 +2279,14 @@ final class MediaBrowser {
                     playlistCoverPending.remove(card.playlist());
                     return art;
                 }, result -> {
-                    if (grid.isAttachedToWindow()) notifyDataSetChanged();
+                    if (!grid.isAttachedToWindow()) return;
+                    for (int i = 0; i < grid.getChildCount(); i++) {
+                        if (grid.getChildAt(i) instanceof PosterTile visible &&
+                            visible.getTag() instanceof LibraryTileBinding bound &&
+                            bound.card().playlist().equals(card.playlist())) {
+                            bindLibraryTile(visible, bound.card(), (String) result);
+                        }
+                    }
                 });
                 return tile;
             }
@@ -3945,8 +3962,8 @@ final class MediaBrowser {
             for (String id : changed) episodeDetails.remove(id);
             refreshVisibleWatched(activity.findViewById(android.R.id.content), changed, watched, item, complete);
         } catch (org.json.JSONException invalid) { activity.message("Some watched indicators could not refresh."); }
+        watchedHomeRefreshPending = true;
         if (isHomePage()) reloadHomeRows(null);
-        else homeRows = null;
         if (focus != null && focus.isAttachedToWindow()) focus.requestFocus();
         android.widget.Toast.makeText(activity, complete ? (watched ? "Marked as watched" : "Marked as unwatched") :
             "Some episodes could not be updated", android.widget.Toast.LENGTH_SHORT).show();
