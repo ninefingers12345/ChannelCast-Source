@@ -1276,7 +1276,10 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
                             " buffering_events=" + buffering[0] + " buffering_ms=" + buffering[1] +
                             " dropped_frames=" + dropped[0] + " pss_kib=" + memory.getTotalPss() +
                             " java_heap_bytes=" + (Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory()) +
-                            " native_heap_bytes=" + android.os.Debug.getNativeHeapAllocatedSize();
+                            " native_heap_bytes=" + android.os.Debug.getNativeHeapAllocatedSize() +
+                            " graphics_kib=" + memory.getMemoryStat("summary.graphics") +
+                            " gc_count=" + android.os.Debug.getRuntimeStat("art.gc.gc-count") +
+                            " gc_freed_bytes=" + android.os.Debug.getRuntimeStat("art.gc.bytes-freed");
                         trace.append(line).append('\n');
                         android.util.Log.i("ChannelCastEndurance", line);
                     }
