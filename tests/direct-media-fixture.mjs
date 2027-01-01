@@ -69,6 +69,8 @@ let mediaFailureSent = false;
 let mediaFault = '';
 const mediaSockets = new Set();
 const plexWatched = new Map();
+const jellyfinWatched = new Map();
+const watchedDelay = Number(process.env.CHANNELCAST_FIXTURE_WATCH_DELAY_MS || 0);
 const retryHeaders = process.env.CHANNELCAST_FIXTURE_NO_RETRY_AFTER === '1' ? {} : { 'Retry-After': '2' };
 const server = createServer(async (req,res) => {
     const url = new URL(req.url,'http://localhost');
@@ -223,10 +225,19 @@ const server = createServer(async (req,res) => {
                 await new Promise(resolve => setTimeout(resolve, Number(process.env.JELLYCAST_FIXTURE_SCAN_DELAY)));
             }
             const type = url.searchParams.get('type');
-            const rows = type === '1' ? movies : type === '2' ? series : episodes;
+            const sourceRows = type === '1' ? movies : type === '2' ? series : episodes;
+            const order = url.searchParams.get('sort');
+            const rows = process.env.CHANNELCAST_SORT_FIXTURE && order?.startsWith('titleSort:')
+                ? sourceRows.slice().sort((a,b) => (order.endsWith(':desc') ? -1 : 1) * a.Name.localeCompare(b.Name))
+                : sourceRows;
             const offset = Number(url.searchParams.get('X-Plex-Container-Start') ?? 0);
             const limit = Number(url.searchParams.get('X-Plex-Container-Size') ?? rows.length);
             return container({Metadata:plexRows(rows.slice(offset,offset+Math.min(limit,shortPage))),totalSize:rows.length});
+        }
+        if (process.env.CHANNELCAST_SORT_FIXTURE && url.pathname === '/library/sections/' + plexId(films) &&
+            url.searchParams.get('includeMeta') === '1') {
+            return container({Meta:{Type:[{type:'movie',Sort:[{key:'titleSort',title:'Title'},
+                {key:'criticRating',title:'Critic rating'}, {key:'random',title:'Random'}]}]}});
         }
         if (url.pathname === '/library/sections/'+plexId(films)+'/collections')
             return container({Metadata:[{ratingKey:'95',title:'Fixture Collection',type:'collection'}]});
@@ -361,6 +372,10 @@ const server = createServer(async (req,res) => {
         if (req.method === 'PUT' && (url.pathname === '/:/scrobble' || url.pathname === '/:/unscrobble')) {
             const item = url.searchParams.get('key');
             const watched = url.pathname === '/:/scrobble';
+            if (watchedDelay) {
+                events.push('watched-pending:plex:' + item);
+                await new Promise(resolve => setTimeout(resolve, watchedDelay));
+            }
             plexWatched.set(item, watched);
             events.push('plex-watched:' + item + ':' + watched);
             return res.writeHead(200, {'Content-Type':'application/json'}).end('{}');
@@ -388,7 +403,27 @@ const server = createServer(async (req,res) => {
         return credentials.Username === 'fixture-user' && credentials.Pw === 'fixture-password' ?
             json(200,{AccessToken:token,User:{Id:user}}) : json(401,{});
     }
+    if (url.pathname === '/Users/Me') {
+        if (req.headers.authorization?.includes('Token="fixture-jellyfin-second-token"')) {
+            events.push('jellyfin-profile-verified');
+            return json(200,{Id:id(91),Name:'Fixture second Jellyfin user'});
+        }
+        if (req.headers.authorization?.includes('Token="' + token + '"'))
+            return json(200,{Id:user,Name:'Fixture Jellyfin user'});
+        events.push('jellyfin-profile-expired');
+        return json(401,{});
+    }
     if (!plex && !req.headers.authorization?.includes('Token="' + token + '"')) return json(401,{});
+    const played = /^\/UserPlayedItems\/([a-f0-9]{32})$/.exec(url.pathname);
+    if (played && url.searchParams.get('userId') === user && ['POST', 'DELETE'].includes(req.method)) {
+        if (watchedDelay) {
+            events.push('watched-pending:jellyfin:' + played[1]);
+            await new Promise(resolve => setTimeout(resolve, watchedDelay));
+        }
+        jellyfinWatched.set(played[1], req.method === 'POST');
+        events.push('jellyfin-watched:' + played[1] + ':' + (req.method === 'POST'));
+        return json(200,{Played:req.method === 'POST'});
+    }
     if (url.pathname === '/UserItems/Resume') {
         return json(200,{Items:[{...episodes[1],UserData:{PlaybackPositionTicks:450000000}}]});
     }
@@ -414,6 +449,16 @@ const server = createServer(async (req,res) => {
     if (url.pathname === '/UserViews') return json(200,{Items:[
         {Id:tv,Name:'TV Programmes',CollectionType:'tvshows'},{Id:films,Name:'Films',CollectionType:'movies'},
     ]});
+    if (process.env.CHANNELCAST_SORT_FIXTURE && url.pathname === '/Items' && url.searchParams.has('sortBy')) {
+        if (url.searchParams.get('parentId') !== films || url.searchParams.get('userId') !== user ||
+            url.searchParams.get('includeItemTypes') !== 'Movie') return json(400,{});
+        const sort = url.searchParams.get('sortBy');
+        if (sort !== 'SortName') return json(400,{});
+        const direction = url.searchParams.get('sortOrder') === 'Descending' ? -1 : 1;
+        const rows = movies.slice().sort((a,b) => direction * a.Name.localeCompare(b.Name));
+        const offset = Number(url.searchParams.get('startIndex') ?? 0), limit = Number(url.searchParams.get('limit') ?? 36);
+        return json(200,{Items:rows.slice(offset, offset + limit), TotalRecordCount:rows.length});
+    }
     if (url.pathname === '/Items' && url.searchParams.has('searchTerm')) {
         if (url.searchParams.get('userId') !== user) return json(403,{});
         const query = url.searchParams.get('searchTerm').toLowerCase();
@@ -500,7 +545,7 @@ const server = createServer(async (req,res) => {
     if (match) {
         let item=[...series,...episodes,...movies].find(row=>row.Id===match[1]);
         if (!item) return json(404,{});
-        if (!match[2]) return json(200,{...item,Overview:'Synthetic fixture programme for the standalone guide.',People:[fixturePerson,fixtureDirector],
+        if (!match[2]) return json(200,{...item,UserData:{Played:jellyfinWatched.get(item.Id) === true},Overview:'Synthetic fixture programme for the standalone guide.',People:[fixturePerson,fixtureDirector],
             MediaStreams:[{Type:'Audio', Index:1, Language:'eng'}, {Type:'Subtitle', Index:2, Language:'eng'}],
             BackdropImageTags: item.Type === 'Movie' && movieBackdrop ? ['fixture-movie'] :
                 item.Type === 'Series' && seriesBackdrop ? ['fixture-series'] : []});

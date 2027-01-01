@@ -615,6 +615,21 @@ final class DirectProvider {
         return results;
     }
 
+    void verifyJellyfinProfile() throws Exception {
+        if (plex()) throw new IllegalStateException("A Jellyfin account is required.");
+        JSONObject account;
+        try { account = get("/Users/Me"); }
+        catch (Rejected rejected) {
+            if (rejected.status == 401 || rejected.status == 403)
+                throw new IllegalStateException("This Jellyfin sign-in has expired. Sign in again to switch accounts.");
+            throw rejected;
+        }
+        String identity = field(account, "Id");
+        if (!validId(identity) || !identity.replace("-", "").equalsIgnoreCase(user.replace("-", "")))
+            throw new IllegalStateException("Jellyfin did not identify the selected account.");
+        String name = field(account, "Name").strip();
+        if (!name.isEmpty()) jellyfinProfileName = name;
+    }
     DirectProvider jellyfinLogin(String username, String password) throws Exception {
         return authenticated(send("/Users/AuthenticateByName", "POST", json("Username", username, "Pw", password)));
     }

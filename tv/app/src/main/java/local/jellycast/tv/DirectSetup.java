@@ -86,7 +86,7 @@ final class DirectSetup {
 
     private void open(String id) {
         activity.startupConnection("Restoring your channels…", 1200, reporter -> {
-            return restoreSavedConnection(id);
+            return restoreSavedConnection(id, false);
         }, result -> {
             DirectGuide guide = (DirectGuide)result;
             if (guide.ready()) {
@@ -106,7 +106,7 @@ final class DirectSetup {
         });
     }
 
-    private DirectGuide restoreSavedConnection(String id) throws Exception {
+    private DirectGuide restoreSavedConnection(String id, boolean verifyProfile) throws Exception {
         JSONObject config = config(id);
         String origin = config.getString("origin");
         String token = credentials(id).read(origin);
@@ -115,6 +115,7 @@ final class DirectSetup {
             config.getString("user"), device, token, BuildConfig.DEBUG);
         provider.restorePlexRoute(config.optString("plexRoute"));
         provider.jellyfinProfileName = config.optString("profileName");
+        if (verifyProfile) provider.verifyJellyfinProfile();
         try { return new DirectGuide(activity, id, provider); }
         catch (android.database.sqlite.SQLiteException damaged) {
             activity.logGuideFailure("open", provider.kind, damaged);
@@ -140,7 +141,7 @@ final class DirectSetup {
                     ? " · …" + identifier.substring(identifier.length() - 4) : "";
                 labels.add((profile.isEmpty() ? name : profile + " · " + name) + " · " +
                     android.net.Uri.parse(origin).getHost() + hint);
-                actions.add(() -> activity.load(() -> restoreSavedConnection(id), result -> {
+                actions.add(() -> activity.load(() -> restoreSavedConnection(id, true), result -> {
                     if (!activity.usesDirect(current)) return;
                     DirectGuide guide = (DirectGuide)result;
                     preferences.edit().putString("active", guide.connection).apply();

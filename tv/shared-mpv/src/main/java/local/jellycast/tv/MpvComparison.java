@@ -99,11 +99,13 @@ final class MpvComparison extends SurfaceView implements SurfaceHolder.Callback 
         if (stopped.get()) return;
         worker.execute(() -> {
             if (stopped.get()) return;
+            String startupStage = "validate-source";
             try {
                 String url = provider.origin + media.path;
                 ServerAddress.requireSameOrigin(provider.origin, url, false);
                 if (!provider.plex() || media.conversion) throw new IllegalArgumentException();
                 if (provider.origin.startsWith("https:")) caFile = writeTrustRoots();
+                startupStage = "create-engine";
                 player = MpvPlayer.Companion.create(getContext().getApplicationContext(), new MpvPlayer.Listener() {
                     @Override public void onEvent(MpvEvent event) {
                         main.post(() -> {
@@ -148,14 +150,22 @@ final class MpvComparison extends SurfaceView implements SurfaceHolder.Callback 
                     return Unit.INSTANCE;
                 });
                 if (stopped.get() || !surface.isValid()) return;
-                player.attachSurfaces(surface, null, 1, 0, "gpu-next");
+                startupStage = "attach-surface";
+                // The native binding accepts an output change only on an already attached surface.
+                player.attachSurfaces(surface, null, 1, 0, null);
                 reportStage("surface-attached");
                 reportStage("load-file-submitted");
+                startupStage = "load-file";
                 player.command("loadfile", url);
                 loaded = true;
                 main.post(sample);
             } catch (Exception | LinkageError error) {
-                main.post(() -> fail("mpv startup failed / " + error.getClass().getSimpleName()));
+                String stage = startupStage;
+                String message = error.getMessage();
+                String detail = stage.equals("attach-surface") && message != null &&
+                    message.matches("Failed to attach MPV surfaces: error -?[0-9]+") ? " / " + message : "";
+                main.post(() -> fail("mpv startup failed stage=" + stage + " / " +
+                    error.getClass().getSimpleName() + detail));
             }
         });
     }

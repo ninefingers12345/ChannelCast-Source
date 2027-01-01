@@ -539,6 +539,8 @@ final class MediaBrowser {
         panel.onBackPressed();
     }
     private java.util.concurrent.Future<?> homeRemoteTask;
+    private final Object homeSnapshotLock = new Object();
+    private long homeMutationVersion;
     private TextView heroTitle, heroEpisode, heroMeta, heroSummary, heroDirector;
     private LinearLayout heroReviews;
     private ImageView heroArt, heroLogo;
@@ -595,7 +597,7 @@ final class MediaBrowser {
         screen("", this::focusPrimarySidebar);
         buildHero("");
         addAccountAvatar();
-        if (homeRows != null) showShelves(homeRows, this::refreshHome, "No video rows are available. Open Library to browse titles.");
+        if (homeRows != null) showShelves(applyWatchedEdits(homeRows), this::refreshHome, "No video rows are available. Open Library to browse titles.");
         else {
             FrameLayout loading = placeholders();
             long generation = pageGeneration;
@@ -658,11 +660,15 @@ final class MediaBrowser {
     }
     private JSONArray fetchHomeRows() throws Exception {
         activity.awaitBrowserProgress(source);
+        long snapshotVersion;
+        synchronized (homeSnapshotLock) { snapshotVersion = homeMutationVersion; }
         JSONArray rows = source.provider.plex() ? source.provider.plexHomeRows() : jellyfinHomeRows();
         String snapshot = compactHomeSnapshot(rows).toString();
-        if (snapshot.length() < 384_000 && !Thread.currentThread().isInterrupted()) {
-            try { source.cache.set("browserHomeSnapshot", snapshot); }
-            catch (android.database.sqlite.SQLiteException unavailable) { /* Keep the live response. */ }
+        synchronized (homeSnapshotLock) {
+            if (homeMutationVersion == snapshotVersion && snapshot.length() < 384_000 && !Thread.currentThread().isInterrupted()) {
+                try { source.cache.set("browserHomeSnapshot", snapshot); }
+                catch (android.database.sqlite.SQLiteException unavailable) { /* Keep the live response. */ }
+            }
         }
         return rows;
     }
@@ -2436,16 +2442,30 @@ final class MediaBrowser {
                 DirectProvider.LibraryPage batch = source.provider.plexLibraryPage(id, television, query, offset, 36, sort);
                 return new CatalogueBatch(batch.items, batch.next);
             }
-            List<JSONObject> items = libraryItems(source.browserTitles(), id, query);
-            items.sort(java.util.Comparator.comparing(item -> item.optString("label"), String.CASE_INSENSITIVE_ORDER));
-            switch (sort) {
-                case 1 -> items.sort(java.util.Comparator.comparingInt((JSONObject item) -> item.optInt("year")).reversed());
-                case 2 -> items.sort(java.util.Comparator.comparingLong((JSONObject item) -> item.optLong("added")).reversed());
-                case 3 -> java.util.Collections.reverse(items);
-                default -> { }
+            String field = switch (sort) {
+                case 1 -> "ProductionYear";
+                case 2 -> "DateCreated";
+                default -> "SortName";
+            };
+            try {
+                DirectProvider.LibraryPage batch = source.provider.browserSortedLibraryPage(
+                    id, television, query, offset, 36, field, sort != 0);
+                return new CatalogueBatch(batch.items, batch.next);
+            } catch (java.net.SocketTimeoutException | java.net.ConnectException |
+                     java.net.UnknownHostException | java.net.NoRouteToHostException offline) {
+                if (offset != 0) throw offline;
+                // Keep the previously authenticated local catalogue usable on connection failures.
+                List<JSONObject> items = libraryItems(source.browserTitles(), id, query);
+                items.sort(java.util.Comparator.comparing(item -> item.optString("label"), String.CASE_INSENSITIVE_ORDER));
+                switch (sort) {
+                    case 1 -> items.sort(java.util.Comparator.comparingInt((JSONObject item) -> item.optInt("year")).reversed());
+                    case 2 -> items.sort(java.util.Comparator.comparingLong((JSONObject item) -> item.optLong("added")).reversed());
+                    case 3 -> java.util.Collections.reverse(items);
+                    default -> { }
+                }
+                return new CatalogueBatch(items, -1);
             }
-            return new CatalogueBatch(items, -1);
-        });
+        }, !isContents);
         activity.load(() -> catalogue.page.load(0), data -> {
             pending.setVisibility(View.GONE);
             catalogue.append((CatalogueBatch)data);
@@ -3885,24 +3905,37 @@ final class MediaBrowser {
             List<JSONObject> targets = series || season ? (source.provider.plex()
                 ? source.provider.plexBrowserEpisodes(seriesId) : source.provider.jellyfinBrowserEpisodes(seriesId))
                 : java.util.Collections.singletonList(item);
-            for (JSONObject target : targets) {
-                if (season && target.optInt("season", -2) != seasonNumber) continue;
-                String targetId = target.optString("itemId", artId(target));
-                if (targetId.isEmpty()) continue;
-                try {
-                    source.provider.setBrowserWatched(targetId, watched);
-                    source.cache.progress(targetId, 0);
-                    changed.add(targetId);
-                } catch (Exception failed) {
-                    if (changed.isEmpty()) throw failed;
-                    return (Runnable)() -> updateWatched(item, changed, watched, focus, false);
+            try {
+                for (JSONObject target : targets) {
+                    if (season && target.optInt("season", -2) != seasonNumber) continue;
+                    String targetId = target.optString("itemId", artId(target));
+                    if (targetId.isEmpty()) continue;
+                    try {
+                        source.provider.setBrowserWatched(targetId, watched);
+                        changed.add(targetId);
+                        source.cache.progress(targetId, 0);
+                    } catch (Exception failed) {
+                        if (changed.isEmpty()) throw failed;
+                        return (Runnable)() -> updateWatched(item, changed, watched, focus, false);
+                    }
                 }
+                if (changed.isEmpty()) throw new IllegalStateException("No episodes are available to update.");
+                return (Runnable)() -> updateWatched(item, changed, watched, focus, true);
+            } finally {
+                if (!changed.isEmpty()) rememberWatchedMutation(changed, watched);
             }
-            if (changed.isEmpty()) throw new IllegalStateException("No episodes are available to update.");
-            return (Runnable)() -> updateWatched(item, changed, watched, focus, true);
         }, work -> ((Runnable)work).run());
     }
 
+    private void rememberWatchedMutation(java.util.Set<String> changed, boolean watched) {
+        synchronized (homeSnapshotLock) {
+            homeMutationVersion++;
+            long expiresAt = android.os.SystemClock.elapsedRealtime() + 120000;
+            for (String id : changed) watchedEdits.put(id, new WatchedEdit(watched, expiresAt));
+            try { source.cache.set("browserHomeSnapshot", "[]"); }
+            catch (android.database.sqlite.SQLiteException unavailable) { /* Keep the in-memory edits. */ }
+        }
+    }
     private void updateWatched(JSONObject item, java.util.Set<String> changed, boolean watched, View focus, boolean complete) {
         try {
             if (complete) item.put("watched", watched).put("resumeMs", 0);
@@ -3912,8 +3945,6 @@ final class MediaBrowser {
             for (String id : changed) episodeDetails.remove(id);
             refreshVisibleWatched(activity.findViewById(android.R.id.content), changed, watched, item, complete);
         } catch (org.json.JSONException invalid) { activity.message("Some watched indicators could not refresh."); }
-        long expiresAt = android.os.SystemClock.elapsedRealtime() + 120000;
-        for (String id : changed) watchedEdits.put(id, new WatchedEdit(watched, expiresAt));
         if (isHomePage()) reloadHomeRows(null);
         else homeRows = null;
         if (focus != null && focus.isAttachedToWindow()) focus.requestFocus();

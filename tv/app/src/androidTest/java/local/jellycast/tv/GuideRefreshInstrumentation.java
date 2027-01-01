@@ -27,18 +27,21 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
     private boolean captureUi;
     private boolean audioOnly, audioPlaybackFixture;
     private String nativeFixtureCodec;
-    private boolean mpvFallback;
+    private boolean mpvFallback, mpvNativeOnly;
     private String endpointStatus;
     private boolean sessionTimeout, retryExhaustion;
     private boolean providerSearchOnly;
     private boolean rangeTimeoutOnly;
     private boolean accountSwitchOnly;
     private boolean cachedGuideBenchmark;
+    private boolean guideScreenBenchmark;
     private boolean plexHomeOnly;
     private int modeSwitchCycles;
     private boolean diagnosticsOnly;
     private boolean skipIntroOnly;
     private boolean plexWatchlistPageOnly;
+    private boolean watchedProfileRaceOnly;
+    private boolean librarySortOnly;
     @Override public void onCreate(Bundle arguments) {
         super.onCreate(arguments);
         fixturePort = arguments.getString("fixturePort", "");
@@ -50,11 +53,14 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
         rangeTimeoutOnly = "true".equals(arguments.getString("rangeTimeoutOnly"));
         accountSwitchOnly = "true".equals(arguments.getString("accountSwitchOnly"));
         cachedGuideBenchmark = "true".equals(arguments.getString("cachedGuideBenchmark"));
+        guideScreenBenchmark = "true".equals(arguments.getString("guideScreenBenchmark"));
         plexHomeOnly = "true".equals(arguments.getString("plexHomeOnly"));
         modeSwitchCycles = Integer.parseInt(arguments.getString("modeSwitchCycles", "0"));
         diagnosticsOnly = "true".equals(arguments.getString("diagnosticsOnly"));
         skipIntroOnly = "true".equals(arguments.getString("skipIntroOnly"));
         plexWatchlistPageOnly = "true".equals(arguments.getString("plexWatchlistPageOnly"));
+        watchedProfileRaceOnly = "true".equals(arguments.getString("watchedProfileRaceOnly"));
+        librarySortOnly = "true".equals(arguments.getString("librarySortOnly"));
         upgradePreferenceStage = arguments.getString("upgradePreferenceStage", "");
         upgradeBaselineVersion = Long.parseLong(arguments.getString("upgradeBaselineVersion", "92"));
         upgradeTargetVersion = Long.parseLong(arguments.getString("upgradeTargetVersion", "93"));
@@ -72,7 +78,8 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
         captureUi = "true".equals(arguments.getString("captureUi"));
         audioPlaybackFixture = "true".equals(arguments.getString("audioPlaybackFixture"));
         audioOnly = "true".equals(arguments.getString("audioOnly"));
-        mpvFallback = "true".equals(arguments.getString("mpvFallback"));
+        mpvNativeOnly = "true".equals(arguments.getString("mpvNativeOnly"));
+        mpvFallback = mpvNativeOnly || "true".equals(arguments.getString("mpvFallback"));
         nativeFixtureCodec = arguments.getString("nativeFixtureCodec", "dts");
         jellyfinWatchlistFixture = "true".equals(arguments.getString("jellyfinWatchlistFixture"));
         start();
@@ -81,6 +88,20 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
     @Override public void onStart() {
         Bundle report = new Bundle();
         try {
+            if (librarySortOnly) {
+                verifyLibrarySort("plex");
+                verifyLibrarySort("jellyfin");
+                report.putString("stream", "Plex and Jellyfin server sorting preserved all 48 titles in both directions across page boundaries.");
+                finish(Activity.RESULT_OK, report);
+                return;
+            }
+            if (watchedProfileRaceOnly) {
+                verifyWatchedProfileRace("plex");
+                verifyWatchedProfileRace("jellyfin");
+                report.putString("stream", "Plex and Jellyfin delayed episode mutations stayed isolated across profile changes.");
+                finish(Activity.RESULT_OK, report);
+                return;
+            }
             if (plexWatchlistPageOnly) {
                 verifyPlexWatchlistPages();
                 report.putString("stream", "Plex Watchlist requested 12 entries first and preserved unmatched entries across three pages.");
@@ -108,6 +129,11 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             if (plexHomeOnly) {
                 verifyPlexHomeSwitch();
                 report.putString("stream", "Plex Home roster, managed profile PIN, account identity and server access passed.");
+                finish(Activity.RESULT_OK, report);
+                return;
+            }
+            if (guideScreenBenchmark) {
+                report.putString("stream", benchmarkGuideScreen());
                 finish(Activity.RESULT_OK, report);
                 return;
             }
@@ -184,7 +210,8 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             }
             if (mpvFallback) {
                 verifyMpvFallback();
-                report.putString("stream", "Experimental mpv failure recovered in Media3 on the same title.");
+                report.putString("stream", mpvNativeOnly ? "Native mpv played, skipped the intro, sought, paused, resumed and fell back to Media3." :
+                    "Experimental mpv failure recovered in Media3 on the same title.");
                 finish(Activity.RESULT_OK, report);
                 return;
             }
@@ -710,6 +737,105 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
         } finally { runOnMainSync(host::finish); }
     }
 
+    private void verifyLibrarySort(String kind) throws Exception {
+        require(fixturePort.matches("3847[0-9]"), "Use a fixture port.");
+        boolean plex = "plex".equals(kind);
+        String library = plex ? "92" : "0000000000000000000000000000005c";
+        String field = plex ? "titleSort" : "SortName";
+        var provider = new DirectProvider(kind, "http://" + fixtureHost + ":" + fixturePort, "Sorting fixture",
+            plex ? "fixture-plex" : "0000000000000000000000000000005a", "library-sort-fixture",
+            plex ? "fixture-plex-server" : "fixture-jellyfin-viewer-token", true);
+        var options = provider.librarySorts(library, false);
+        require(options.stream().anyMatch(option -> field.equals(option.key())) &&
+            options.stream().noneMatch(option -> "random".equalsIgnoreCase(option.key())),
+            "Sorting must expose the provider title option and exclude unstable random pagination.");
+        if (plex) require(options.stream().anyMatch(option -> "criticRating".equals(option.key())),
+            "Plex did not expose the advertised critic rating sort.");
+        List<String> ascending = sortedFixtureLabels(provider, library, field, false);
+        List<String> descending = sortedFixtureLabels(provider, library, field, true);
+        List<String> sorted = new ArrayList<>(ascending);
+        sorted.sort(String.CASE_INSENSITIVE_ORDER);
+        require(ascending.equals(sorted), "Ascending order was applied only within pages.");
+        java.util.Collections.reverse(sorted);
+        require(descending.equals(sorted), "Descending order was applied only within pages.");
+    }
+
+    private static List<String> sortedFixtureLabels(DirectProvider provider, String library, String field,
+                                                     boolean descending) throws Exception {
+        List<String> titles = new ArrayList<>();
+        java.util.Set<String> ids = new java.util.HashSet<>();
+        int offset = 0;
+        for (int fetched = 0; offset >= 0 && fetched < 30; fetched++) {
+            var page = provider.browserSortedLibraryPage(library, false, "", offset, 7, field, descending);
+            for (var item : page.items) {
+                require(ids.add(item.optString("itemId")), "A sorted page returned a duplicate title.");
+                titles.add(item.optString("label"));
+            }
+            offset = page.next;
+        }
+        require(offset == -1 && titles.size() == 48, "Paging did not return the entire 48-title library.");
+        return titles;
+    }
+    private void verifyWatchedProfileRace(String kind) throws Exception {
+        require(fixturePort.matches("3847[0-9]"), "Use a fixture port.");
+        boolean plex = "plex".equals(kind);
+        String origin = "http://" + fixtureHost + ":" + fixturePort;
+        String episodeId = plex ? "200" : "000000000000000000000000000000c8";
+        String token = plex ? "fixture-plex-server" : "fixture-jellyfin-viewer-token";
+        String firstId = UUID.randomUUID().toString(), nextId = UUID.randomUUID().toString();
+        String user = plex ? "fixture-plex" : "0000000000000000000000000000005a";
+        var context = getTargetContext();
+        var provider = new DirectProvider(kind, origin, "First watched fixture", user, "watched-race-test", token, true);
+        var secondProvider = new DirectProvider(kind, origin, "Second watched fixture", user, "watched-race-test", token, true);
+        var first = new DirectGuide(context, firstId, provider);
+        var second = new DirectGuide(context, nextId, secondProvider);
+        var intent = new android.content.Intent(context, MainActivity.class).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+            .putExtra("jellycast.setup", true);
+        MainActivity host = (MainActivity)startActivitySync(intent);
+        var browser = MainActivity.class.getDeclaredField("mediaBrowser");
+        var direct = MainActivity.class.getDeclaredField("direct");
+        var edits = MediaBrowser.class.getDeclaredField("watchedEdits");
+        var mutate = MediaBrowser.class.getDeclaredMethod("setWatched", JSONObject.class, boolean.class);
+        for (var field : List.of(browser, direct, edits)) field.setAccessible(true);
+        mutate.setAccessible(true);
+        try (var firstCache = first.cache; var secondCache = second.cache) {
+            for (boolean desired : new boolean[]{true, false}) {
+                JSONObject episode = first.browserProgramme(episodeId);
+                int firstEvent = fixtureEvents(origin).length();
+                java.util.concurrent.atomic.AtomicReference<Object> old = new java.util.concurrent.atomic.AtomicReference<>();
+                runOnMainSync(() -> {
+                    host.connectBrowserAccount(first);
+                    try {
+                        old.set(browser.get(host));
+                        mutate.invoke(old.get(), episode, desired);
+                    } catch (ReflectiveOperationException error) { throw new AssertionError(error); }
+                });
+                boolean pending = false;
+                for (int sample = 0; sample < 100 && !pending; sample++) {
+                    JSONArray events = fixtureEvents(origin);
+                    for (int event = firstEvent; event < events.length(); event++)
+                        if (("watched-pending:" + kind + ":" + episodeId).equals(events.optString(event))) pending = true;
+                    if (!pending) Thread.sleep(25);
+                }
+                require(pending, "The fixture did not delay the watched mutation.");
+                runOnMainSync(() -> host.connectBrowserAccount(second));
+                awaitHandoffState(() -> {
+                    if (direct.get(host) != second) return false;
+                    Object current = browser.get(host);
+                    return current != old.get() &&
+                        ((android.util.LruCache<?, ?>)edits.get(old.get())).size() == 1 &&
+                        ((android.util.LruCache<?, ?>)edits.get(current)).size() == 0;
+                }, kind + " watched result did not stay within its original browser.");
+                require(first.browserProgramme(episodeId).optBoolean("watched") == desired &&
+                    "[]".equals(firstCache.value("browserHomeSnapshot", "missing")),
+                    kind + " watched mutation did not reach the provider and invalidate its old Home snapshot.");
+            }
+        } finally {
+            runOnMainSync(host::finish);
+            context.deleteDatabase("jellycast-direct-" + firstId + ".sqlite");
+            context.deleteDatabase("jellycast-direct-" + nextId + ".sqlite");
+        }
+    }
     private String verifyBrowserWatchedAndEntry() throws Exception {
         var context = getTargetContext();
         String connection = UUID.randomUUID().toString();
@@ -941,7 +1067,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
     }
 
     private String verifyPlaybackModeSwitches() throws Exception {
-        require(fixturePort.matches("3847[0-9]") && modeSwitchCycles <= 50, "Invalid playback stress test configuration.");
+        require(fixturePort.matches("3847[0-9]") && modeSwitchCycles <= 100, "Invalid playback stress test configuration.");
         var context = getTargetContext();
         String connection = UUID.randomUUID().toString();
         var provider = new DirectProvider("plex", "http://" + fixtureHost + ":" + fixturePort, "Mode switch fixture",
@@ -1005,7 +1131,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
                 awaitHandoffState(() -> returned[0] && player.get(host) == null && browser.get(host) == null,
                     "Leaving on-demand playback did not dispose its player and return to the browser.");
                 int cycle = i + 1;
-                if (cycle == 1 || cycle == 10 || cycle == 25 || cycle == modeSwitchCycles) {
+                if (cycle == 1 || cycle == 10 || cycle == 25 || cycle == 50 || cycle == 75 || cycle == modeSwitchCycles) {
                     var memory = new android.os.Debug.MemoryInfo();
                     android.os.Debug.getMemoryInfo(memory);
                     samples.append(String.format(java.util.Locale.ROOT, " cycle=%d pss_kib=%d java_heap_bytes=%d native_heap_bytes=%d",
@@ -1096,6 +1222,90 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             context.deleteDatabase("jellycast-direct-" + childId + ".sqlite");
         }
     }
+    private String benchmarkGuideScreen() throws Exception {
+        require(fixturePort.matches("3847[0-9]"), "Use a fixture port.");
+        var context = getTargetContext();
+        String id = UUID.randomUUID().toString();
+        var provider = new DirectProvider("plex", "http://" + fixtureHost + ":" + fixturePort, "Guide benchmark",
+            "fixture-guide-benchmark", "guide-screen-benchmark", "fixture-plex-server", true);
+        var seed = new DirectGuide(context, id, provider);
+        StringBuilder results = new StringBuilder();
+        try (var cache = seed.cache) {
+            seed.refresh(provider.libraries(), new DirectSchedule.Settings());
+            int extra = 0;
+            for (int size : new int[]{0, 14, 46}) {
+                while (extra < size) {
+                    seed.saveCustom(UUID.randomUUID().toString(), DirectProvider.json(
+                        "name", "Benchmark fixture " + extra++, "mode", "filter", "filmsOnly", true));
+                }
+                long[] samples = new long[10];
+                for (int sample = -2; sample < samples.length; sample++) {
+                    long persistedStarted = android.os.SystemClock.elapsedRealtimeNanos();
+                    var restored = new DirectGuide(context, id, provider);
+                    long persistedElapsed = android.os.SystemClock.elapsedRealtimeNanos() - persistedStarted;
+                    try (var restoredCache = restored.cache) {
+                        long elapsed = persistedElapsed + measureActionableGuide(restored);
+                        if (sample >= 0) samples[sample] = elapsed;
+                    }
+                }
+                java.util.Arrays.sort(samples);
+                results.append(String.format(java.util.Locale.ROOT,
+                    "channels=%d n=%d median_ms=%.3f p95_ms=%.3f max_ms=%.3f%n",
+                    seed.directory().length(), samples.length, (samples[4] + samples[5]) / 2e6,
+                    samples[9] / 1e6, samples[9] / 1e6));
+            }
+        } finally {
+            context.deleteDatabase("jellycast-direct-" + id + ".sqlite");
+        }
+        return results.toString();
+    }
+
+    private long measureActionableGuide(DirectGuide guide) throws Exception {
+        var context = getTargetContext();
+        var intent = new android.content.Intent(context, MainActivity.class)
+            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK).putExtra("jellycast.setup", true);
+        var host = (MainActivity)startActivitySync(intent);
+        var prefs = host.getPreferences(Context.MODE_PRIVATE);
+        String previous = prefs.getString("homeScreen", null);
+        require(prefs.edit().putString("homeScreen", "GUIDE").commit(), "Could not select guide startup.");
+        var pending = MainActivity.class.getDeclaredField("startupHomePending");
+        var guideScroll = MainActivity.class.getDeclaredField("guideScroll");
+        pending.setAccessible(true);
+        guideScroll.setAccessible(true);
+        var draw = new java.util.concurrent.CompletableFuture<Long>();
+        try {
+            runOnMainSync(() -> {
+                try {
+                    pending.setBoolean(host, true);
+                    var root = host.getWindow().getDecorView();
+                    long start = android.os.SystemClock.elapsedRealtimeNanos();
+                    root.getViewTreeObserver().addOnPreDrawListener(new android.view.ViewTreeObserver.OnPreDrawListener() {
+                        @Override public boolean onPreDraw() {
+                            try {
+                                var focus = host.getCurrentFocus();
+                                var scroll = (android.view.View)guideScroll.get(host);
+                                if (scroll != null && focus != null && focus.isShown() && focus.isClickable()) {
+                                    for (var parent = focus.getParent(); parent != null; parent = parent.getParent()) {
+                                        if (parent == scroll) {
+                                            root.getViewTreeObserver().removeOnPreDrawListener(this);
+                                            draw.complete(android.os.SystemClock.elapsedRealtimeNanos() - start);
+                                            break;
+                                        }
+                                    }
+                                }
+                            } catch (IllegalAccessException failure) { draw.completeExceptionally(failure); }
+                            return true;
+                        }
+                    });
+                    host.connectDirect(guide);
+                } catch (IllegalAccessException failure) { draw.completeExceptionally(failure); }
+            });
+            return draw.get(8, java.util.concurrent.TimeUnit.SECONDS);
+        } finally {
+            prefs.edit().putString("homeScreen", previous).commit();
+            runOnMainSync(host::finish);
+        }
+    }
     private String benchmarkCachedGuide() throws Exception {
         require(fixturePort.matches("3847[0-9]"), "Use a fixture port.");
         var context = getTargetContext();
@@ -1139,7 +1349,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
         var first = new DirectProvider("jellyfin", origin, "First fixture account",
             "0000000000000000000000000000005a", "profile-switch-test", "fixture-jellyfin-viewer-token", true);
         var second = new DirectProvider("jellyfin", origin, "Second fixture account",
-            "0000000000000000000000000000005b", "profile-switch-test", "fixture-jellyfin-viewer-token", true);
+            "0000000000000000000000000000005b", "profile-switch-test", "fixture-jellyfin-second-token", true);
         var initial = new DirectGuide(context, firstId, first);
         var target = new DirectGuide(context, secondId, second);
         initial.cache.set("account-switch-probe", "first");
@@ -1157,6 +1367,14 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             runOnMainSync(() -> host.connectBrowserAccount(initial));
             awaitHandoffState(() -> host.getWindow().getDecorView().findViewWithTag("media.account") != null,
                 "Media Browser account avatar is missing.");
+            var expired = new DirectProvider("jellyfin", origin, "Expired Jellyfin fixture", second.user,
+                "profile-switch-test", "fixture-jellyfin-expired-token", true);
+            try {
+                expired.verifyJellyfinProfile();
+                throw new AssertionError("An expired Jellyfin session was accepted.");
+            } catch (IllegalStateException expected) {
+                require(expected.getMessage().contains("expired"), "Credential expiry must request sign-in.");
+            }
             boolean[] selected = {false};
             runOnMainSync(() -> {
                 var menu = host.openBrowserAccounts(initial);
@@ -1458,7 +1676,8 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
         failure.setAccessible(true);
         try (var cache = guide.cache) {
             guide.refresh(provider.libraries(), new DirectSchedule.Settings());
-            JSONObject item = guide.browserProgramme("300");
+            String itemId = mpvNativeOnly ? "200" : "300";
+            JSONObject item = guide.browserProgramme(itemId);
             var error = new java.util.concurrent.atomic.AtomicReference<Exception>();
             runOnMainSync(() -> {
                 try {
@@ -1468,6 +1687,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
                 } catch (Exception problem) { error.set(problem); }
             });
             if (error.get() != null) throw error.get();
+            if (mpvNativeOnly) verifyNativeMpvControls(host, mpv);
             awaitHandoffState(() -> {
                 // The emulator may fail on its own before the injection is delivered.
                 if (mpv.get(host) instanceof MpvComparison view) {
@@ -1478,8 +1698,8 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             }, "The experimental mpv route did not open.");
             awaitHandoffState(() -> mpv.get(host) == null &&
                 player.get(host) instanceof androidx.media3.common.Player engine &&
-                engine.isPlaying() && engine.getCurrentPosition() >= 500 &&
-                programme.get(host) instanceof JSONObject playing && "300".equals(playing.optString("itemId")),
+                engine.isPlaying() && engine.getCurrentPosition() >= (mpvNativeOnly ? 14_000 : 500) &&
+                programme.get(host) instanceof JSONObject playing && itemId.equals(playing.optString("itemId")),
                 "Media3 did not resume the original title after mpv failure.");
         } finally {
             if (original instanceof Boolean enabled) preferences.edit().putBoolean("plexMpvPlayback", enabled).apply();
@@ -1489,6 +1709,30 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
         }
     }
 
+    private void verifyNativeMpvControls(MainActivity host, java.lang.reflect.Field mpv) throws Exception {
+        var dialog = MainActivity.class.getDeclaredField("mpvDialog");
+        dialog.setAccessible(true);
+        awaitHandoffState(() -> {
+            if (!(mpv.get(host) instanceof MpvComparison view) || view.fallbackPosition() < 1100 ||
+                    !(dialog.get(host) instanceof android.app.Dialog popup)) return false;
+            android.view.View skip = findLabel(popup.getWindow().getDecorView(), "Skip Intro");
+            return skip != null && skip.isShown();
+        }, "Native libmpv did not advance into the intro window.");
+        sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_DPAD_DOWN);
+        sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_DPAD_CENTER);
+        awaitHandoffState(() -> mpv.get(host) instanceof MpvComparison view && view.fallbackPosition() >= 5000,
+            "Native libmpv did not seek to the intro end.");
+        var active = (MpvComparison)mpv.get(host);
+        runOnMainSync(() -> active.seekTo(15_000));
+        awaitHandoffState(() -> active.fallbackPosition() >= 15_000, "Native libmpv did not seek forward.");
+        sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_MEDIA_PAUSE);
+        Thread.sleep(800);
+        long paused = active.fallbackPosition();
+        Thread.sleep(1100);
+        require(active.fallbackPosition() <= paused + 250, "Native libmpv did not stay paused.");
+        sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_MEDIA_PLAY);
+        awaitHandoffState(() -> active.fallbackPosition() >= paused + 700, "Native libmpv did not resume.");
+    }
     private void verifyAudioPlaybackFixture(boolean automatic) throws Exception {
         verifyAudioPlaybackFixture(automatic, BuildConfig.FFMPEG_AUDIO);
     }
