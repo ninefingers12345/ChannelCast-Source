@@ -15,6 +15,8 @@ import java.util.UUID;
 
 public final class GuideRefreshInstrumentation extends Instrumentation {
     private boolean establishedOutage;
+    private boolean missingPlexMedia;
+    private int recoveryCycles;
     private String fixturePort;
     private boolean memoryRecoveryOnly;
     private boolean browserTruncationOnly;
@@ -91,6 +93,8 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
         programmeHandoffOnly = "true".equals(arguments.getString("programmeHandoffOnly"));
         interruptedRecovery = "true".equals(arguments.getString("interruptedRecovery"));
         establishedOutage = "true".equals(arguments.getString("establishedOutage"));
+        missingPlexMedia = "true".equals(arguments.getString("missingPlexMedia"));
+        recoveryCycles = Integer.parseInt(arguments.getString("recoveryCycles", "1"));
         browserWatchedFixture = "true".equals(arguments.getString("browserWatchedFixture"));
         manualTakeover = "true".equals(arguments.getString("manualTakeover"));
         endpointRecoveryOnly = "true".equals(arguments.getString("endpointRecoveryOnly"));
@@ -195,6 +199,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             }
             if (providerSearchOnly) {
                 verifyProviderSearch();
+                verifySearchWorkerIsolation();
                 report.putString("stream", "Plex native search and Jellyfin native search pagination passed.");
                 finish(Activity.RESULT_OK, report);
                 return;
@@ -229,8 +234,26 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             }
             if (endpointRecoveryOnly) {
                 verifySettingsFocusBoundaries();
-                verifyEndpointOutage();
-                report.putString("stream", "Plex Live TV endpoint outage, backoff and automatic recovery passed.");
+                require(recoveryCycles >= 1 && recoveryCycles <= 10, "Use between one and ten recovery cycles.");
+                var samples = new StringBuilder();
+                for (int cycle = 1; cycle <= recoveryCycles; cycle++) {
+                    verifyEndpointOutage();
+                    waitForIdleSync();
+                    if (recoveryCycles == 1) continue;
+                    var snapshot = new android.os.Debug.MemoryInfo();
+                    android.os.Debug.getMemoryInfo(snapshot);
+                    Runtime heap = Runtime.getRuntime();
+                    String sample = "recovery_cycle=" + cycle + " pss_kib=" + snapshot.getTotalPss() +
+                        " java_used_bytes=" + (heap.totalMemory() - heap.freeMemory()) +
+                        " java_committed_bytes=" + heap.totalMemory() + " java_max_bytes=" + heap.maxMemory() +
+                        " native_heap_bytes=" + android.os.Debug.getNativeHeapAllocatedSize() +
+                        " gc_count=" + android.os.Debug.getRuntimeStat("art.gc.gc-count");
+                    samples.append('\n').append(sample);
+                    android.util.Log.i("ChannelCastEndurance", sample);
+                }
+                report.putString("stream", missingPlexMedia ?
+                    "Missing Plex media stayed isolated and an unaffected Live TV channel played." :
+                    "Plex Live TV endpoint outage, backoff and automatic recovery passed." + samples);
                 finish(Activity.RESULT_OK, report);
                 return;
             }
@@ -374,6 +397,9 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             JSONObject film = guide.browserProgramme(plex ? "300" : "0000000000000000000000000000012c");
             long[] sample = {-1, -1, 0};
             int[] counters = {0, 0};
+            int[] decoderCounts = new int[4];
+            var videoCounters = new androidx.media3.exoplayer.DecoderCounters[1];
+            String[] videoFormat = {""};
             boolean[] returned = {false};
             runOnMainSync(() -> {
                 try { sourceField.set(host, guide); originField.set(host, provider.origin); }
@@ -387,6 +413,13 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
                         if (!(playerField.get(host) instanceof androidx.media3.exoplayer.ExoPlayer player) || !player.isPlaying()) return;
                         require(!convertedField.getBoolean(host), kind + " unexpectedly transcoded.");
                         sample[0] = player.getCurrentPosition();
+                        var stats = player.getVideoDecoderCounters();
+                        if (stats != null) {
+                            stats.ensureUpdated();
+                            videoCounters[0] = stats;
+                            decoderCounts[0] = stats.renderedOutputBufferCount;
+                            decoderCounts[1] = stats.droppedBufferCount;
+                        }
                         player.addListener(new androidx.media3.common.Player.Listener() {
                             @Override public void onPlaybackStateChanged(int state) {
                                 if (state == androidx.media3.common.Player.STATE_BUFFERING) counters[0]++;
@@ -420,10 +453,21 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
                     }
                     sample[1] = player.getCurrentPosition();
                     sample[2] = android.os.SystemClock.elapsedRealtime() - started;
+                    var media3 = (androidx.media3.exoplayer.ExoPlayer) player;
+                    var stats = media3.getVideoDecoderCounters();
+                    if (stats != null && stats == videoCounters[0]) {
+                        stats.ensureUpdated();
+                        decoderCounts[2] = stats.renderedOutputBufferCount - decoderCounts[0];
+                        decoderCounts[3] = stats.droppedBufferCount - decoderCounts[1];
+                    }
+                    var format = media3.getVideoFormat();
+                    if (format != null) videoFormat[0] = format.sampleMimeType + " " + format.width + "x" +
+                        format.height + " reported_fps=" + format.frameRate;
                 } catch (IllegalAccessException error) { throw new AssertionError(error); }
             });
             require(!plex || !cadenceResult[0].isEmpty(), "Plex cadence decision missing for the rendered source.");
             require(sample[1] - sample[0] >= 27_000, kind + " direct playback advanced too slowly.");
+            require(decoderCounts[2] > 0, kind + " had no verified video output for the sampled decoder.");
             var viewField = MainActivity.class.getDeclaredField("playerView");
             viewField.setAccessible(true);
             runOnMainSync(() -> {
@@ -449,6 +493,8 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             });
             return kind + " direct playback: elapsed_ms=" + sample[2] + ", advance_ms=" + (sample[1] - sample[0]) +
                 ", rebuffers=" + counters[0] + ", reported_dropped_frames=" + counters[1] +
+                ", decoder_rendered=" + decoderCounts[2] + ", decoder_dropped=" + decoderCounts[3] +
+                ", video=" + videoFormat[0] +
                 (plex ? ", cadence=" + cadenceResult[0] : "");
         } finally {
             if (hadMatch) preferences.edit().putBoolean("browserMatchRefresh", originalMatch).apply();
@@ -2086,6 +2132,49 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             transport.dispatcher().executorService().shutdown();
         }
     }
+    private void verifySearchWorkerIsolation() throws Exception {
+        var intent = new android.content.Intent(getTargetContext(), MainActivity.class)
+            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK).putExtra("jellycast.setup", true);
+        var host = (MainActivity)startActivitySync(intent);
+        var busy = new java.util.concurrent.CountDownLatch(2);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        var delivered = new java.util.concurrent.CountDownLatch(1);
+        var sharedLaneDelivered = new java.util.concurrent.CountDownLatch(1);
+        var provider = new DirectProvider("jellyfin", "http://" + fixtureHost + ":" + fixturePort,
+            "Search fixture", "0000000000000000000000000000005a",
+            "search-worker-fixture", "fixture-jellyfin-viewer-token", true);
+        try {
+            runOnMainSync(() -> {
+                for (int i = 0; i < 2; i++) host.loadBrowserHome(() -> {
+                    busy.countDown();
+                    release.await();
+                    return null;
+                }, ignored -> {});
+            });
+            require(busy.await(6, java.util.concurrent.TimeUnit.SECONDS), "Home workers were not occupied.");
+            long started = android.os.SystemClock.elapsedRealtime();
+            var sharedLane = new java.util.concurrent.atomic.AtomicReference<java.util.concurrent.Future<?>>();
+            runOnMainSync(() -> {
+                sharedLane.set(host.loadBrowserHome(() -> provider.browserSearch("Action film", 0, 3),
+                    result -> sharedLaneDelivered.countDown()));
+                host.loadBrowserSearch(() -> provider.browserSearch("Action film", 0, 3), result -> {
+                    if (result instanceof DirectProvider.LibraryPage page && !page.items.isEmpty()) delivered.countDown();
+                });
+            });
+            require(delivered.await(6, java.util.concurrent.TimeUnit.SECONDS),
+                "Native search could not produce results while both Home workers were occupied.");
+            long searchMillis = android.os.SystemClock.elapsedRealtime() - started;
+            require(!sharedLaneDelivered.await(500, java.util.concurrent.TimeUnit.MILLISECONDS),
+                "The shared Home lane should still be waiting for its workers.");
+            sharedLane.get().cancel(true);
+            android.util.Log.i("ChannelCastEndurance", "search_dedicated_lane_ms=" + searchMillis +
+                " shared_lane_still_queued_after_ms=" + (android.os.SystemClock.elapsedRealtime() - started));
+        } finally {
+            release.countDown();
+            runOnMainSync(host::finish);
+        }
+    }
+
     private void verifyProviderSearch() throws Exception {
         require(fixturePort.matches("3847[0-9]"), "Use a loopback fixture port.");
         String origin = "http://" + fixtureHost + ":" + fixturePort;
@@ -2126,16 +2215,40 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
                 DirectProvider.json("name", "Recovery alternate", "mode", "filter", "filmsOnly", true));
             require(endpointStatus.matches("50[234]"), "Use HTTP 502, 503 or 504 for the endpoint fixture.");
             String fault = sessionTimeout ? "session-timeout" : interruptedRecovery ? "interrupt" : "persistent-" + endpointStatus;
-            setMediaFault(provider.origin, retryExhaustion || establishedOutage ? "" : fault);
+            if (missingPlexMedia) {
+                String unavailableChannel = UUID.randomUUID().toString();
+                guide.saveCustom(unavailableChannel, DirectProvider.json("name", "Missing fixture movie",
+                    "mode", "manual", "selected", new JSONArray().put("movie:300")));
+                guide.saveCustom(UUID.randomUUID().toString(), DirectProvider.json("name", "Second missing fixture movie",
+                    "mode", "manual", "selected", new JSONArray().put("movie:301")));
+                guide.saveCustom(UUID.randomUUID().toString(), DirectProvider.json("name", "Available fixture movie",
+                    "mode", "manual", "selected", new JSONArray().put("movie:302")));
+                JSONArray roster = guide.directory();
+                for (int i = 0; i < roster.length(); i++) {
+                    JSONObject candidate = roster.getJSONObject(i);
+                    if (unavailableChannel.equals(candidate.optString("id"))) station = candidate;
+                }
+                require(unavailableChannel.equals(station.optString("id")), "Could not create the missing fixture channel.");
+            }
+            setMediaFault(provider.origin, retryExhaustion || establishedOutage || missingPlexMedia ? "" : fault);
+            String missingParts = provider.origin + "/fixture-missing-plex-parts?parts=";
             try {
+                if (missingPlexMedia) configureFixture(missingParts + "300,301");
                 verifyStartupDestination(guide, station, MainActivity.HomeScreen.LAST_CHANNEL,
                     interruptedRecovery ? null : provider.origin);
-            } finally { setMediaFault(provider.origin, ""); }
+            } finally {
+                if (missingPlexMedia) configureFixture(missingParts);
+                setMediaFault(provider.origin, "");
+            }
         } finally { context.deleteDatabase("jellycast-direct-" + connection + ".sqlite"); }
     }
 
     private void setMediaFault(String origin, String fault) throws Exception {
-        var request = (java.net.HttpURLConnection) new java.net.URL(origin + "/fixture-media-fault?mode=" + fault).openConnection();
+        configureFixture(origin + "/fixture-media-fault?mode=" + fault);
+    }
+
+    private void configureFixture(String url) throws Exception {
+        var request = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
         request.setRequestMethod("POST");
         request.setConnectTimeout(4000);
         request.setReadTimeout(4000);
@@ -2211,6 +2324,10 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
                     host.connectDirect(guide);
                 } catch (ReflectiveOperationException error) { throw new AssertionError(error); }
             });
+            if (missingPlexMedia && failingOrigin != null) {
+                verifyMissingPlexMedia(host, guide, player);
+                return;
+            }
             if (failingOrigin != null) {
                 var health = MainActivity.class.getDeclaredField("endpointRecovery");
                 var skips = MainActivity.class.getDeclaredField("consecutiveSkips");
@@ -2325,6 +2442,46 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             restore.apply();
             runOnMainSync(host::finish);
         }
+    }
+
+    private void verifyMissingPlexMedia(MainActivity host, DirectGuide guide,
+            java.lang.reflect.Field player) throws Exception {
+        var programme = MainActivity.class.getDeclaredField("playingProgramme");
+        var channel = MainActivity.class.getDeclaredField("channelId");
+        var health = MainActivity.class.getDeclaredField("endpointRecovery");
+        var attempts = MainActivity.class.getDeclaredField("recoveryAttempts");
+        for (var field : new java.lang.reflect.Field[]{programme, channel, health, attempts}) field.setAccessible(true);
+        var tune = MainActivity.class.getDeclaredMethod("tuneChannel", JSONObject.class);
+        tune.setAccessible(true);
+        awaitHandoffState(() -> attempts.getInt(host) > 0, "The missing item did not trigger recovery.");
+        JSONArray roster = guide.directory();
+        JSONObject[] next = new JSONObject[2];
+        for (int i = 0; i < roster.length(); i++) {
+            JSONObject candidate = roster.getJSONObject(i);
+            switch (candidate.optString("name")) {
+                case "Second missing fixture movie" -> next[0] = candidate;
+                case "Available fixture movie" -> next[1] = candidate;
+            }
+        }
+        require(next[0] != null && next[1] != null, "The isolation fixture needs both additional channels.");
+        runOnMainSync(() -> {
+            try { tune.invoke(host, next[0]); }
+            catch (ReflectiveOperationException failure) { throw new AssertionError(failure); }
+        });
+        awaitHandoffState(() -> next[0].optString("id").equals(channel.get(host)) && attempts.getInt(host) > 0 &&
+            programme.get(host) instanceof JSONObject item && "301".equals(item.optString("itemId")) &&
+            ((java.util.Map<?, ?>)health.get(host)).isEmpty(),
+            "A second missing item was not recovered independently.");
+        JSONObject alternate = next[1];
+        runOnMainSync(() -> {
+            try { tune.invoke(host, alternate); }
+            catch (ReflectiveOperationException failure) { throw new AssertionError(failure); }
+        });
+        awaitHandoffState(() -> alternate.optString("id").equals(channel.get(host)) &&
+            player.get(host) instanceof androidx.media3.common.Player active && active.isPlaying() &&
+            programme.get(host) instanceof JSONObject item && "302".equals(item.optString("itemId")) &&
+            ((java.util.Map<?, ?>)health.get(host)).isEmpty(),
+            "A missing Plex item prevented playback on an unaffected channel.");
     }
 
     private void verifyMpvFallback() throws Exception {

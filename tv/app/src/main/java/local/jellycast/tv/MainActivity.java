@@ -57,6 +57,7 @@ public final class MainActivity extends Activity {
     private String lastPlayedProgramme;
     private final ExecutorService artworkNetwork = Executors.newSingleThreadExecutor();
     private final java.util.concurrent.ThreadPoolExecutor browserHomeNetwork = browserWorkers(2, 4);
+    private final java.util.concurrent.ThreadPoolExecutor browserSearchNetwork = browserWorkers(1, 2);
     private final java.util.concurrent.ThreadPoolExecutor browserArtworkNetwork = browserWorkers(2, 24);
     private final java.util.concurrent.ThreadPoolExecutor browserPortraitNetwork = browserWorkers(1, 8);
     private final java.util.concurrent.ThreadPoolExecutor browserBiographyNetwork = browserWorkers(1, 3);
@@ -530,9 +531,18 @@ public final class MainActivity extends Activity {
     }
 
     java.util.concurrent.Future<?> loadBrowserHome(Load action, Show display) {
+        return loadBrowserPage(browserHomeNetwork, action, display);
+    }
+
+    java.util.concurrent.Future<?> loadBrowserSearch(Load action, Show display) {
+        return loadBrowserPage(browserSearchNetwork, action, display);
+    }
+
+    private java.util.concurrent.Future<?> loadBrowserPage(java.util.concurrent.ThreadPoolExecutor executor,
+            Load action, Show display) {
         long generation = viewGeneration;
-        browserHomeNetwork.purge();
-        return browserHomeNetwork.submit(() -> {
+        executor.purge();
+        var task = new java.util.concurrent.FutureTask<Void>(() -> {
             if (generation != viewGeneration || Thread.currentThread().isInterrupted()) return;
             try {
                 Object result = action.run();
@@ -544,7 +554,17 @@ public final class MainActivity extends Activity {
                     if (!isFinishing() && generation == viewGeneration) message(connectionMessage(failure));
                 });
             }
-        });
+        }, null);
+        try { executor.execute(task); }
+        catch (java.util.concurrent.RejectedExecutionException busy) {
+            task.cancel(false);
+            progress.post(() -> {
+                if (isFinishing() || generation != viewGeneration) return;
+                if (executor == browserSearchNetwork) display.run(null);
+                else message("The Media Browser is busy. Try again.");
+            });
+        }
+        return task;
     }
 
     interface StartupWork { Object run(DirectProvider.Progress progress) throws Exception; }
@@ -8059,6 +8079,7 @@ public final class MainActivity extends Activity {
         detailsNetwork.shutdownNow();
         artworkNetwork.shutdownNow();
         browserHomeNetwork.shutdownNow();
+        browserSearchNetwork.shutdownNow();
         browserArtworkNetwork.shutdownNow();
         browserPortraitNetwork.shutdownNow();
         browserBiographyNetwork.shutdownNow();

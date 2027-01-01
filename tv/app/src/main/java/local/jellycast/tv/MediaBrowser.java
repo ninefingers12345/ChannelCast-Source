@@ -198,7 +198,7 @@ final class MediaBrowser {
             status.setText("Searching…");
             DirectProvider.PlaybackRequest connection = new DirectProvider.PlaybackRequest();
             searchConnection = connection;
-            searchRequest = activity.loadBrowserHome(() -> {
+            searchRequest = activity.loadBrowserSearch(() -> {
                 if (!connection.begin()) return null;
                 try { return catalogue.page.load(0); }
                 catch (Exception unavailable) { return null; }
@@ -607,10 +607,11 @@ final class MediaBrowser {
         else {
             FrameLayout loading = placeholders();
             long generation = pageGeneration;
-        homeRemoteTask = activity.loadBrowserHome(() -> {
+            homeRemoteTask = activity.loadBrowserHome(() -> {
                 try { return new JSONArray(source.cache.value("browserHomeSnapshot", "[]")); }
                 catch (Exception unavailable) { return new JSONArray(); }
             }, result -> {
+                if (generation != pageGeneration || !isHomePage()) return;
                 JSONArray cached = (JSONArray)result;
                 if (cached.length() > 0) {
                     loading.setVisibility(View.GONE);
@@ -2720,7 +2721,7 @@ final class MediaBrowser {
             }
         }
         PageAttachment attachment = new PageAttachment();
-        attachment.request = activity.loadBrowserHome(() -> {
+        attachment.request = activity.loadBrowserSearch(() -> {
             if (!connection.begin()) return null;
             try { return catalogue.page.load(offset); }
             catch (Exception unavailable) { return null; }

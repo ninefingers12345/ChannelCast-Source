@@ -130,6 +130,7 @@ const failAfterMs = Number(process.env.CHANNELCAST_FIXTURE_MEDIA_503_AFTER_MS ||
 let firstPlexMedia;
 let mediaFailureSent = false;
 let mediaFault = '';
+let missingPlexParts = new Set();
 const mediaSockets = new Set();
 const plexWatched = new Map();
 const jellyfinWatched = new Map();
@@ -139,6 +140,12 @@ const server = createServer(async (req,res) => {
     const url = new URL(req.url,'http://localhost');
     const json = (status,data) => res.writeHead(status, {'Content-Type':'application/json'}).end(JSON.stringify(data));
     if (url.pathname === '/events') return json(200,events);
+    if (url.pathname === '/fixture-missing-plex-parts' && req.method === 'POST') {
+        const parts = url.searchParams.get('parts') || '';
+        if (parts && !/^\d{1,12}(,\d{1,12}){0,19}$/.test(parts)) return json(400, {});
+        missingPlexParts = new Set(parts ? parts.split(',') : []);
+        return json(200, { count:missingPlexParts.size });
+    }
     if (url.pathname === '/fixture-media-fault' && req.method === 'POST') {
         const mode = url.searchParams.get('mode') ?? '';
         if (mode === 'close') {
@@ -644,6 +651,11 @@ const server = createServer(async (req,res) => {
     if (plex || /^\/Videos\/[a-f0-9]{32}\/stream$/.test(url.pathname)) {
         const content = alternateMedia && url.pathname.startsWith('/library/parts/301/') ? alternateMedia : media;
         events.push('media');
+        const part = /^\/library\/parts\/(\d+)\//.exec(url.pathname)?.[1];
+        if (part && missingPlexParts.has(part)) {
+            events.push('media-status:404:part:' + part);
+            return res.writeHead(404).end();
+        }
         const socket = req.socket;
         mediaSockets.add(socket);
         res.once('close', () => mediaSockets.delete(socket));
