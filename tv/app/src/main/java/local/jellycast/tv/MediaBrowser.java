@@ -271,6 +271,7 @@ final class MediaBrowser {
         shownFeature = null;
         if (heroRequest != null) heroRequest.cancel(true);
         lastContentFocus = null;
+        accountAvatar = null;
         if (libraryTabAnimation != null) libraryTabAnimation.cancel();
         currentLibraryTabs = null;
         libraryTabsVisible = true;
@@ -547,6 +548,7 @@ final class MediaBrowser {
     private ImageView heroArt, heroLogo;
     private FrameLayout heroVisual;
     private FrameLayout heroFrame;
+    private View accountAvatar;
     private Bitmap profilePhoto;
     private boolean profilePhotoLoaded;
     private java.util.concurrent.Future<?> heroRequest;
@@ -623,6 +625,7 @@ final class MediaBrowser {
     private void addAccountAvatar() {
         FrameLayout avatar = new FrameLayout(activity);
         avatar.setTag("media.account");
+        accountAvatar = avatar;
         avatar.setFocusable(true);
         String profileName = activity.browserProfileName(source);
         avatar.setContentDescription("Accounts · " + profileName);
@@ -645,6 +648,14 @@ final class MediaBrowser {
             avatar.setForeground(focused ? TvTheme.panel(activity, TvTheme.transparent(), mediaGold(), 26) : null);
         });
         avatar.setOnClickListener(view -> activity.openBrowserAccounts(source));
+        avatar.setOnKeyListener((view, key, event) -> {
+            if (event.getAction() != android.view.KeyEvent.ACTION_DOWN) return false;
+            return switch (key) {
+                case android.view.KeyEvent.KEYCODE_DPAD_DOWN -> focusActiveShelf() || sidebarTarget.requestFocus();
+                case android.view.KeyEvent.KEYCODE_DPAD_LEFT -> sidebarTarget.requestFocus();
+                default -> false;
+            };
+        });
         FrameLayout.LayoutParams bounds = new FrameLayout.LayoutParams(dp(48), dp(48), Gravity.TOP | Gravity.END);
         bounds.topMargin = dp(10);
         bounds.setMarginEnd(dp(24));
@@ -817,7 +828,7 @@ final class MediaBrowser {
         View target = column < 0 ? null : next.cards.get(column);
         boolean enterFeature = featureControl != null && old == null && index == 0;
         if (enterFeature) featureControl.requestFocus();
-        else if (target != null) target.requestFocus();
+        else if (target != null && !accountHasFocus()) target.requestFocus();
         if (old != null) old.view.setVisibility(View.INVISIBLE);
         if (firstLayout && target != null) {
             Integer x = shelfScroll.get(positionKey(next));
@@ -827,13 +838,17 @@ final class MediaBrowser {
                 reveal(target);
             });
         }
-        if (!enterFeature && target != null && !target.hasFocus()) target.post(() -> {
-            if (activeShelf == index && carousel.isAttachedToWindow() && !target.hasFocus()) target.requestFocus();
+        if (!enterFeature && target != null && !target.hasFocus() && !accountHasFocus()) target.post(() -> {
+            if (activeShelf == index && carousel != null && carousel.isAttachedToWindow() && !target.hasFocus() && !accountHasFocus()) target.requestFocus();
         });
         if (old != null) {
             animateShelf(next.view, direction);
             animateShelf(shelfHeading, direction);
         }
+    }
+
+    private boolean accountHasFocus() {
+        return accountAvatar != null && accountAvatar.hasFocus();
     }
 
     private void animateShelf(View view, int direction) {
@@ -936,6 +951,7 @@ final class MediaBrowser {
                     case android.view.KeyEvent.KEYCODE_DPAD_UP:
                         if (index == 0 && featureControl != null) return featureControl.requestFocus();
                         if (index == 0 && currentLibraryTab != null) return currentLibraryTab.requestFocus();
+                        if (index == 0 && accountAvatar != null) return accountAvatar.requestFocus();
                         activateShelf(index - 1, previous);
                         return true;
                     case android.view.KeyEvent.KEYCODE_DPAD_DOWN:
@@ -1285,8 +1301,10 @@ final class MediaBrowser {
             if (item.optInt("season", -1) >= 0) metadata.add(String.format(Locale.ROOT, "S%02d E%02d", item.optInt("season"), item.optInt("episode")));
             if (!episodeLanding && !item.optString("title").isEmpty()) metadata.add(item.optString("title"));
         }
+        boolean movie = "movie".equals(item.optString("mediaType")) || item.optString("key").startsWith("movie:");
+        long duration = item.optLong("durationMs");
+        if ((movie || heroEpisode != null) && duration >= 60_000) metadata.add(duration / 60_000 + " min");
         if (heroEpisode != null) {
-            if (item.optLong("durationMs") >= 60000) metadata.add(item.optLong("durationMs") / 60000 + " min");
             if (!item.optString("genres").isEmpty()) metadata.add(item.optString("genres"));
             if (!item.optString("format").isEmpty()) metadata.add(item.optString("format"));
         }

@@ -309,6 +309,7 @@ final class DirectGuide {
                         "year", item.optInt("year"), "added", item.optLong("added"), "artId", id, "tv", tv, "genre", item.optString("genres"),
                         "country", item.optString("country"), "studio", item.optString("studio"),
                         "rating", item.optString("rating"), "libraries", new JSONArray());
+                    if (!tv) indexed.put("durationMs", item.optLong("duration"));
                     seen.put(key, indexed);
                     items.add(indexed);
                 }

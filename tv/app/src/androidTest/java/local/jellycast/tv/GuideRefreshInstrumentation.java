@@ -1024,6 +1024,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
                 "Browser did not render a shelf from the fixture.");
             long cold = android.os.SystemClock.elapsedRealtime() - timings[1];
             if (betaLibraryValidation) {
+                verifyHomeAvatarAndMovieRuntime(host);
                 verifyBetaDiagnostics(context);
                 var select = MainActivity.SettingsPanels.class.getDeclaredMethod("select", int.class);
                 select.setAccessible(true);
@@ -3270,6 +3271,28 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
         capture("library-catalogue");
         runOnMainSync(host::onBackPressed);
         awaitLabel(host, "Recently Released Movies");
+    }
+
+    private void verifyHomeAvatarAndMovieRuntime(MainActivity host) throws Exception {
+        var root = host.getWindow().getDecorView();
+        var tile = new java.util.concurrent.atomic.AtomicReference<android.view.View>();
+        runOnMainSync(() -> tile.set(host.getCurrentFocus()));
+        require(tile.get() != null, "Home did not focus a poster.");
+        sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_DPAD_UP);
+        awaitHandoffState(() -> host.getCurrentFocus() == root.findViewWithTag("media.account"),
+            "Up from the first Home shelf did not focus the account avatar.");
+        sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_DPAD_DOWN);
+        awaitHandoffState(() -> host.getCurrentFocus() == tile.get(),
+            "Down from the account avatar did not restore the selected poster.");
+        var field = MainActivity.class.getDeclaredField("mediaBrowser");
+        var highlight = MediaBrowser.class.getDeclaredMethod("highlight", JSONObject.class, String.class);
+        field.setAccessible(true);
+        highlight.setAccessible(true);
+        var browser = field.get(host);
+        runOnMainSync(() -> invoke(highlight, browser,
+            DirectProvider.json("title", "Fixture film", "mediaType", "movie", "durationMs", 95L * 60_000), ""));
+        awaitHandoffState(() -> root.findViewWithTag("media.hero.meta") instanceof android.widget.TextView metadata &&
+            metadata.getText().toString().contains("95 min"), "Home hero did not show the movie runtime.");
     }
 
     private void verifyCarouselNavigation(MainActivity host, boolean plex) throws Exception {
