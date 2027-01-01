@@ -56,12 +56,15 @@ Synthetic playback fixture
         '-disposition:a:0', 'default', '-disposition:a:1', '0',
         '-metadata:s:s:0', 'language=eng', $Output)
     $externalSubtitles = [IO.Path]::ChangeExtension($Output, '.srt')
-    if (Test-Path -LiteralPath $externalSubtitles) { throw 'The external subtitle path already exists.' }
+    $profile = $Output + '.ffprobe.json'
+    if ((Test-Path -LiteralPath $externalSubtitles) -or (Test-Path -LiteralPath $profile)) { throw 'A fixture sidecar path already exists.' }
     & $ffmpeg @argsList
     if ($LASTEXITCODE -ne 0) { throw 'Fixture encoding failed.' }
     Copy-Item -LiteralPath $temporarySubtitles.FullName -Destination $externalSubtitles
-    & $ffprobe -v error -show_entries 'format=duration,size:stream=codec_type,codec_name,profile,width,height,avg_frame_rate,channels,sample_rate' -of json $Output
+    $description = & $ffprobe -v error -show_entries 'format=duration,size:stream=index,codec_type,codec_name,profile,width,height,avg_frame_rate,channels,sample_rate:stream_tags=language,title:stream_disposition=default,forced' -of json $Output
     if ($LASTEXITCODE -ne 0) { throw 'Fixture verification failed.' }
+    $description | Set-Content -LiteralPath $profile -Encoding utf8
+    $description
 } finally {
     Remove-Item -LiteralPath $temporarySubtitles.FullName
 }

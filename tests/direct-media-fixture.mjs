@@ -1,14 +1,65 @@
 import { createServer } from 'node:http';
-import { readFile } from 'node:fs/promises';
+import { createReadStream } from 'node:fs';
+import { open, readFile, stat } from 'node:fs/promises';
 import { once } from 'node:events';
-import { join } from 'node:path';
+import { extname, join } from 'node:path';
+
+async function loadFixtureMedia(file) {
+    const { size } = await stat(file);
+    if (!Number.isSafeInteger(size) || size <= 0) throw new Error('Invalid fixture media size.');
+    const type = extname(file).toLowerCase() === '.mkv' ? 'video/x-matroska' : 'video/mp4';
+    const bytes = size <= 32 * 1024 * 1024 ? await readFile(file) : null;
+    return { file, size, type, bytes };
+}
+
+function sendFixtureMedia(response, content, start, end) {
+    if (content.bytes) return response.end(content.bytes.subarray(start, end + 1));
+    const stream = createReadStream(content.file, { start, end });
+    response.once('close', () => stream.destroy());
+    stream.once('error', error => response.destroy(error));
+    return stream.pipe(response);
+}
+
+async function truncatedFixtureMedia(content, start, end) {
+    const length = Math.min(4096, end - start + 1);
+    if (content.bytes) return content.bytes.subarray(start, start + length);
+    const source = await open(content.file, 'r');
+    try {
+        const bytes = Buffer.alloc(length);
+        const { bytesRead } = await source.read(bytes, 0, length, start);
+        return bytes.subarray(0, bytesRead);
+    } finally {
+        await source.close();
+    }
+}
 
 const port = Number(process.env.JELLYCAST_DIRECT_FIXTURE_PORT ?? 38476);
-const media = await readFile(process.argv[2] ?? 'builds/epg-back-long.mp4');
+const media = await loadFixtureMedia(process.argv[2] ?? 'builds/epg-back-long.mp4');
 const alternateMedia = process.env.CHANNELCAST_FIXTURE_ALT_MEDIA
-    ? await readFile(process.env.CHANNELCAST_FIXTURE_ALT_MEDIA) : null;
+    ? await loadFixtureMedia(process.env.CHANNELCAST_FIXTURE_ALT_MEDIA) : null;
 const audioHls = process.env.CHANCAST_AUDIO_HLS_FIXTURE;
-const durationOverride = Number(process.env.CHANCAST_FIXTURE_MEDIA_DURATION_MS || 0);
+const qualityProfile = process.env.CHANNELCAST_FIXTURE_MEDIA_PROFILE
+    ? JSON.parse(await readFile(process.env.CHANNELCAST_FIXTURE_MEDIA_PROFILE, 'utf8')) : null;
+const qualityStreams = qualityProfile
+    ? (qualityProfile.streams ?? []).filter(stream => ['video','audio','subtitle'].includes(stream.codec_type)) : null;
+const qualityVideo = qualityStreams?.find(stream => stream.codec_type === 'video');
+if (qualityProfile && !qualityVideo?.codec_name) throw new Error('Missing video stream in fixture profile.');
+const profileDurationMs = qualityProfile ? Math.round(1000 * Number(qualityProfile.format?.duration)) : 0;
+const durationOverride = Number(process.env.CHANCAST_FIXTURE_MEDIA_DURATION_MS || profileDurationMs);
+const qualityContainer = media.type === 'video/x-matroska' ? 'mkv' : 'mp4';
+const streamTypes = { video:1, audio:2, subtitle:3 };
+const plexQualityStreams = qualityStreams?.map(stream => ({
+    streamType:streamTypes[stream.codec_type], id:10 + stream.index,
+    codec:stream.codec_name === 'dts' ? 'dca' : stream.codec_name, channels:stream.channels,
+    languageCode:stream.tags?.language, title:stream.tags?.title, selected:stream.disposition?.default,
+    forced:stream.disposition?.forced,
+}));
+const jellyfinQualityStreams = qualityStreams?.map(stream => ({
+    Type:{ video:'Video', audio:'Audio', subtitle:'Subtitle' }[stream.codec_type], Index:stream.index,
+    Codec:stream.codec_name, Language:stream.tags?.language, DisplayTitle:stream.tags?.title,
+    Channels:stream.channels, SampleRate:Number(stream.sample_rate) || undefined,
+    Width:stream.width, Height:stream.height, IsDefault:stream.disposition?.default === 1, IsForced:stream.disposition?.forced === 1,
+}));
 if (!Number.isSafeInteger(durationOverride) || durationOverride < 0) throw new Error("Invalid fixture media duration.");
 const poster = process.env.JELLYCAST_FIXTURE_POSTER ? await readFile(process.env.JELLYCAST_FIXTURE_POSTER) : null;
 const episodeStill = process.env.JELLYCAST_FIXTURE_EPISODE_STILL
@@ -330,7 +381,9 @@ const server = createServer(async (req,res) => {
                 Image:logo ? [{type:'clearLogo',url:'/library/metadata/'+row.ratingKey+'/clearLogo/1'}] : [],
                 art:item.Type === 'Movie' && movieBackdrop ? '/library/metadata/'+row.ratingKey+'/art/1' :
                     item.Type === 'Series' && seriesBackdrop ? '/library/metadata/'+row.ratingKey+'/art/1' : undefined,
-                Media:[{videoCodec:'h264', Part:[{key:'/library/parts/'+plexId(item.Id)+'/1/sample.mp4', Stream:[
+                Media:[{videoCodec:qualityVideo?.codec_name ?? 'h264', container:qualityProfile ? qualityContainer : undefined,
+                    width:qualityVideo?.width, height:qualityVideo?.height,
+                    Part:[{key:'/library/parts/'+plexId(item.Id)+'/1/sample.'+qualityContainer, Stream:plexQualityStreams ?? [
                     {streamType:1, id:10, codec:'h264'},
                     {streamType:2, id:11, codec:'dca', languageCode:'eng', channels:6, selected:1},
                     {streamType:2, id:14, codec:'dca', languageCode:'eng', channels:6, title:'Commentary'},
@@ -548,19 +601,20 @@ const server = createServer(async (req,res) => {
         let item=[...series,...episodes,...movies].find(row=>row.Id===match[1]);
         if (!item) return json(404,{});
         if (!match[2]) return json(200,{...item,UserData:{Played:jellyfinWatched.get(item.Id) === true},Overview:'Synthetic fixture programme for the standalone guide.',People:[fixturePerson,fixtureDirector],
-            MediaStreams:[{Type:'Audio', Index:1, Language:'eng'}, {Type:'Subtitle', Index:2, Language:'eng'}],
+            MediaStreams:jellyfinQualityStreams ?? [{Type:'Audio', Index:1, Language:'eng'}, {Type:'Subtitle', Index:2, Language:'eng'}],
             BackdropImageTags: item.Type === 'Movie' && movieBackdrop ? ['fixture-movie'] :
                 item.Type === 'Series' && seriesBackdrop ? ['fixture-series'] : []});
         events.push('playback-info');
         let payload = '';
         for await (const chunk of req) payload += chunk;
         const options = payload ? JSON.parse(payload) : {};
-        const streams = [
+        const streams = jellyfinQualityStreams ?? [
             {Type:'Video', Index:0, Codec:'h264'},
             {Type:'Audio', Index:1, Codec:'dts', Language:'eng', Channels:6},
             {Type:'Audio', Index:2, Codec:'aac', Language:'fra', Channels:2},
         ];
-        const row = {Id:item.Id, SupportsDirectPlay:true, Protocol:'File', MediaStreams:streams};
+        const row = {Id:item.Id, SupportsDirectPlay:true, Protocol:'File', MediaStreams:streams,
+            Container:qualityProfile ? qualityContainer : undefined};
         if (options.MediaSourceId === item.Id && options.AudioStreamIndex === 1 &&
             options.AllowVideoStreamCopy === true && options.AllowAudioStreamCopy === false) {
             const video = item.Id === id(301) ? 'h264' : 'copy';
@@ -597,23 +651,25 @@ const server = createServer(async (req,res) => {
             res.once('close', () => clearTimeout(timeout));
             return;
         }
-        if (mediaFault === 'interrupt') {
-            mediaFault = '';
-            const start = Number(range?.[1] ?? 0);
-            if (start >= content.length) return res.writeHead(416, {'Content-Range':'bytes */' + content.length}).end();
-            const end = Math.min(Number(range?.[2] || content.length - 1), content.length - 1);
-            if (end < start) return res.writeHead(416, {'Content-Range':'bytes */' + content.length}).end();
-            const headers = {'Content-Type':'video/mp4', 'Content-Length':end - start + 1};
-            if (range) headers['Content-Range'] = 'bytes ' + start + '-' + end + '/' + content.length;
-            res.writeHead(range ? 206 : 200, headers);
-            res.write(content.subarray(start, Math.min(start + 4096, end + 1)), () => socket.destroy());
-            return;
+        const interrupted = mediaFault === 'interrupt';
+        if (interrupted) mediaFault = '';
+        const start = Number(range?.[1] ?? 0);
+        const end = Math.min(Number(range?.[2] || content.size - 1), content.size - 1);
+        if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start > end) {
+            return res.writeHead(416, {'Content-Range':'bytes */' + content.size}).end();
         }
-        if (!range) return res.writeHead(200,{'Content-Type':'video/mp4','Accept-Ranges':'bytes','Content-Length':content.length}).end(content);
-        const start=Number(range[1]), end=Math.min(range[2] ? Number(range[2]) : content.length-1,content.length-1);
-        if (start>end) return res.writeHead(416,{'Content-Range':'bytes */'+content.length}).end();
-        return res.writeHead(206,{'Content-Type':'video/mp4','Accept-Ranges':'bytes',
-            'Content-Range':'bytes '+start+'-'+end+'/'+content.length,'Content-Length':end-start+1}).end(content.subarray(start,end+1));
+        const headers = {
+            'Content-Type':content.type, 'Accept-Ranges':'bytes', 'Content-Length':end - start + 1,
+        };
+        if (range) headers['Content-Range'] = 'bytes ' + start + '-' + end + '/' + content.size;
+        if (interrupted) {
+            const head = await truncatedFixtureMedia(content, start, end);
+            res.writeHead(range ? 206 : 200, headers);
+            return res.write(head, () => socket.destroy());
+        }
+        res.writeHead(range ? 206 : 200, headers);
+        if (req.method === 'HEAD') return res.end();
+        return sendFixtureMedia(res, content, start, end);
     }
     if (url.pathname.startsWith('/Sessions/')) {
         for await (const chunk of req) { /* Drain playback telemetry. */ }

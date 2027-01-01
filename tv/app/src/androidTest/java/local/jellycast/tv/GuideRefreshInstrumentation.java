@@ -40,6 +40,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
     private boolean liveControls, liveGeometry;
     private int onDemandEnduranceMinutes;
     private boolean enduranceReference, enduranceMpv, referenceSoftware, referenceWithoutSurfaceRate;
+    private String enduranceProvider;
     private boolean diagnosticsOnly;
     private boolean skipIntroOnly;
     private boolean plexWatchlistPageOnly;
@@ -59,6 +60,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
         guideScreenBenchmark = "true".equals(arguments.getString("guideScreenBenchmark"));
         plexHomeOnly = "true".equals(arguments.getString("plexHomeOnly"));
         enduranceReference = "true".equals(arguments.getString("enduranceReference"));
+        enduranceProvider = arguments.getString("enduranceProvider", "plex");
         enduranceMpv = "true".equals(arguments.getString("enduranceMpv"));
         referenceSoftware = "true".equals(arguments.getString("referenceSoftware"));
         referenceWithoutSurfaceRate = "true".equals(arguments.getString("referenceWithoutSurfaceRate"));
@@ -1245,8 +1247,8 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
     }
 
     private String verifyMpvEndurance() throws Exception {
-        require(!enduranceReference && onDemandEnduranceMinutes <= 240 &&
-            fixturePort.matches("384(?:7[0-9]|80)"), "Invalid native endurance fixture settings.");
+        require(!enduranceReference && "plex".equals(enduranceProvider) && onDemandEnduranceMinutes <= 240 &&
+            fixturePort.matches("384(?:7[0-9]|80|82)"), "Invalid native endurance fixture settings.");
         var context = getTargetContext();
         String connection = UUID.randomUUID().toString();
         var provider = new DirectProvider("plex", "http://" + fixtureHost + ":" + fixturePort, "Endurance fixture",
@@ -1297,11 +1299,14 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
     }
 
     private String verifyOnDemandEndurance() throws Exception {
-        require(onDemandEnduranceMinutes <= 240 && fixturePort.matches("384(?:7[0-9]|80)"), "Invalid endurance fixture settings.");
+        require(onDemandEnduranceMinutes <= 240 && fixturePort.matches("384(?:7[0-9]|80|82)"), "Invalid endurance fixture settings.");
         var context = getTargetContext();
         String connection = UUID.randomUUID().toString();
-        var provider = new DirectProvider("plex", "http://" + fixtureHost + ":" + fixturePort, "Endurance fixture",
-            "fixture-endurance", "endurance-test", "fixture-plex-server", true);
+        boolean plex = "plex".equals(enduranceProvider);
+        require(plex || "jellyfin".equals(enduranceProvider) && !enduranceReference, "Invalid endurance provider.");
+        var provider = new DirectProvider(enduranceProvider, "http://" + fixtureHost + ":" + fixturePort, "Endurance fixture",
+            plex ? "fixture-endurance" : "0000000000000000000000000000005a", "endurance-test",
+            plex ? "fixture-plex-server" : "fixture-jellyfin-viewer-token", true);
         var guide = new DirectGuide(context, connection, provider);
         var intent = new android.content.Intent(context, MainActivity.class)
             .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK).putExtra("jellycast.setup", true);
@@ -1310,15 +1315,18 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
         Runnable restorePlayback = prepareQualityFixturePlayback(pref, false);
         var player = MainActivity.class.getDeclaredField("player");
         player.setAccessible(true);
+        var converted = MainActivity.class.getDeclaredField("playingConverted");
+        converted.setAccessible(true);
         var trace = new StringBuilder();
         long[] buffering = {0, 0, -1};
         int[] dropped = {0};
         long[] lastPosition = {0};
+        long[] initialPosition = {0};
         boolean[] replaced = {false};
         var reference = new androidx.media3.exoplayer.ExoPlayer[1];
         String[] referenceDecoder = {"unobserved"};
         try (var cache = guide.cache) {
-            JSONObject film = guide.browserProgramme("300");
+            JSONObject film = guide.browserProgramme(plex ? "300" : "0000000000000000000000000000012c");
             long duration = onDemandEnduranceMinutes * 60_000L;
             require(film.optLong("durationMs") > duration + 10_000, "The endurance file must outlast the elapsed test.");
             runOnMainSync(() -> {
@@ -1362,6 +1370,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             int[] initial = new int[4];
             var counters = new androidx.media3.exoplayer.DecoderCounters[1];
             runOnMainSync(() -> {
+                initialPosition[0] = engine.getCurrentPosition();
                 counters[0] = engine.getVideoDecoderCounters();
                 if (counters[0] != null) {
                     counters[0].ensureUpdated();
@@ -1387,13 +1396,14 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
                     }
                 });
             });
+            require(counters[0] != null, "The player did not provide video decoder counters.");
             long started = android.os.SystemClock.elapsedRealtime();
             while (true) {
                 long elapsed = android.os.SystemClock.elapsedRealtime() - started;
                 boolean sample = elapsed >= duration || trace.isEmpty() || elapsed / 60_000 > (elapsed - 5000) / 60_000;
                 runOnMainSync(() -> {
                     try {
-                        replaced[0] = (!enduranceReference && player.get(host) != engine) ||
+                        replaced[0] = (!enduranceReference && (player.get(host) != engine || converted.getBoolean(host))) ||
                             engine.getPlayerError() != null || engine.getVideoDecoderCounters() != counters[0];
                     }
                     catch (IllegalAccessException error) { throw new IllegalStateException(error); }
@@ -1422,16 +1432,16 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
                         android.util.Log.i("ChannelCastEndurance", line);
                     }
                 });
-                require(!replaced[0], "Playback failed or replaced its engine during endurance. " + trace);
+                require(!replaced[0], "Playback failed, transcoded or replaced its video decoder during endurance. " + trace);
                 if (elapsed >= duration) break;
                 Thread.sleep(Math.min(5000L, duration - elapsed));
             }
-            require(lastPosition[0] >= duration - 15_000L, "Media position fell more than 15 seconds behind real time. " + trace);
+            require(lastPosition[0] - initialPosition[0] >= duration - 15_000L, "Media position fell more than 15 seconds behind real time. " + trace);
             String label = enduranceReference ? "Minimal Media3 reference decoder=" + referenceDecoder[0] +
                 " software_only=" + referenceSoftware + " surface_rate_vote_disabled=" + referenceWithoutSurfaceRate :
                 "ChannelCast on-demand Media3";
             return label +
-                " Plex fixture completed minutes=" + onDemandEnduranceMinutes + "\n" + trace;
+                " " + enduranceProvider + " fixture completed minutes=" + onDemandEnduranceMinutes + "\n" + trace;
         } finally {
             restorePlayback.run();
             runOnMainSync(() -> {
