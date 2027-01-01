@@ -14,6 +14,7 @@ import java.util.Map;
 import java.util.UUID;
 
 public final class GuideRefreshInstrumentation extends Instrumentation {
+    private boolean establishedOutage;
     private String fixturePort;
     private boolean memoryRecoveryOnly;
     private boolean browserTruncationOnly;
@@ -89,6 +90,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
         startupOnly = "true".equals(arguments.getString("startupOnly"));
         programmeHandoffOnly = "true".equals(arguments.getString("programmeHandoffOnly"));
         interruptedRecovery = "true".equals(arguments.getString("interruptedRecovery"));
+        establishedOutage = "true".equals(arguments.getString("establishedOutage"));
         browserWatchedFixture = "true".equals(arguments.getString("browserWatchedFixture"));
         manualTakeover = "true".equals(arguments.getString("manualTakeover"));
         endpointRecoveryOnly = "true".equals(arguments.getString("endpointRecoveryOnly"));
@@ -2124,7 +2126,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
                 DirectProvider.json("name", "Recovery alternate", "mode", "filter", "filmsOnly", true));
             require(endpointStatus.matches("50[234]"), "Use HTTP 502, 503 or 504 for the endpoint fixture.");
             String fault = sessionTimeout ? "session-timeout" : interruptedRecovery ? "interrupt" : "persistent-" + endpointStatus;
-            setMediaFault(provider.origin, retryExhaustion ? "" : fault);
+            setMediaFault(provider.origin, retryExhaustion || establishedOutage ? "" : fault);
             try {
                 verifyStartupDestination(guide, station, MainActivity.HomeScreen.LAST_CHANNEL,
                     interruptedRecovery ? null : provider.origin);
@@ -2181,6 +2183,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
         var preferences = host.getPreferences(Context.MODE_PRIVATE);
         String original = preferences.getString("homeScreen", null);
         Object originalEngine = preferences.getAll().get("plexMpvPlayback");
+        Object originalPrefetch = preferences.getAll().get("livePlexPrefetch");
         var startup = MainActivity.class.getDeclaredField("startupHomePending");
         var whatsOn = MainActivity.class.getDeclaredField("whatsOnPage");
         var guideScroll = MainActivity.class.getDeclaredField("guideScroll");
@@ -2192,6 +2195,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             var seedPreferences = preferences.edit().putString("homeScreen", choice.name());
             if (choice == MainActivity.HomeScreen.LAST_CHANNEL && failingOrigin == null)
                 seedPreferences.putBoolean("plexMpvPlayback", true);
+            if (establishedOutage) seedPreferences.putBoolean("livePlexPrefetch", false);
             require(seedPreferences.commit(), "Could not save startup preferences.");
             runOnMainSync(() -> {
                 try {
@@ -2226,6 +2230,18 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
                         catch (ReflectiveOperationException failure) { throw new AssertionError(failure); }
                     });
                 } else expectedChannel = station;
+                if (establishedOutage) {
+                    awaitHandoffState(() -> player.get(host) instanceof androidx.media3.common.Player active &&
+                        active.isPlaying() && active.isCurrentMediaItemSeekable(),
+                        "Live TV did not establish a seekable stream before the outage.");
+                    setMediaFault(failingOrigin, "persistent-" + endpointStatus);
+                    runOnMainSync(() -> {
+                        try {
+                            var active = (androidx.media3.common.Player)player.get(host);
+                            active.seekTo(Math.min(active.getDuration() - 1, active.getBufferedPosition() + 3_600_000));
+                        } catch (IllegalAccessException failure) { throw new IllegalStateException(failure); }
+                    });
+                }
                 boolean[] unhealthy = {false};
                 for (int i = 0; i < (sessionTimeout ? 260 : 100) && !unhealthy[0]; i++) {
                     runOnMainSync(() -> {
@@ -2304,6 +2320,8 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             var restore = preferences.edit().putString("homeScreen", original);
             if (originalEngine instanceof Boolean enabled) restore.putBoolean("plexMpvPlayback", enabled);
             else restore.remove("plexMpvPlayback");
+            if (originalPrefetch instanceof Boolean enabled) restore.putBoolean("livePlexPrefetch", enabled);
+            else restore.remove("livePlexPrefetch");
             restore.apply();
             runOnMainSync(host::finish);
         }
