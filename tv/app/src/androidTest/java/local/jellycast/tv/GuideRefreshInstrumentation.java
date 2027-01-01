@@ -41,7 +41,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
     private int onDemandEnduranceMinutes;
     private boolean enduranceReference, enduranceMpv, referenceSoftware, referenceWithoutSurfaceRate;
     private String enduranceProvider, enduranceAudioLanguage;
-    private boolean enduranceAudioOnly;
+    private boolean enduranceAudioOnly, referenceChannelCastBuffer;
     private boolean diagnosticsOnly;
     private boolean skipIntroOnly;
     private boolean plexWatchlistPageOnly;
@@ -64,6 +64,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
         enduranceProvider = arguments.getString("enduranceProvider", "plex");
         enduranceAudioLanguage = arguments.getString("enduranceAudioLanguage", "");
         enduranceAudioOnly = "true".equals(arguments.getString("enduranceAudioOnly"));
+        referenceChannelCastBuffer = "true".equals(arguments.getString("referenceChannelCastBuffer"));
         enduranceMpv = "true".equals(arguments.getString("enduranceMpv"));
         referenceSoftware = "true".equals(arguments.getString("referenceSoftware"));
         referenceWithoutSurfaceRate = "true".equals(arguments.getString("referenceWithoutSurfaceRate"));
@@ -1352,7 +1353,15 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
                             .getDecoderInfos(mime, secure, tunnelling).stream()
                             .filter(decoder -> mime == null || !mime.startsWith("video/") || decoder.softwareOnly)
                             .collect(java.util.stream.Collectors.toList()));
-                    reference[0] = new androidx.media3.exoplayer.ExoPlayer.Builder(host, renderers).build();
+                    var builder = new androidx.media3.exoplayer.ExoPlayer.Builder(host, renderers);
+                    if (referenceChannelCastBuffer) {
+                        var memory = host.getSystemService(android.app.ActivityManager.class);
+                        int bufferMiB = memory != null && (memory.isLowRamDevice() || memory.getMemoryClass() <= 128) ? 24 : 48;
+                        builder.setLoadControl(new androidx.media3.exoplayer.DefaultLoadControl.Builder()
+                            .setTargetBufferBytes(bufferMiB * 1024 * 1024)
+                            .setPrioritizeTimeOverSizeThresholds(false).setBackBuffer(5000, false).build());
+                    }
+                    reference[0] = builder.build();
                     if (referenceWithoutSurfaceRate) reference[0].setVideoChangeFrameRateStrategy(
                         androidx.media3.common.C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF);
                     reference[0].addAnalyticsListener(new androidx.media3.exoplayer.analytics.AnalyticsListener() {
@@ -1462,7 +1471,8 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             }
             require(lastPosition[0] - initialPosition[0] >= duration - 15_000L, "Media position fell more than 15 seconds behind real time. " + trace);
             String label = enduranceReference ? "Minimal Media3 reference decoder=" + referenceDecoder[0] +
-                " software_only=" + referenceSoftware + " surface_rate_vote_disabled=" + referenceWithoutSurfaceRate :
+                " software_only=" + referenceSoftware + " surface_rate_vote_disabled=" + referenceWithoutSurfaceRate +
+                " channelcast_buffer=" + referenceChannelCastBuffer :
                 "ChannelCast on-demand Media3 route=" + (enduranceAudioOnly ? "audio-only" : "original");
             return label +
                 " " + enduranceProvider + " fixture completed minutes=" + onDemandEnduranceMinutes + "\n" + trace;
