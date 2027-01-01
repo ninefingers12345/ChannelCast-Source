@@ -181,7 +181,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             }
             if (accountSwitchOnly) {
                 verifyBrowserAccountSwitch();
-                report.putString("stream", "Media Browser avatar switched to a distinct saved Jellyfin connection and isolated its cache.");
+                report.putString("stream", "Hero account button switched saved Jellyfin users, confirmed sign-out, and exposed Plex Home switching.");
                 finish(Activity.RESULT_OK, report);
                 return;
             }
@@ -1891,24 +1891,35 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             } catch (IllegalStateException expected) {
                 require(expected.getMessage().contains("expired"), "Credential expiry must request sign-in.");
             }
-            boolean[] selected = {false};
-            runOnMainSync(() -> {
-                var menu = host.openBrowserAccounts(initial);
-                if (menu == null || !menu.isShowing()) return;
-                var list = menu.getListView();
-                for (int row = 0; row < list.getCount(); row++) {
-                    if (!label.equals(list.getItemAtPosition(row))) continue;
-                    selected[0] = list.performItemClick(list.getChildAt(row), row, list.getItemIdAtPosition(row));
-                    break;
-                }
-            });
-            require(selected[0], "Saved account could not be selected.");
+            openHeroAccountMenu(host);
+            selectAccountMenuRow(label);
             awaitHandoffState(() -> direct.get(host) instanceof DirectGuide active && secondId.equals(active.connection) &&
                 host.getWindow().getDecorView().findViewWithTag("media.account") != null,
                 "Switching accounts did not reopen Media Browser.");
             DirectGuide active = (DirectGuide)direct.get(host);
             require(second.user.equals(active.provider.user) && "second".equals(active.cache.value("account-switch-probe", "")) &&
                 "first".equals(cache.value("account-switch-probe", "")), "The two saved accounts must have independent caches.");
+            openHeroAccountMenu(host);
+            selectAccountMenuRow("Sign out");
+            awaitHandoffState(() -> focusedAccountLabel("Sign out of Second fixture account?") != null,
+                "Sign out did not ask for confirmation.");
+            runOnMainSync(() -> {
+                var title = focusedAccountLabel("Sign out of Second fixture account?");
+                if (title != null) title.getRootView().findViewById(android.R.id.button1).performClick();
+            });
+            awaitHandoffState(() -> direct.get(host) == null, "Confirmed sign-out did not close the connection.");
+            require(!session.hasStoredLogin(), "Confirmed sign-out retained the selected account credentials.");
+
+            var plex = new DirectProvider("plex", origin, "Plex account fixture", "fixture-plex",
+                "profile-switch-test", "fixture-plex-server", true);
+            var plexGuide = new DirectGuide(context, firstId, plex);
+            try (var plexCache = plexGuide.cache) {
+                runOnMainSync(() -> host.connectBrowserAccount(plexGuide));
+                openHeroAccountMenu(host);
+                awaitHandoffState(() -> focusedAccountLabel("Switch Plex Home profile") != null &&
+                    focusedAccountLabel("Sign out") != null, "The Plex hero menu did not offer profile switching and sign-out.");
+                sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK);
+            }
         } finally {
             runOnMainSync(host::finish);
             session.clear();
@@ -1917,6 +1928,42 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             context.deleteDatabase("jellycast-direct-" + secondId + ".sqlite");
         }
     }
+    private void openHeroAccountMenu(MainActivity host) throws Exception {
+        awaitHandoffState(() -> host.getWindow().getDecorView().findViewWithTag("media.account") != null,
+            "Media Browser account avatar is missing.");
+        runOnMainSync(() -> host.getWindow().getDecorView().findViewWithTag("media.account").requestFocus());
+        sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_DPAD_CENTER);
+        awaitHandoffState(() -> focusedAccountLabel("Sign out") != null, "The hero account button did not open account options.");
+    }
+
+    private android.view.View focusedAccountLabel(String label) {
+        if (android.os.Build.VERSION.SDK_INT < 29) return null;
+        for (var window : android.view.inspector.WindowInspector.getGlobalWindowViews()) {
+            if (window.hasWindowFocus()) {
+                var match = findLabel(window, label);
+                if (match != null) return match;
+            }
+        }
+        return null;
+    }
+
+    private void selectAccountMenuRow(String label) throws Exception {
+        awaitHandoffState(() -> focusedAccountLabel(label) != null, "Missing account option " + label);
+        boolean[] selected = {false};
+        runOnMainSync(() -> {
+            var child = focusedAccountLabel(label);
+            while (child != null && child.getParent() instanceof android.view.View parent) {
+                if (parent instanceof android.widget.ListView list) {
+                    int position = list.getPositionForView(child);
+                    selected[0] = position >= 0 && list.performItemClick(child, position, list.getItemIdAtPosition(position));
+                    return;
+                }
+                child = parent;
+            }
+        });
+        require(selected[0], "Could not select account option " + label);
+    }
+
     private void verifyRangeSocketTimeout() throws Exception {
         require(fixturePort.matches("3847[0-9]"), "Use a fixture port.");
         String origin = "http://" + fixtureHost + ":" + fixturePort;
