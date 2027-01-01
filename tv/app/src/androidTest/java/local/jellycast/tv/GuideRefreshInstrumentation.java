@@ -39,6 +39,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
     private int modeSwitchCycles;
     private boolean liveControls, liveGeometry;
     private int onDemandEnduranceMinutes;
+    private boolean enduranceReference, enduranceMpv;
     private boolean diagnosticsOnly;
     private boolean skipIntroOnly;
     private boolean plexWatchlistPageOnly;
@@ -57,6 +58,8 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
         cachedGuideBenchmark = "true".equals(arguments.getString("cachedGuideBenchmark"));
         guideScreenBenchmark = "true".equals(arguments.getString("guideScreenBenchmark"));
         plexHomeOnly = "true".equals(arguments.getString("plexHomeOnly"));
+        enduranceReference = "true".equals(arguments.getString("enduranceReference"));
+        enduranceMpv = "true".equals(arguments.getString("enduranceMpv"));
         onDemandEnduranceMinutes = Integer.parseInt(arguments.getString("onDemandEnduranceMinutes", "0"));
         liveControls = "true".equals(arguments.getString("liveControls"));
         liveGeometry = "true".equals(arguments.getString("liveGeometry"));
@@ -127,7 +130,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
                 return;
             }
             if (onDemandEnduranceMinutes > 0) {
-                report.putString("stream", verifyOnDemandEndurance());
+                report.putString("stream", enduranceMpv ? verifyMpvEndurance() : verifyOnDemandEndurance());
                 finish(android.app.Activity.RESULT_OK, report);
                 return;
             }
@@ -1212,6 +1215,85 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
         }, "Live video surface did not expose the expected source and layout aspect " + expected);
     }
 
+    private Runnable prepareQualityFixturePlayback(android.content.SharedPreferences preferences, boolean useMpv) {
+        var values = Map.of(
+            "plexMpvPlayback", useMpv,
+            "browserLocalQuality", 1,
+            "browserRemoteQuality", 1,
+            "browserSpeed", 1f,
+            "browserDecoder", 0,
+            "browserMatchRefresh", false,
+            "browserPlexPrefetch", false);
+        var previous = preferences.getAll();
+        var editor = preferences.edit();
+        values.forEach((key, value) -> putFixturePreference(editor, key, value));
+        require(editor.commit(), "Could not set original quality and matching comparison settings.");
+        return () -> {
+            var restore = preferences.edit();
+            values.keySet().forEach(key -> putFixturePreference(restore, key, previous.get(key)));
+            restore.apply();
+        };
+    }
+
+    private static void putFixturePreference(android.content.SharedPreferences.Editor editor, String key, Object value) {
+        if (value instanceof Boolean enabled) editor.putBoolean(key, enabled);
+        else if (value instanceof Integer number) editor.putInt(key, number);
+        else if (value instanceof Float speed) editor.putFloat(key, speed);
+        else editor.remove(key);
+    }
+
+    private String verifyMpvEndurance() throws Exception {
+        require(!enduranceReference && onDemandEnduranceMinutes <= 240 &&
+            fixturePort.matches("384(?:7[0-9]|80)"), "Invalid native endurance fixture settings.");
+        var context = getTargetContext();
+        String connection = UUID.randomUUID().toString();
+        var provider = new DirectProvider("plex", "http://" + fixtureHost + ":" + fixturePort, "Endurance fixture",
+            "fixture-endurance", "endurance-test", "fixture-plex-server", true);
+        var guide = new DirectGuide(context, connection, provider);
+        var intent = new android.content.Intent(context, MainActivity.class)
+            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK).putExtra("jellycast.setup", true);
+        var host = (MainActivity)startActivitySync(intent);
+        var preferences = host.getPreferences(Context.MODE_PRIVATE);
+        Runnable restorePlayback = prepareQualityFixturePlayback(preferences, true);
+        var mpv = MainActivity.class.getDeclaredField("mpvPlayer");
+        mpv.setAccessible(true);
+        try (var cache = guide.cache) {
+            JSONObject film = guide.browserProgramme("300");
+            long duration = onDemandEnduranceMinutes * 60_000L;
+            require(film.optLong("durationMs") > duration + 10_000L, "The native fixture must outlast the test.");
+            runOnMainSync(() -> {
+                host.connectBrowserAccount(guide);
+                host.playBrowserMedia(guide, film, true, () -> {});
+            });
+            awaitHandoffState(() -> mpv.get(host) instanceof MpvComparison view && view.fallbackPosition() > 100,
+                "Native mpv did not start playback.");
+            var view = (MpvComparison)mpv.get(host);
+            MpvComparison.QualitySample first = sampleMpvQuality(view);
+            long start = android.os.SystemClock.elapsedRealtime();
+            long elapsed = 0;
+            while (elapsed < duration) {
+                Thread.sleep(Math.min(5000L, duration - elapsed));
+                awaitHandoffState(() -> mpv.get(host) == view, "Native mpv fell back or its session was replaced.");
+                elapsed = android.os.SystemClock.elapsedRealtime() - start;
+            }
+            MpvComparison.QualitySample last = sampleMpvQuality(view);
+            require(last.positionMs() - first.positionMs() >= duration - 15_000L,
+                "Native playback position fell more than 15 seconds behind real time.");
+            return "Native mpv Plex fixture completed minutes=" + onDemandEnduranceMinutes +
+                " sample_start=" + first + " sample_end=" + last;
+        } finally {
+            restorePlayback.run();
+            runOnMainSync(host::finish);
+            context.deleteDatabase("jellycast-direct-" + connection + ".sqlite");
+        }
+    }
+
+    private MpvComparison.QualitySample sampleMpvQuality(MpvComparison view) throws Exception {
+        var result = new java.util.concurrent.CompletableFuture<MpvComparison.QualitySample>();
+        runOnMainSync(() -> view.sampleQuality(result::complete));
+        return result.get(10, java.util.concurrent.TimeUnit.SECONDS);
+    }
+
     private String verifyOnDemandEndurance() throws Exception {
         require(onDemandEnduranceMinutes <= 240 && fixturePort.matches("384(?:7[0-9]|80)"), "Invalid endurance fixture settings.");
         var context = getTargetContext();
@@ -1223,7 +1305,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK).putExtra("jellycast.setup", true);
         var host = (MainActivity)startActivitySync(intent);
         var pref = host.getPreferences(Context.MODE_PRIVATE);
-        Object originalEngine = pref.getAll().get("plexMpvPlayback");
+        Runnable restorePlayback = prepareQualityFixturePlayback(pref, false);
         var player = MainActivity.class.getDeclaredField("player");
         player.setAccessible(true);
         var trace = new StringBuilder();
@@ -1231,19 +1313,47 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
         int[] dropped = {0};
         long[] lastPosition = {0};
         boolean[] replaced = {false};
+        var reference = new androidx.media3.exoplayer.ExoPlayer[1];
         try (var cache = guide.cache) {
-            pref.edit().putBoolean("plexMpvPlayback", false).commit();
             JSONObject film = guide.browserProgramme("300");
             long duration = onDemandEnduranceMinutes * 60_000L;
             require(film.optLong("durationMs") > duration + 10_000, "The endurance file must outlast the elapsed test.");
             runOnMainSync(() -> {
-                host.connectBrowserAccount(guide);
-                host.playBrowserMedia(guide, film, true, () -> {});
+                if (enduranceReference) {
+                    reference[0] = new androidx.media3.exoplayer.ExoPlayer.Builder(host).build();
+                    var referenceView = new androidx.media3.ui.PlayerView(host);
+                    referenceView.setUseController(false);
+                    referenceView.setKeepScreenOn(true);
+                    referenceView.setPlayer(reference[0]);
+                    host.setContentView(referenceView);
+                    var client = new okhttp3.OkHttpClient.Builder().proxy(java.net.Proxy.NO_PROXY)
+                        .followRedirects(false).followSslRedirects(false).build();
+                    var dataSource = new androidx.media3.datasource.okhttp.OkHttpDataSource.Factory(client)
+                        .setDefaultRequestProperties(DirectProvider.headers(provider.kind, provider.device, provider.token));
+                    var uri = provider.origin + "/library/parts/300/1/sample.mp4";
+                    reference[0].setMediaSource(new androidx.media3.exoplayer.source.ProgressiveMediaSource.Factory(dataSource)
+                        .createMediaSource(androidx.media3.common.MediaItem.fromUri(uri)));
+                    reference[0].prepare();
+                    reference[0].play();
+                } else {
+                    host.connectBrowserAccount(guide);
+                    host.playBrowserMedia(guide, film, true, () -> {});
+                }
             });
-            awaitHandoffState(() -> player.get(host) instanceof androidx.media3.common.Player media && media.isPlaying(),
-                "The endurance movie did not start.");
-            var engine = (androidx.media3.exoplayer.ExoPlayer)player.get(host);
+            awaitHandoffState(() -> (enduranceReference ? reference[0] : player.get(host))
+                instanceof androidx.media3.common.Player media && media.isPlaying(), "The endurance movie did not start.");
+            var engine = enduranceReference ? reference[0] : (androidx.media3.exoplayer.ExoPlayer)player.get(host);
+            int[] initial = new int[4];
+            var counters = new androidx.media3.exoplayer.DecoderCounters[1];
             runOnMainSync(() -> {
+                counters[0] = engine.getVideoDecoderCounters();
+                if (counters[0] != null) {
+                    counters[0].ensureUpdated();
+                    initial[0] = counters[0].renderedOutputBufferCount;
+                    initial[1] = counters[0].droppedBufferCount;
+                    initial[2] = counters[0].skippedOutputBufferCount;
+                    initial[3] = counters[0].decoderInitCount;
+                }
                 engine.addListener(new androidx.media3.common.Player.Listener() {
                     @Override public void onPlaybackStateChanged(int state) {
                         long now = android.os.SystemClock.elapsedRealtime();
@@ -1266,13 +1376,25 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
                 long elapsed = android.os.SystemClock.elapsedRealtime() - started;
                 boolean sample = elapsed >= duration || trace.isEmpty() || elapsed / 60_000 > (elapsed - 5000) / 60_000;
                 runOnMainSync(() -> {
-                    try { replaced[0] = player.get(host) != engine || engine.getPlayerError() != null; }
+                    try {
+                        replaced[0] = (!enduranceReference && player.get(host) != engine) ||
+                            engine.getPlayerError() != null || engine.getVideoDecoderCounters() != counters[0];
+                    }
                     catch (IllegalAccessException error) { throw new IllegalStateException(error); }
                     lastPosition[0] = engine.getCurrentPosition();
                     if (sample) {
                         var memory = new android.os.Debug.MemoryInfo();
                         android.os.Debug.getMemoryInfo(memory);
+                        var stats = counters[0];
+                        if (stats != null) stats.ensureUpdated();
+                        var format = engine.getVideoFormat();
                         String line = "elapsed_ms=" + elapsed + " position_ms=" + lastPosition[0] +
+                            " fps=" + (format == null ? -1 : format.frameRate) +
+                            " rendered=" + (stats == null ? -1 : stats.renderedOutputBufferCount - initial[0]) +
+                            " decoder_dropped=" + (stats == null ? -1 : stats.droppedBufferCount - initial[1]) +
+                            " decoder_skipped=" + (stats == null ? -1 : stats.skippedOutputBufferCount - initial[2]) +
+                            " decoder_inits=" + (stats == null ? -1 : stats.decoderInitCount - initial[3]) +
+                            " max_consecutive_drops_since_decoder_start=" + (stats == null ? -1 : stats.maxConsecutiveDroppedBufferCount) +
                             " buffering_events=" + buffering[0] + " buffering_ms=" + buffering[1] +
                             " dropped_frames=" + dropped[0] + " pss_kib=" + memory.getTotalPss() +
                             " java_heap_bytes=" + (Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory()) +
@@ -1289,13 +1411,14 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
                 Thread.sleep(Math.min(5000L, duration - elapsed));
             }
             require(lastPosition[0] >= duration - 15_000L, "Media position fell more than 15 seconds behind real time. " + trace);
-            return "On-demand Media3 Plex endurance completed minutes=" + onDemandEnduranceMinutes + "\n" + trace;
+            return (enduranceReference ? "Minimal Media3 reference" : "ChannelCast on-demand Media3") +
+                " Plex fixture completed minutes=" + onDemandEnduranceMinutes + "\n" + trace;
         } finally {
-            var restore = pref.edit();
-            if (originalEngine instanceof Boolean enabled) restore.putBoolean("plexMpvPlayback", enabled);
-            else restore.remove("plexMpvPlayback");
-            restore.apply();
-            runOnMainSync(host::finish);
+            restorePlayback.run();
+            runOnMainSync(() -> {
+                if (reference[0] != null) reference[0].release();
+                host.finish();
+            });
             context.deleteDatabase("jellycast-direct-" + connection + ".sqlite");
         }
     }

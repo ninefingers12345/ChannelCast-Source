@@ -46,6 +46,7 @@ final class MpvComparison extends SurfaceView implements SurfaceHolder.Callback 
     private Consumer<String> diagnostics;
     private boolean firstRestart;
     private long lastTimelineSample;
+    private long lastQualitySample;
 
     void observePlayback(java.util.function.LongConsumer position, Consumer<String> events) {
         positionListener = position;
@@ -209,6 +210,10 @@ final class MpvComparison extends SurfaceView implements SurfaceHolder.Callback 
                     if (!stopped.get()) positionListener.accept(position);
                 });
                 long now = SystemClock.elapsedRealtime();
+                if (diagnostics != null && timeline != null && now - started - lastQualitySample >= 60_000) {
+                    lastQualitySample = now - started;
+                    diagnosticQuality(qualitySample());
+                }
                 if (timeline != null && now - lastTimelineSample >= 3000) {
                     lastTimelineSample = now;
                     timeline.report(state, position, millis("duration"));
@@ -231,6 +236,26 @@ final class MpvComparison extends SurfaceView implements SurfaceHolder.Callback 
                 } else fail("mpv reached end of file before playback advanced");
             });
         });
+    }
+
+    record QualitySample(long elapsedMs, long positionMs, Integer outputDrops, Integer decoderDrops, Double fps) {}
+
+    void sampleQuality(Consumer<QualitySample> callback) {
+        if (stopped.get()) return;
+        worker.execute(() -> {
+            if (loaded && !stopped.get()) callback.accept(qualitySample());
+        });
+    }
+
+    private QualitySample qualitySample() {
+        return new QualitySample(SystemClock.elapsedRealtime() - started, lastPosition, player.getInt("frame-drop-count"),
+            player.getInt("decoder-frame-drop-count"), player.getDouble("container-fps"));
+    }
+
+    private void diagnosticQuality(QualitySample quality) {
+        diagnostics.accept("mpv video quality session=" + session + " elapsed_ms=" + quality.elapsedMs() +
+            " position_ms=" + quality.positionMs() + " vo_drops=" + quality.outputDrops() +
+            " decoder_drops=" + quality.decoderDrops() + " source_fps=" + quality.fps());
     }
 
     long fallbackPosition() {

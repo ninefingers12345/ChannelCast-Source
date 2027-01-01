@@ -5386,7 +5386,37 @@ public final class MainActivity extends Activity {
             getPreferences(MODE_PRIVATE).getBoolean("browserMatchRefresh", false);
         if (!matchRefresh) restorePlaybackRefreshRate();
         JSONObject preplayTracks = mediaBrowserReturn == null ? null : programme.optJSONObject("browserTracks");
+        ExoPlayer renderingPlayer = player;
+        VideoSubmissionGaps submissionGaps = mediaBrowserReturn == null ? null : new VideoSubmissionGaps(
+            (observedNs, presentationUs, callbackGapNs, releaseGapNs, presentationGapUs) -> {
+                if (revision != tuneRevision) return;
+                progress.post(() -> {
+                    if (revision != tuneRevision || player != renderingPlayer) return;
+                    long position = renderingPlayer.getCurrentPosition();
+                    var format = renderingPlayer.getVideoFormat();
+                    diagnosticEvent("On-demand video submission gap revision=" + revision +
+                        " elapsed_ms=" + (observedNs / 1_000_000L - startedAt) +
+                        " media_pts_ms=" + presentationUs / 1000L + " callback_gap_ms=" + callbackGapNs / 1_000_000L +
+                        " scheduled_release_gap_ms=" + releaseGapNs / 1_000_000L +
+                        " media_pts_gap_ms=" + presentationGapUs / 1000L + " fps=" + (format == null ? -1 : format.frameRate) +
+                        " sampled_position_ms=" + position +
+                        " forward_buffer_ms=" + Math.max(0, renderingPlayer.getBufferedPosition() - position) +
+                        " state=" + renderingPlayer.getPlaybackState() + " sample_lag_ms=" +
+                        (android.os.SystemClock.elapsedRealtime() - observedNs / 1_000_000L));
+                });
+            });
+        if (submissionGaps != null) player.setVideoFrameMetadataListener(
+            (presentationUs, releaseNs, format, mediaFormat) ->
+                submissionGaps.frame(android.os.SystemClock.elapsedRealtimeNanos(), releaseNs, presentationUs));
         playbackListener = new Player.Listener() {
+            @Override public void onIsPlayingChanged(boolean playing) {
+                if (submissionGaps != null) submissionGaps.reset(playing);
+            }
+            @Override public void onPositionDiscontinuity(Player.PositionInfo oldPosition, Player.PositionInfo newPosition,
+                                                           int reason) {
+                if (submissionGaps != null && revision == tuneRevision && player != null)
+                    submissionGaps.reset(player.isPlaying());
+            }
             private boolean firstFrame;
             private boolean endedReported;
             private final ProgrammeLifecycle.Completion completion = new ProgrammeLifecycle.Completion();
