@@ -39,7 +39,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
     private int modeSwitchCycles;
     private boolean liveControls, liveGeometry;
     private int onDemandEnduranceMinutes;
-    private boolean enduranceReference, enduranceMpv;
+    private boolean enduranceReference, enduranceMpv, referenceSoftware, referenceWithoutSurfaceRate;
     private boolean diagnosticsOnly;
     private boolean skipIntroOnly;
     private boolean plexWatchlistPageOnly;
@@ -60,6 +60,8 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
         plexHomeOnly = "true".equals(arguments.getString("plexHomeOnly"));
         enduranceReference = "true".equals(arguments.getString("enduranceReference"));
         enduranceMpv = "true".equals(arguments.getString("enduranceMpv"));
+        referenceSoftware = "true".equals(arguments.getString("referenceSoftware"));
+        referenceWithoutSurfaceRate = "true".equals(arguments.getString("referenceWithoutSurfaceRate"));
         onDemandEnduranceMinutes = Integer.parseInt(arguments.getString("onDemandEnduranceMinutes", "0"));
         liveControls = "true".equals(arguments.getString("liveControls"));
         liveGeometry = "true".equals(arguments.getString("liveGeometry"));
@@ -1314,13 +1316,27 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
         long[] lastPosition = {0};
         boolean[] replaced = {false};
         var reference = new androidx.media3.exoplayer.ExoPlayer[1];
+        String[] referenceDecoder = {"unobserved"};
         try (var cache = guide.cache) {
             JSONObject film = guide.browserProgramme("300");
             long duration = onDemandEnduranceMinutes * 60_000L;
             require(film.optLong("durationMs") > duration + 10_000, "The endurance file must outlast the elapsed test.");
             runOnMainSync(() -> {
                 if (enduranceReference) {
-                    reference[0] = new androidx.media3.exoplayer.ExoPlayer.Builder(host).build();
+                    var renderers = new androidx.media3.exoplayer.DefaultRenderersFactory(host);
+                    if (referenceSoftware) renderers.setMediaCodecSelector((mime, secure, tunnelling) ->
+                        androidx.media3.exoplayer.mediacodec.MediaCodecSelector.DEFAULT
+                            .getDecoderInfos(mime, secure, tunnelling).stream()
+                            .filter(decoder -> mime == null || !mime.startsWith("video/") || decoder.softwareOnly)
+                            .collect(java.util.stream.Collectors.toList()));
+                    reference[0] = new androidx.media3.exoplayer.ExoPlayer.Builder(host, renderers).build();
+                    if (referenceWithoutSurfaceRate) reference[0].setVideoChangeFrameRateStrategy(
+                        androidx.media3.common.C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF);
+                    reference[0].addAnalyticsListener(new androidx.media3.exoplayer.analytics.AnalyticsListener() {
+                        @Override public void onVideoDecoderInitialized(EventTime event, String decoder, long time, long duration) {
+                            referenceDecoder[0] = decoder;
+                        }
+                    });
                     var referenceView = new androidx.media3.ui.PlayerView(host);
                     referenceView.setUseController(false);
                     referenceView.setKeepScreenOn(true);
@@ -1411,7 +1427,10 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
                 Thread.sleep(Math.min(5000L, duration - elapsed));
             }
             require(lastPosition[0] >= duration - 15_000L, "Media position fell more than 15 seconds behind real time. " + trace);
-            return (enduranceReference ? "Minimal Media3 reference" : "ChannelCast on-demand Media3") +
+            String label = enduranceReference ? "Minimal Media3 reference decoder=" + referenceDecoder[0] +
+                " software_only=" + referenceSoftware + " surface_rate_vote_disabled=" + referenceWithoutSurfaceRate :
+                "ChannelCast on-demand Media3";
+            return label +
                 " Plex fixture completed minutes=" + onDemandEnduranceMinutes + "\n" + trace;
         } finally {
             restorePlayback.run();
