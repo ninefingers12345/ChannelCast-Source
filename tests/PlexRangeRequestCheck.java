@@ -17,11 +17,13 @@ final class PlexRangeRequestCheck {
         AtomicInteger failures = new AtomicInteger(2);
         AtomicInteger status = new AtomicInteger(503);
         AtomicBoolean wrongOffset = new AtomicBoolean();
+        AtomicInteger remotePort = new AtomicInteger();
         byte[] expected = {8, 6, 7, 5};
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/media", request -> {
             try (request) {
                 requests.incrementAndGet();
+                remotePort.set(request.getRemoteAddress().getPort());
                 if (!("bytes=" + offset + "-" + (offset + 3)).equals(request.getRequestHeaders().getFirst("Range")) ||
                     !"identity".equals(request.getRequestHeaders().getFirst("Accept-Encoding"))) {
                     request.sendResponseHeaders(400, -1);
@@ -91,10 +93,17 @@ final class PlexRangeRequestCheck {
             reject(() -> PlexRangeRequest.download(url, offset, offset + 3, -1, null, new byte[4],
                 transport, cancelled, inFlight, ignored -> {}));
             wrongOffset.set(false);
+            PlexRangeRequest.download(url, offset, offset + 3, -1, null, new byte[4],
+                transport, cancelled, inFlight, ignored -> {});
+            int firstPort = remotePort.get();
+            PlexRangeRequest.download(url, offset, offset + 3, -1, null, new byte[4],
+                transport, cancelled, inFlight, ignored -> {});
+            if (remotePort.get() != firstPort)
+                throw new AssertionError("A fully consumed range did not reuse the healthy HTTP connection");
             reject(() -> PlexRangeRequest.download(url, offset, offset + 3, 4_999_999_999L, null,
                 new byte[4], transport, cancelled, inFlight, ignored -> {}));
             String truncated = url.replace("/media", "/truncated");
-            for (long start : new long[]{2L << 30, 4L << 30, 8L << 30, 20L << 30}) {
+            for (long start : new long[]{2L << 30, 4L << 30, 8L << 30, 20L << 30, 51_647_121_375L}) {
                 for (String mode : new String[]{"resume", "unvalidated", "changed", "repeat"}) {
                     resumes.set(0);
                     fixture.set(start + ":" + mode);

@@ -22,8 +22,10 @@ final class PrefetchedPlexSource extends BaseDataSource {
     private final OkHttpClient transport;
     private final int window;
     private final Consumer<String> trace;
-    private final AtomicReference<Call> inFlight = new AtomicReference<>();
-    private final AtomicBoolean closed = new AtomicBoolean(true);
+    private record RangeSession(AtomicReference<Call> inFlight, AtomicBoolean closed) {
+        RangeSession() { this(new AtomicReference<>(), new AtomicBoolean()); }
+    }
+    private RangeSession session;
     private DataSpec spec;
     private long position;
     private long end;
@@ -40,7 +42,7 @@ final class PrefetchedPlexSource extends BaseDataSource {
 
     PrefetchedPlexSource(OkHttpClient transport, int windowMiB, Consumer<String> trace) {
         super(true);
-        if (windowMiB < 8 || windowMiB > 16) throw new IllegalArgumentException("Plex window must be 8–16 MiB");
+        if (windowMiB < 1 || windowMiB > 16) throw new IllegalArgumentException("Plex window must be 1–16 MiB");
         this.transport = transport;
         this.window = windowMiB * 1024 * 1024;
         this.trace = trace;
@@ -50,7 +52,7 @@ final class PrefetchedPlexSource extends BaseDataSource {
         spec = request;
         openedAt = android.os.SystemClock.elapsedRealtime();
         extractorRead = false;
-        closed.set(false);
+        session = new RangeSession();
         transferInitializing(request);
         position = request.position;
         end = request.length == C.LENGTH_UNSET || request.length > Long.MAX_VALUE - position
@@ -108,8 +110,9 @@ final class PrefetchedPlexSource extends BaseDataSource {
 
     private FutureTask<Chunk> fetch(long first, long length, long size, String etag, byte[] target) {
         String url = spec.uri.toString();
+        RangeSession owner = session;
         FutureTask<Chunk> task = new FutureTask<>(() -> PlexRangeRequest.download(url, first,
-            first + length - 1, size, etag, target, transport, closed, inFlight, trace));
+            first + length - 1, size, etag, target, transport, owner.closed(), owner.inFlight(), trace));
         trace.accept("Plex range worker queued active_http=" + transport.dispatcher().runningCallsCount());
         transport.dispatcher().executorService().execute(task);
         return task;
@@ -130,9 +133,13 @@ final class PrefetchedPlexSource extends BaseDataSource {
     @Override public Uri getUri() { return spec == null ? null : spec.uri; }
 
     @Override public void close() {
-        closed.set(true);
-        Call call = inFlight.getAndSet(null);
-        if (call != null) call.cancel();
+        RangeSession owner = session;
+        session = null;
+        if (owner != null) {
+            owner.closed().set(true);
+            Call call = owner.inFlight().getAndSet(null);
+            if (call != null) call.cancel();
+        }
         if (prefetch != null && prefetch.cancel(true)) trace.accept("Plex range worker cancelled");
         prefetch = null;
         spec = null;

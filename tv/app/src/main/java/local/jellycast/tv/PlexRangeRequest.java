@@ -46,7 +46,12 @@ final class PlexRangeRequest {
             if (closed.get() || Thread.currentThread().isInterrupted()) throw new Cancelled();
             long start = first + filled;
             Request.Builder request = new Request.Builder().url(url).header("Range", "bytes=" + start + "-" + last)
-                .header("Accept-Encoding", "identity").header("Connection", "close");
+                .header("Accept-Encoding", "identity");
+            // A truncated response gets one retry on a fresh connection.
+            if (attempt != 0) {
+                transport.connectionPool().evictAll();
+                request.header("Connection", "close");
+            }
             if (etag != null) request.header("If-Range", etag);
             Call call = transport.newCall(request.build());
             inFlight.set(call);

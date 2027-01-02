@@ -4,6 +4,13 @@ package local.jellycast.tv;
 record PlaybackMemoryPolicy(int targetBytes, int backBufferMs, boolean constrained) {
     static final int MIB = 1024 * 1024;
 
+    int rangeWindowMiB(int configuredMiB, long heapHeadroomBytes) {
+        // Budget for both transport windows and the initial 512 KiB read,
+        // independently of the player's sample allocator.
+        long transportBytes = heapHeadroomBytes - targetBytes - 8L * MIB - MIB / 2;
+        return (int)Math.max(0, Math.min(configuredMiB, transportBytes / (2L * MIB)));
+    }
+
     static PlaybackMemoryPolicy select(int memoryClassMiB, long maxHeapBytes, long usedHeapBytes,
                                        boolean lowRam, boolean afterAllocationFailure) {
         long remaining = Math.max(0, maxHeapBytes - usedHeapBytes);

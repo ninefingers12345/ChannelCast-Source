@@ -6,6 +6,11 @@ public final class PlaybackRecoveryCheck {
     }
 
     public static void main(String[] args) {
+        int mib = PlaybackMemoryPolicy.MIB;
+        var policy = PlaybackMemoryPolicy.select(192, 192L * mib, 160L * mib, false, false);
+        check(policy.rangeWindowMiB(8, 100L * mib) == 8, "keep the configured window with headroom");
+        check(policy.rangeWindowMiB(8, 24L * mib) == 3, "bound both windows under heap pressure");
+        check(policy.rangeWindowMiB(8, 16L * mib) == 0, "avoid allocating range windows at critical headroom");
         var outage = new EndpointRecovery();
         check(outage.failed(100, 12_000, 0) == 12_000, "honour Retry-After");
         check(outage.remaining(12_100) == 0, "cooldown expires");

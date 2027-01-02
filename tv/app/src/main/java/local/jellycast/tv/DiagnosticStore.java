@@ -16,8 +16,11 @@ final class DiagnosticStore extends SQLiteOpenHelper {
 
     private static final String LEGACY = "playbackDiagnostics";
     private static final long PRUNE_INTERVAL_MS = 60_000;
+    private static final int MAX_PENDING_RECORDS = 128;
     private static DiagnosticStore instance;
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private final java.util.concurrent.Semaphore pendingRecords = new java.util.concurrent.Semaphore(MAX_PENDING_RECORDS);
+    private final java.util.concurrent.atomic.AtomicLong skippedRecords = new java.util.concurrent.atomic.AtomicLong();
     private final SharedPreferences preferences;
     private final Context context;
     private String build;
@@ -54,17 +57,28 @@ final class DiagnosticStore extends SQLiteOpenHelper {
     void recordWithPss(String detail) { record(detail, true); }
 
     private void record(String detail, boolean samplePss) {
+        if (!pendingRecords.tryAcquire()) {
+            skippedRecords.incrementAndGet();
+            return;
+        }
         long time = System.currentTimeMillis();
         long requestedAt = samplePss ? android.os.SystemClock.elapsedRealtime() : 0;
-        worker.execute(() -> access(db -> {
-            if (time < DiagnosticRetention.cutoff(System.currentTimeMillis())) return;
-            String entry = detail;
-            if (samplePss) {
-                entry += " pss_kib=" + android.os.Debug.getPss() + " pss_sample_lag_ms=" +
-                    (android.os.SystemClock.elapsedRealtime() - requestedAt);
+        worker.execute(() -> {
+            try {
+                access(db -> {
+                    if (time < DiagnosticRetention.cutoff(System.currentTimeMillis())) return;
+                    long skipped = skippedRecords.getAndSet(0);
+                    String entry = skipped == 0 ? detail : detail + " diagnostics_skipped=" + skipped;
+                    if (samplePss) {
+                        entry += " pss_kib=" + android.os.Debug.getPss() + " pss_sample_lag_ms=" +
+                            (android.os.SystemClock.elapsedRealtime() - requestedAt);
+                    }
+                    insert(db, time, entry);
+                });
+            } finally {
+                pendingRecords.release();
             }
-            insert(db, time, entry);
-        }));
+        });
     }
 
     void count(Callback<Long> callback) {

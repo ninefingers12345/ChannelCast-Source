@@ -5178,17 +5178,24 @@ public final class MainActivity extends Activity {
                     " buffer_ms=" + bufferSizeMs + " since_feed_ms=" + elapsedSinceLastFeedMs);
             }
             @Override public void onAudioDecoderInitialized(EventTime event, String decoder, long timestamp, long duration) {
+                PlaybackTiming timing = timing(event);
+                if (timing == null) return;
                 String name = decoder != null && decoder.matches("[a-zA-Z0-9._-]{1,100}") ? decoder : "unknown";
-                diagnosticEvent("Audio decoder initialized revision=" + tuneRevision + " decoder=" + name + " ms=" + duration);
+                diagnosticEvent("Audio decoder initialized revision=" + timing.revision + " decoder=" + name + " ms=" + duration);
             }
 
             @Override public void onVideoDecoderInitialized(EventTime event, String decoder, long timestamp, long duration) {
+                PlaybackTiming timing = timing(event);
+                if (timing == null) return;
                 String name = decoder != null && decoder.matches("[a-zA-Z0-9._-]{1,100}") ? decoder : "unknown";
-                diagnosticEvent("Video decoder initialized revision=" + tuneRevision + " decoder=" + name + " ms=" + duration);
+                diagnosticEvent("Video decoder initialized revision=" + timing.revision + " decoder=" + name + " ms=" + duration);
             }
 
             @Override public void onVideoDecoderReleased(EventTime event, String decoder) {
-                diagnosticEvent("Video decoder released revision=" + tuneRevision);
+                if (event.timeline.isEmpty()) return;
+                var configuration = event.timeline.getWindow(event.windowIndex, timingWindow).mediaItem.localConfiguration;
+                if (configuration != null && configuration.tag instanceof PlaybackTiming timing)
+                    diagnosticEvent("Video decoder released revision=" + timing.revision);
             }
         });
         player.setPlaybackSpeed(1f);
@@ -5549,7 +5556,10 @@ public final class MainActivity extends Activity {
             : recoverWithRanges || (!scheduledChannel || !endpointRecovery.containsKey(playbackServerKey())) &&
                 (!liveTvTransport || ("handoff".equals(reason) && playingPlexRanges) ||
                     getPreferences(MODE_PRIVATE).getBoolean("livePlexPrefetch", true));
-        boolean eligiblePlexRanges = !conversion && rangeProvider != null && rangeProvider.plex() &&
+        Runtime heap = Runtime.getRuntime();
+        int rangeWindowMiB = playbackMemoryPolicy.rangeWindowMiB(BuildConfig.PLEX_WINDOW_MIB,
+            heap.maxMemory() - (heap.totalMemory() - heap.freeMemory()));
+        boolean eligiblePlexRanges = rangeWindowMiB > 0 && !conversion && rangeProvider != null && rangeProvider.plex() &&
             path.matches("/library/parts/[0-9]+(?:/[0-9]+)?/[^?&#]+") && !localPreview;
         boolean usePlexRanges = preferRanges && eligiblePlexRanges;
         playingPlexRanges = usePlexRanges;
@@ -5790,6 +5800,7 @@ public final class MainActivity extends Activity {
 
             @Override public void onTracksChanged(Tracks tracks) {
                 if (switching || revision != tuneRevision) return;
+                if (!conversion && rejectUnusableVideo(tracks)) return;
                 if (firstFrame && matchRefresh) {
                     androidx.media3.common.Format video = player.getVideoFormat();
                     if (video != null) matchBrowserRefreshRate(revision, video.frameRate);
@@ -5852,17 +5863,25 @@ public final class MainActivity extends Activity {
                 }
                 applyServerAudio(tracks);
                 applyAutomaticSubtitles(tracks);
-                if (conversion || switching || revision != tuneRevision) return;
-                boolean hasVideo = false;
+            }
+
+            private boolean rejectUnusableVideo(Tracks tracks) {
+                Tracks.Group rejected = null;
                 for (Tracks.Group group : tracks.getGroups()) {
                     if (group.getType() != C.TRACK_TYPE_VIDEO) continue;
-                    if (group.isSupported(true)) return;
-                    hasVideo = true;
+                    if (group.isSupported(true)) return false;
+                    if (rejected == null && group.length != 0) rejected = group;
                 }
-                if (hasVideo) {
-                    diagnosticEvent("No decodable video tracks revision=" + revision);
-                    recoverPlayback(programme, false, live, Math.max(0, player.getCurrentPosition()), "unsupported", revision);
-                }
+                if (rejected == null) return false;
+                var format = rejected.getTrackFormat(0);
+                String codecs = format.codecs;
+                diagnosticEvent("No decodable video tracks revision=" + revision +
+                    " mime=" + format.sampleMimeType + " codecs=" +
+                    (codecs != null && codecs.matches("[a-zA-Z0-9., _-]{1,96}") ? codecs : "unknown") +
+                    " size=" + format.width + "x" + format.height + " fps=" + format.frameRate +
+                    " renderer_support=" + rejected.getTrackSupport(0));
+                recoverPlayback(programme, false, live, Math.max(0, player.getCurrentPosition()), "unsupported", revision);
+                return true;
             }
 
             @Override public void onPlayerError(PlaybackException error) {
@@ -5926,7 +5945,7 @@ public final class MainActivity extends Activity {
                 }
                 String category = playbackErrorCategory(error);
                 if (scheduledChannel && !conversion && !usePlexRanges && rangeProvider != null && rangeProvider.plex() &&
-                    PlaybackRecovery.interruptedResponse(error)) {
+                    eligiblePlexRanges && PlaybackRecovery.interruptedResponse(error)) {
                     recoverWithRanges = true;
                     diagnosticEvent("Interrupted direct HTTP response; next verified Plex tune uses bounded ranges revision=" + revision);
                 } else if (scheduledChannel && usePlexRanges && PlaybackRecovery.isTransport(category)) {
@@ -5970,8 +5989,8 @@ public final class MainActivity extends Activity {
             plexRanges = rangeClient;
             String route = rangeProvider.plexRoute + " endpoint=" + Integer.toHexString(rangeProvider.origin.hashCode());
             diagnosticEvent("Playback engine=Media3 transport=prefetched ranges window_MiB=" +
-                BuildConfig.PLEX_WINDOW_MIB + " route=" + route + " revision=" + revision);
-            mediaSource = () -> new PrefetchedPlexSource(rangeClient, BuildConfig.PLEX_WINDOW_MIB,
+                rangeWindowMiB + " route=" + route + " revision=" + revision);
+            mediaSource = () -> new PrefetchedPlexSource(rangeClient, rangeWindowMiB,
                 event -> diagnosticEvent(event + " route=" + route + " revision=" + revision));
         }
         if (!usePlexRanges) diagnosticEvent("Playback engine=Media3 transport=standard HTTP revision=" + revision +
