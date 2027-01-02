@@ -47,6 +47,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
     private boolean enduranceReference, enduranceMpv, referenceSoftware, referenceWithoutSurfaceRate;
     private String enduranceProvider, enduranceAudioLanguage;
     private boolean enduranceAudioOnly, referenceChannelCastBuffer;
+    private boolean enduranceBoundedRanges;
     private boolean diagnosticsOnly;
     private boolean skipIntroOnly;
     private boolean plexWatchlistPageOnly;
@@ -71,6 +72,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
         enduranceProvider = arguments.getString("enduranceProvider", "plex");
         enduranceAudioLanguage = arguments.getString("enduranceAudioLanguage", "");
         enduranceAudioOnly = "true".equals(arguments.getString("enduranceAudioOnly"));
+        enduranceBoundedRanges = "true".equals(arguments.getString("enduranceBoundedRanges"));
         referenceChannelCastBuffer = "true".equals(arguments.getString("referenceChannelCastBuffer"));
         enduranceMpv = "true".equals(arguments.getString("enduranceMpv"));
         referenceSoftware = "true".equals(arguments.getString("referenceSoftware"));
@@ -1494,7 +1496,7 @@ public final class GuideRefreshInstrumentation extends Instrumentation {
             "browserSpeed", 1f,
             "browserDecoder", 0,
             "browserMatchRefresh", false,
-            "browserPlexPrefetch", false,
+            "browserPlexPrefetch", enduranceBoundedRanges,
             "browserAudioOnly", enduranceAudioOnly || preferences.getBoolean("browserAudioOnly", true));
         var previous = preferences.getAll();
         var editor = preferences.edit();

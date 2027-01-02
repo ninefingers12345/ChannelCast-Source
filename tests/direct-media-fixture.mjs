@@ -127,6 +127,9 @@ const events = [];
 let scanFault = '';
 const shortPage = process.env.CHANNELCAST_FIXTURE_SHORT_PAGES ? 4 : Infinity;
 const failAfterMs = Number(process.env.CHANNELCAST_FIXTURE_MEDIA_503_AFTER_MS || 0);
+const mediaLatencyMs = Number(process.env.CHANNELCAST_FIXTURE_MEDIA_LATENCY_MS || 0);
+if (!Number.isInteger(mediaLatencyMs) || mediaLatencyMs < 0 || mediaLatencyMs > 5000)
+    throw new Error('Fixture media latency must be between 0 and 5000 ms.');
 let firstPlexMedia;
 let mediaFailureSent = false;
 let mediaFault = '';
@@ -698,6 +701,10 @@ const server = createServer(async (req,res) => {
             const head = await truncatedFixtureMedia(content, start, end);
             res.writeHead(range ? 206 : 200, headers);
             return res.write(head, () => socket.destroy());
+        }
+        if (mediaLatencyMs) {
+            await new Promise(resolve => setTimeout(resolve, mediaLatencyMs));
+            if (res.destroyed) return;
         }
         res.writeHead(range ? 206 : 200, headers);
         if (req.method === 'HEAD') return res.end();

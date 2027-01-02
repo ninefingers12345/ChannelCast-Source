@@ -5,7 +5,6 @@ import android.os.Bundle;
 import android.text.InputType;
 import android.view.Gravity;
 import android.view.KeyEvent;
-import androidx.media3.exoplayer.DefaultLoadControl;
 import androidx.media3.exoplayer.DefaultRenderersFactory;
 import android.view.ViewGroup;
 import android.widget.Button;
@@ -5124,10 +5123,7 @@ public final class MainActivity extends Activity {
         playbackAllocator = new androidx.media3.exoplayer.upstream.DefaultAllocator(true, C.DEFAULT_BUFFER_SEGMENT_SIZE);
         playbackTransport = transport.build();
         player = new ExoPlayer.Builder(this, renderers)
-            .setLoadControl(new DefaultLoadControl.Builder().setAllocator(playbackAllocator)
-                .setTargetBufferBytes(playbackMemoryPolicy.targetBytes())
-                .setPrioritizeTimeOverSizeThresholds(false)
-                .setBackBuffer(playbackMemoryPolicy.backBufferMs(), false).build())
+            .setLoadControl(new AdaptivePlaybackLoadControl(playbackAllocator, playbackMemoryPolicy))
             .setSeekBackIncrementMs(-SKIP_BACK_MS).setSeekForwardIncrementMs(SKIP_FORWARD_MS).build();
         player.addAnalyticsListener(new androidx.media3.exoplayer.analytics.AnalyticsListener() {
             private long lastFrameDropReport = -10_000;
@@ -5202,26 +5198,42 @@ public final class MainActivity extends Activity {
         playerView.setPlayer(player);
     }
 
-    private static final class PlaybackTiming {
+    static final class PlaybackTiming {
         final long revision;
         final long startedAt;
+        final AdaptivePlaybackLoadControl.Observations rangeObservations;
         boolean tracksReported;
         boolean audioReported;
         long lastUnderrunReport = -1000;
 
-        PlaybackTiming(long revision, long startedAt) {
+        PlaybackTiming(long revision, long startedAt, AdaptivePlaybackLoadControl.Observations rangeObservations) {
             this.revision = revision;
             this.startedAt = startedAt;
+            this.rangeObservations = rangeObservations;
         }
     }
 
-    private okhttp3.OkHttpClient createPlexRangeClient(DirectProvider provider, long revision) {
+    private okhttp3.OkHttpClient createPlexRangeClient(DirectProvider provider, long revision,
+            AdaptivePlaybackLoadControl.Observations observations) {
         okhttp3.OkHttpClient.Builder builder = new okhttp3.OkHttpClient.Builder()
             .protocols(java.util.Collections.singletonList(okhttp3.Protocol.HTTP_1_1))
             .followRedirects(false).followSslRedirects(false)
             .retryOnConnectionFailure(false)
             .callTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
-            .eventListener(new okhttp3.EventListener() {
+            .eventListenerFactory(call -> new okhttp3.EventListener() {
+                private final long started = android.os.SystemClock.elapsedRealtime();
+                private long headersMs;
+                private boolean partialContent;
+
+                @Override public void responseHeadersEnd(okhttp3.Call call, okhttp3.Response response) {
+                    partialContent = response.code() == 206;
+                    headersMs = android.os.SystemClock.elapsedRealtime() - started;
+                }
+
+                @Override public void responseBodyEnd(okhttp3.Call call, long bytes) {
+                    if (partialContent && !call.isCanceled() && observations != null)
+                        observations.record(bytes, android.os.SystemClock.elapsedRealtime() - started, headersMs);
+                }
                 @Override public void connectionAcquired(okhttp3.Call call, okhttp3.Connection connection) {
                     diagnosticEvent("Plex range connection=" + Integer.toHexString(System.identityHashCode(connection)) +
                         " revision=" + revision + " range=" + PlaybackRecovery.safeRange(call.request().header("Range")));
@@ -5981,11 +5993,13 @@ public final class MainActivity extends Activity {
         okhttp3.Call.Factory sourceCalls = request -> sourceTransport.newCall(request.newBuilder()
             .tag(MediaRequestTrace.class, new MediaRequestTrace(revision,
                 System.identityHashCode(sourceTransport.connectionPool()), this::diagnosticEvent)).build());
+        AdaptivePlaybackLoadControl.Observations observations = usePlexRanges && !memoryRecoveryAttempted
+            ? new AdaptivePlaybackLoadControl.Observations() : null;
         MediaItem media = new MediaItem.Builder().setUri((endpoint == null ? base : endpoint.origin) + path)
-            .setTag(new PlaybackTiming(revision, startedAt)).build();
+            .setTag(new PlaybackTiming(revision, startedAt, observations)).build();
         androidx.media3.datasource.DataSource.Factory mediaSource = new OkHttpDataSource.Factory(sourceCalls);
         if (usePlexRanges) {
-            okhttp3.OkHttpClient rangeClient = createPlexRangeClient(rangeProvider, revision);
+            okhttp3.OkHttpClient rangeClient = createPlexRangeClient(rangeProvider, revision, observations);
             plexRanges = rangeClient;
             String route = rangeProvider.plexRoute + " endpoint=" + Integer.toHexString(rangeProvider.origin.hashCode());
             diagnosticEvent("Playback engine=Media3 transport=prefetched ranges window_MiB=" +

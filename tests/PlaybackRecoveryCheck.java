@@ -11,6 +11,19 @@ public final class PlaybackRecoveryCheck {
         check(policy.rangeWindowMiB(8, 100L * mib) == 8, "keep the configured window with headroom");
         check(policy.rangeWindowMiB(8, 24L * mib) == 3, "bound both windows under heap pressure");
         check(policy.rangeWindowMiB(8, 16L * mib) == 0, "avoid allocating range windows at critical headroom");
+        var buffering = new AdaptiveBufferBudget();
+        check(buffering.shouldTopUp(1_700_000, 80e6, 130e6, 600, 16 * mib, 16 * mib, 112L * mib, true),
+            "high bitrate can request more samples before starvation with measured capacity");
+        check(buffering.shouldTopUp(2_500_000, 80e6, 130e6, 600, 20 * mib, 16 * mib, 108L * mib, true),
+            "continue a refill above the low-water threshold");
+        check(!buffering.shouldTopUp(3_000_000, 80e6, 130e6, 600, 20 * mib, 16 * mib, 108L * mib, true),
+            "stop refilling at the high-water threshold");
+        check(!buffering.shouldTopUp(94_000, 80e6, 75e6, 1300, 16 * mib, 16 * mib, 112L * mib, true),
+            "network deficit does not trigger more heap allocation");
+        check(!buffering.shouldTopUp(94_000, 80e6, 130e6, 1300, 16 * mib, 16 * mib, 32L * mib, true),
+            "low heap headroom blocks supplemental allocations");
+        check(!buffering.shouldTopUp(94_000, 80e6, 130e6, 1300, 24 * mib, 16 * mib, 112L * mib, true),
+            "cap supplemental allocations at eight MiB");
         var outage = new EndpointRecovery();
         check(outage.failed(100, 12_000, 0) == 12_000, "honour Retry-After");
         check(outage.remaining(12_100) == 0, "cooldown expires");
