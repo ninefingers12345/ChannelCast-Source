@@ -42,6 +42,15 @@ final class PlexRangeRequestCheck {
             }
         });
         AtomicInteger resumes = new AtomicInteger();
+        AtomicInteger emptyResponses = new AtomicInteger();
+        server.createContext("/empty-response", request -> {
+            try (request) {
+                if (emptyResponses.getAndIncrement() == 0) return;
+                request.getResponseHeaders().set("Content-Range", "bytes " + offset + "-" + (offset + 3) + "/5000000000");
+                request.sendResponseHeaders(206, expected.length);
+                request.getResponseBody().write(expected);
+            }
+        });
         AtomicReference<String> fixture = new AtomicReference<>();
         server.createContext("/truncated", request -> {
             try (request) {
@@ -67,7 +76,7 @@ final class PlexRangeRequestCheck {
             }
         });
         server.start();
-        OkHttpClient transport = new OkHttpClient.Builder().followRedirects(false).build();
+        OkHttpClient transport = new OkHttpClient.Builder().followRedirects(false).retryOnConnectionFailure(false).build();
         try {
             String url = "http://127.0.0.1:" + server.getAddress().getPort() + "/media";
             AtomicBoolean cancelled = new AtomicBoolean();
@@ -129,6 +138,10 @@ final class PlexRangeRequestCheck {
                 }
             });
             var result = new AtomicReference<Throwable>();
+            var recovered = PlexRangeRequest.download(url.replace("/media", "/empty-response"), offset, offset + 3,
+                -1, null, new byte[4], transport, cancelled, inFlight, ignored -> {});
+            if (!Arrays.equals(expected, recovered.bytes()) || emptyResponses.get() != 2)
+                throw new AssertionError("EOF before response headers did not retry the original range once");
             var trace = new java.util.concurrent.CopyOnWriteArrayList<String>();
             Thread pending = new Thread(() -> {
                 try {

@@ -18,6 +18,10 @@ public final class PlaybackRecoveryCheck {
             "continue a refill above the low-water threshold");
         check(!buffering.shouldTopUp(3_000_000, 80e6, 130e6, 600, 20 * mib, 16 * mib, 108L * mib, true),
             "stop refilling at the high-water threshold");
+        check(!buffering.shouldTopUp(3_500_000, 80e6, 130e6, 100, 16 * mib, 16 * mib, 112L * mib, true),
+            "short response delay does not need an early refill");
+        check(buffering.shouldTopUp(3_500_000, 80e6, 130e6, 1300, 16 * mib, 16 * mib, 112L * mib, true),
+            "longer response delay starts refilling earlier");
         check(!buffering.shouldTopUp(94_000, 80e6, 75e6, 1300, 16 * mib, 16 * mib, 112L * mib, true),
             "network deficit does not trigger more heap allocation");
         check(!buffering.shouldTopUp(94_000, 80e6, 130e6, 1300, 16 * mib, 16 * mib, 32L * mib, true),

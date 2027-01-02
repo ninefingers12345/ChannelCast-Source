@@ -95,6 +95,10 @@ final class PlexRangeRequest {
                 }
             } catch (IOException failure) {
                 if (closed.get() || Thread.currentThread().isInterrupted()) throw new Cancelled();
+                if (attempt == 0 && status == 0 && !call.isCanceled() && endedBeforeHeaders(failure)) {
+                    trace.accept("Plex range connection ended before response headers; fresh_connection=true");
+                    continue;
+                }
                 throw failure;
             } finally {
                 inFlight.compareAndSet(call, null);
@@ -106,5 +110,12 @@ final class PlexRangeRequest {
                     " request_ms=" + ((System.nanoTime() - started) / 1_000_000));
             }
         }
+    }
+
+    private static boolean endedBeforeHeaders(IOException failure) {
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (cause instanceof EOFException) return true;
+        }
+        return false;
     }
 }
